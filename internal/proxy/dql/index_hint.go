@@ -67,6 +67,7 @@ type resolvedHintItem struct {
 
 type collectionIndexes struct {
 	ByName map[string]*indexpb.IndexInfo
+	ByID   map[int64]*indexpb.IndexInfo
 }
 
 type hintResolver struct {
@@ -247,6 +248,7 @@ func fetchCollectionIndexes(
 	}
 	infos := resp.GetIndexInfos()
 	byName := make(map[string]*indexpb.IndexInfo, len(infos))
+	byID := make(map[int64]*indexpb.IndexInfo, len(infos))
 	for _, info := range infos {
 		if info == nil {
 			continue
@@ -254,9 +256,13 @@ func fetchCollectionIndexes(
 		if name := info.GetIndexName(); name != "" {
 			byName[name] = info
 		}
+		if id := info.GetIndexID(); id != 0 {
+			byID[id] = info
+		}
 	}
 	return &collectionIndexes{
 		ByName: byName,
+		ByID:   byID,
 	}, nil
 }
 
@@ -517,17 +523,33 @@ func applyIndexHint(
 	plan *planpb.PlanNode,
 	params []*commonpb.KeyValuePair,
 ) error {
+	_, err := applyQueryIndexHint(ctx, node, collectionID, schema, plan, params)
+	return err
+}
+
+func applyQueryIndexHint(
+	ctx context.Context,
+	node taskmodel.TaskNode,
+	collectionID int64,
+	schema *schemapb.CollectionSchema,
+	plan *planpb.PlanNode,
+	params []*commonpb.KeyValuePair,
+) (*collectionIndexes, error) {
 	names, strict, err := indexHintNames(params)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if strict && len(names) == 0 {
-		return merr.WrapErrParameterInvalidMsg("%s=true requires non-empty %s", IndexHintStrictKey, IndexHintsKey)
+		return nil, merr.WrapErrParameterInvalidMsg("%s=true requires non-empty %s", IndexHintStrictKey, IndexHintsKey)
 	}
 	if len(names) == 0 || plan == nil {
-		return nil
+		return nil, nil
 	}
-	return newHintResolver(schema).apply(ctx, node, collectionID, plan, names, strict, true)
+	r := newHintResolver(schema)
+	if err := r.apply(ctx, node, collectionID, plan, names, strict, true); err != nil {
+		return nil, err
+	}
+	return r.colIndexes, nil
 }
 
 func applySearchIndexHint(
@@ -538,19 +560,23 @@ func applySearchIndexHint(
 	plan *planpb.PlanNode,
 	params []*commonpb.KeyValuePair,
 	isIterativeFilter bool,
-) error {
+) (*collectionIndexes, error) {
 	names, strict, err := indexHintNames(params)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if strict && len(names) == 0 {
-		return merr.WrapErrParameterInvalidMsg("%s=true requires non-empty %s", IndexHintStrictKey, IndexHintsKey)
+		return nil, merr.WrapErrParameterInvalidMsg("%s=true requires non-empty %s", IndexHintStrictKey, IndexHintsKey)
 	}
 	if len(names) > 0 && isIterativeFilter {
-		return merr.WrapErrParameterInvalidMsg("index_hints cannot be combined with iterative_filter hint")
+		return nil, merr.WrapErrParameterInvalidMsg("index_hints cannot be combined with iterative_filter hint")
 	}
 	if len(names) == 0 || plan == nil {
-		return nil
+		return nil, nil
 	}
-	return newHintResolver(schema).apply(ctx, node, collectionID, plan, names, strict, true)
+	r := newHintResolver(schema)
+	if err := r.apply(ctx, node, collectionID, plan, names, strict, true); err != nil {
+		return nil, err
+	}
+	return r.colIndexes, nil
 }

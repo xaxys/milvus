@@ -123,6 +123,7 @@ Each filter leaf reports `segments`, `skipped_segments` (completely short-circui
 | `hint_mismatch` | A hint targeted the field, no eligible index ran, and the hinted index was absent on this segment |
 | `cached` | Satisfied from the segment filter or leaf expression cache |
 | `not_nullable` | Null check short-circuited on a non-nullable schema field |
+| `constant_folded` | Predicate folded to a constant without touching storage or an index (e.g., empty JSON `IN []`, empty `json_contains`, or non-nullable type overflow) |
 
 All counts come from runtime execution rather than estimates. Fused two-stage expressions (batched `LIKE` and `GIS` coarse-plus-refine) still attribute Phase 1 coarse scans (`idx_scan`) and Phase 2 candidate refinement (`rows_in`, `raw_scan`, `rows_out`) back to each original `expr_id`. Rescore boost sub-expressions are excluded from main filter explain.
 
