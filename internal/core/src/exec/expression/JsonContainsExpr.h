@@ -541,6 +541,11 @@ class PhyJsonContainsFilterExpr : public SegmentExpr {
         return req;
     }
 
+    bool
+    UsesIndexWithOffsetInput() const override {
+        return IndexOnlyScalarWithOffsets(expr_->column_.element_level_);
+    }
+
     void
     DetermineExecPath() override {
         const bool is_element_level_array =
@@ -550,7 +555,9 @@ class PhyJsonContainsFilterExpr : public SegmentExpr {
             !IsNestedArrayElementOperand()) {
             if (!(expr_->column_.data_type_ == DataType::ARRAY &&
                   expr_->column_.nullable_)) {
-                is_constant_folded_ = true;
+                SetConstantOutcome(
+                    expr_->op_ ==
+                    proto::plan::JSONContainsExpr_JSONOp_ContainsAll);
             }
             exec_path_ = ExprExecPath::RawData;
             return;
@@ -560,6 +567,20 @@ class PhyJsonContainsFilterExpr : public SegmentExpr {
         // FallbackToJsonStatsIfEligible().
         auto req = GetIndexRequirement();
         if (!req.has_value()) {
+            if (expr_->column_.data_type_ == DataType::ARRAY) {
+                decline_reason_ = DeclineReason::kCapabilityMismatch;
+            } else if (expr_->column_.data_type_ == DataType::JSON &&
+                       value_type_ == DataType::INT64 &&
+                       std::any_of(expr_->vals_.begin(),
+                                   expr_->vals_.end(),
+                                   [](const auto& value) {
+                                       return !IsInt64SafeForJsonDoubleIndex(
+                                           value.int64_val());
+                                   })) {
+                decline_reason_ = DeclineReason::kFlatJsonRequired;
+            } else {
+                decline_reason_ = DeclineReason::kLiteralNotSupported;
+            }
             exec_path_ = ExprExecPath::RawData;
             return;
         }

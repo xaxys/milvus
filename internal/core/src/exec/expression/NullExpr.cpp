@@ -40,12 +40,11 @@ namespace exec {
 
 void
 PhyNullExpr::Eval(EvalCtx& context, VectorPtr& result) {
-    WaitPrefetch();
+    auto* input = context.get_offset_input();
+    auto eval_guard =
+        PrepareLeafEval(context, /*bind_offset_before_wait=*/false);
     tracer::AutoSpan span("PhyNullExpr::Eval", tracer::GetRootSpan(), true);
     span.SetAttribute("data_type", static_cast<int>(expr_->column_.data_type_));
-
-    auto input = context.get_offset_input();
-    SetHasOffsetInput(input != nullptr);
     if (expr_->column_.element_level_) {
         result = ExecElementLevelNull(input);
         return;
@@ -142,12 +141,13 @@ PhyNullExpr::DetermineExecPath() {
                                          ? !is_element_nullable_
                                          : !expr_->column_.nullable_;
     if (schema_not_nullable) {
-        is_constant_folded_ = true;
+        SetSchemaNotNullable();
         exec_path_ = ExprExecPath::RawData;
         return;
     }
     auto req = GetIndexRequirement();
     if (!req.has_value()) {
+        decline_reason_ = DeclineReason::kCapabilityMismatch;
         exec_path_ = ExprExecPath::RawData;
         return;
     }
@@ -238,6 +238,7 @@ PhyNullExpr::ExecVectorNull(OffsetVector* input) {
                                                offsets.data(),
                                                offsets.size(),
                                                TargetBitmapView(valid_res));
+        RecordRawScan(static_cast<int64_t>(offsets.size()));
         return BuildNullResult(std::move(valid_res));
     }
 
@@ -249,6 +250,7 @@ PhyNullExpr::ExecVectorNull(OffsetVector* input) {
                                          current_data_global_pos_,
                                          batch_size,
                                          TargetBitmapView(valid_res));
+    RecordRawScan(batch_size);
     current_data_global_pos_ += batch_size;
     return BuildNullResult(std::move(valid_res));
 }

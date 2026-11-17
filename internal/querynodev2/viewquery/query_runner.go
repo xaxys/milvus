@@ -17,7 +17,7 @@ type QueryTaskRunner interface {
 type queryTaskRunner struct{ schedule ScheduleRead }
 
 func (r queryTaskRunner) Query(ctx context.Context, collection *segments.Collection, selected []segments.Segment, req *querypb.QueryRequest, serverID int64) (*internalpb.RetrieveResults, error) {
-	task := tasks.NewQueryTaskOnSegments(ctx, collection, selected, req)
+	task := tasks.NewQueryTaskOnSegmentsWithNodeID(ctx, collection, selected, req, serverID)
 	var err error
 	if paramtable.Get().QueryNodeCfg.MaxQueueWaitRatio.GetAsFloat() > 0 {
 		err = r.schedule(task)
