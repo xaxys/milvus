@@ -59,6 +59,19 @@ class IndexInventory {
             return registration_;
         }
 
+        IndexRegistration
+        registration_snapshot() const {
+            auto reg = registration_;
+            if (!reg.static_capability.has_value() && IsResolved()) {
+                reg.static_capability = StaticIndexCapability{
+                    .family = resolved_->family,
+                    .value_type = resolved_->value_type,
+                    .caps = resolved_->caps,
+                };
+            }
+            return reg;
+        }
+
         const ResolvedData&
         Resolve(milvus::OpContext* op_ctx) const;
 

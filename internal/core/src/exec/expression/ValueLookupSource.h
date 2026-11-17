@@ -46,7 +46,8 @@ class ValueLookupSource final {
         const auto decision =
             DetermineExecPath({.field_id = field_id,
                                .reader = RequiredReader::ValueLookup,
-                               .value_type = data_type},
+                               .value_type = data_type,
+                               .requires_cheap_value_lookup = true},
                               capabilities);
         if (!decision.key.has_value()) {
             return;

@@ -753,6 +753,7 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
 
         auto req = MakeIndexRequirement(RequiredReader::ValueLookup);
         req.value_type = data_type;
+        req.requires_cheap_value_lookup = true;
         SelectAndCreateIndexReader(req);
     }
 

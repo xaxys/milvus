@@ -34,6 +34,11 @@ IndexInventory::Entry::Entry(IndexCapabilityEntry meta, index::IndexPtr index)
     AssertInfo(resolved_->index != nullptr,
                "eager index entry for field {} has no index owner",
                registration_.key.field_id.get());
+    registration_.static_capability = StaticIndexCapability{
+        .family = resolved_->family,
+        .value_type = resolved_->value_type,
+        .caps = resolved_->caps,
+    };
 }
 
 // Lazy: keep the factory for metadata resolution and index creation on first use.
@@ -195,7 +200,7 @@ IndexInventory::Entries() const {
     result.reserve(count);
     for (const auto& [_, field_entries] : entries_) {
         for (const auto& [key, entry] : field_entries) {
-            result.push_back(entry->registration());
+            result.push_back(entry->registration_snapshot());
         }
     }
     return result;
@@ -211,7 +216,7 @@ IndexInventory::Entries(FieldId field_id) const {
     std::vector<IndexRegistration> registrations;
     registrations.reserve(field_entries.size());
     for (const auto& [key, entry] : field_entries) {
-        registrations.push_back(entry->registration());
+        registrations.push_back(entry->registration_snapshot());
     }
     return registrations;
 }

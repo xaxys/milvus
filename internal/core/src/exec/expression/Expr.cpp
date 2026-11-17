@@ -729,6 +729,186 @@ SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
     expr->RebuildInputs(std::move(rebuilt));
 }
 
+using LikeBatchTargetKey = std::pair<int64_t, std::string>;
+
+static LikeBatchTargetKey
+MakeLikeBatchTargetKey(const expr::ColumnInfo& column) {
+    return {column.field_id_.get(),
+            IsJsonDataType(column.data_type_)
+                ? milvus::Json::pointer(column.nested_path_)
+                : std::string{}};
+}
+
+static std::vector<segcore::IndexRegistration>
+FilterEligibleRegistrations(const expr::ColumnInfo& column,
+                            const std::shared_ptr<Expr>& input,
+                            std::vector<segcore::IndexRegistration> regs) {
+    if (regs.empty() || !IsJsonDataType(column.data_type_)) {
+        return regs;
+    }
+    if (input->name() == "PhyNullExpr" ||
+        input->name() == "PhyBinaryArithOpEvalRangeExpr") {
+        return {};
+    }
+    const auto* seg_expr = dynamic_cast<const SegmentExpr*>(input.get());
+    const auto json_path = milvus::Json::pointer(column.nested_path_);
+    const DataType req_value_type =
+        seg_expr != nullptr ? seg_expr->GetValueType() : DataType::NONE;
+    const bool json_array_cast =
+        seg_expr != nullptr && seg_expr->IsJsonContains();
+
+    regs.erase(
+        std::remove_if(
+            regs.begin(),
+            regs.end(),
+            [&](const segcore::IndexRegistration& reg) {
+                return !index_path_detail::RegistrationMatchesJsonPath(
+                           json_path, reg) ||
+                       !index_path_detail::RegistrationMatchesJsonValueType(
+                           req_value_type, json_array_cast, reg);
+            }),
+        regs.end());
+    return regs;
+}
+
+static bool
+IsNgramFusibleLikeLeaf(const segcore::SegmentInternalInterface* segment,
+                       const expr::ColumnInfo& column,
+                       const std::shared_ptr<Expr>& input) {
+    if (!IsLikeExpr(input) || input->name() != "PhyUnaryRangeFilterExpr") {
+        return false;
+    }
+    if (column.element_level_ || IsArrayDataType(column.data_type_)) {
+        return false;
+    }
+    if (segment->type() != SegmentType::Sealed ||
+        !segment->HasFieldData(column.field_id_)) {
+        return false;
+    }
+    const auto logical =
+        std::static_pointer_cast<PhyUnaryRangeFilterExpr>(input)
+            ->GetLogicalExpr();
+    if (logical->val_.val_case() !=
+        proto::plan::GenericValue::ValCase::kStringVal) {
+        return false;
+    }
+    const auto regs = FilterEligibleRegistrations(
+        column, input, segment->IndexRegistrations(column.field_id_));
+    if (regs.empty()) {
+        return false;
+    }
+    const auto pattern_op = ToIndexPatternOp(logical->op_type_);
+    const auto& pattern = logical->val_.string_val();
+    const bool has_usable_ngram = std::any_of(
+        regs.begin(), regs.end(), [&](const segcore::IndexRegistration& reg) {
+            const bool is_ngram =
+                reg.kind == segcore::IndexKind::Ngram ||
+                (reg.static_capability.has_value() &&
+                 reg.static_capability->caps.ngram_candidates);
+            return is_ngram &&
+                   index_path_detail::AcceptsNgramMinGram(
+                       pattern, pattern_op, reg.params.ngram.min_gram);
+        });
+    if (!has_usable_ngram) {
+        return false;
+    }
+    if (pattern_op == index::PatternOp::PrefixMatch) {
+        const bool has_exact_prefix = std::any_of(
+            regs.begin(),
+            regs.end(),
+            [&](const segcore::IndexRegistration& reg) {
+                return index_path_detail::
+                    RegistrationSupportsFastExactPatternLookup(reg, pattern_op);
+            });
+        if (has_exact_prefix) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool
+CanPromoteToIndexedExpr(const segcore::SegmentInternalInterface* segment,
+                        const expr::ColumnInfo& column,
+                        const std::shared_ptr<Expr>& input,
+                        bool keep_for_ngram_batch_fusion = false) {
+    const bool has_index = IsJsonDataType(column.data_type_)
+                               ? segment->HasJsonIndex(column.field_id_)
+                               : segment->HasIndex(column.field_id_);
+    if (!has_index) {
+        return false;
+    }
+    auto all_regs = segment->IndexRegistrations(column.field_id_);
+    if (all_regs.empty()) {
+        // Growing segment interim / growing index (not in sealed registrations):
+        // preserve existing non-LIKE promotion.
+        return !IsLikeExpr(input);
+    }
+    const auto regs =
+        FilterEligibleRegistrations(column, input, std::move(all_regs));
+    if (regs.empty()) {
+        return false;
+    }
+    if (IsLikeExpr(input)) {
+        // Keep NOT(LIKE) and >=2-leaf same-target NGRAM LIKE groups in the LIKE
+        // tier so PhyLikeConjunctExpr fuses Phase-1 NGRAM candidates + Phase-2
+        // raw refine. Promote single-leaf (or non-NGRAM) fast exact pattern
+        // lookups (PrefixMatch, or InnerMatch/PostfixMatch on FMINDEX).
+        if (input->name() != "PhyUnaryRangeFilterExpr" ||
+            keep_for_ngram_batch_fusion) {
+            return false;
+        }
+        const auto logical =
+            std::static_pointer_cast<PhyUnaryRangeFilterExpr>(input)
+                ->GetLogicalExpr();
+        const auto pattern_op = ToIndexPatternOp(logical->op_type_);
+        return std::any_of(regs.begin(),
+                           regs.end(),
+                           [&](const segcore::IndexRegistration& reg) {
+                               return index_path_detail::
+                                   RegistrationSupportsFastExactPatternLookup(
+                                       reg, pattern_op);
+                           });
+    }
+    if (input->name() == "PhyExistsFilterExpr") {
+        return std::any_of(regs.begin(),
+                           regs.end(),
+                           [](const segcore::IndexRegistration& reg) {
+                               return reg.kind == segcore::IndexKind::Scalar &&
+                                      (!reg.static_capability.has_value() ||
+                                       reg.static_capability->caps.json_paths);
+                           });
+    }
+    bool is_whole_array = false;
+    if (input->name() == "PhyUnaryRangeFilterExpr") {
+        const auto logical =
+            std::static_pointer_cast<PhyUnaryRangeFilterExpr>(input)
+                ->GetLogicalExpr();
+        const auto optype = logical->op_type_;
+        if (optype == proto::plan::TextMatch ||
+            optype == proto::plan::PhraseMatch ||
+            optype == proto::plan::TextMatchFuzzy) {
+            return std::any_of(regs.begin(),
+                               regs.end(),
+                               [](const segcore::IndexRegistration& r) {
+                                   return r.kind == segcore::IndexKind::Text;
+                               });
+        }
+        is_whole_array = !column.element_level_ &&
+                         IsArrayDataType(column.data_type_) &&
+                         logical->val_.val_case() ==
+                             proto::plan::GenericValue::ValCase::kArrayVal;
+    }
+    // Non-LIKE scalar predicate: NGRAM-only or FMINDEX-only columns have no
+    // predicate reader and must fall into their native data-type tier instead
+    // of jumping ahead as indexed_expr.
+    return std::any_of(
+        regs.begin(), regs.end(), [&](const segcore::IndexRegistration& reg) {
+            return index_path_detail::RegistrationSupportsScalarPredicate(
+                reg, is_whole_array);
+        });
+}
+
 void
 ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
                     ExecContext* context,
@@ -764,6 +944,27 @@ ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
 
     const auto& inputs = expr->GetInputsRef();
     bool and_conjunction = expr->IsAnd();
+    std::map<LikeBatchTargetKey, size_t> fusible_ngram_like_counts;
+    std::vector<uint8_t> is_fusible_ngram_like(inputs.size(), 0);
+    if (and_conjunction) {
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            const auto& input = inputs[i];
+            if (input->name() != "PhyUnaryRangeFilterExpr" ||
+                !input->IsSource() || !input->GetColumnInfo().has_value()) {
+                continue;
+            }
+            const auto column = input->GetColumnInfo().value();
+            if (namespace_field_id.has_value() &&
+                input->name() == "PhyUnaryRangeFilterExpr" &&
+                column.field_id_ == namespace_field_id.value()) {
+                continue;
+            }
+            if (IsNgramFusibleLikeLeaf(segment, column, input)) {
+                is_fusible_ngram_like[i] = 1;
+                ++fusible_ngram_like_counts[MakeLikeBatchTargetKey(column)];
+            }
+        }
+    }
     std::optional<size_t> namespace_expr_idx;
     for (int i = 0; i < inputs.size(); i++) {
         const auto& input = inputs[i];
@@ -828,7 +1029,18 @@ ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
                 numeric_expr.push_back(i);
                 continue;
             }
-            if (segment->HasIndex(column.field_id_) && !IsLikeExpr(input)) {
+            const bool keep_for_ngram_batch_fusion =
+                is_fusible_ngram_like[i] != 0 &&
+                fusible_ngram_like_counts[MakeLikeBatchTargetKey(column)] >= 2;
+            if (keep_for_ngram_batch_fusion) {
+                if (auto unary =
+                        std::dynamic_pointer_cast<PhyUnaryRangeFilterExpr>(
+                            input)) {
+                    unary->SetPreferNgramBatch(true);
+                }
+            }
+            if (CanPromoteToIndexedExpr(
+                    segment, column, input, keep_for_ngram_batch_fusion)) {
                 indexed_expr.push_back(i);
                 continue;
             }

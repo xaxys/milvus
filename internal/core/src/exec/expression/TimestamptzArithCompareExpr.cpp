@@ -166,6 +166,7 @@ PhyTimestamptzArithCompareExpr::DetermineExecPath() {
 
     auto req = MakeIndexRequirement(RequiredReader::ValueLookup);
     req.value_type = DataType::TIMESTAMPTZ;
+    req.requires_cheap_value_lookup = true;
     if (SelectAndCreateIndexReader(req)) {
         return;
     }

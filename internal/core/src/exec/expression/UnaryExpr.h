@@ -902,6 +902,15 @@ class ShreddingArrayBsonExecutor {
 
 class PhyUnaryRangeFilterExpr : public SegmentExpr {
  public:
+    bool
+    IsRangeExpr() const override {
+        const auto op = expr_->op_type_;
+        return op == proto::plan::OpType::GreaterThan ||
+               op == proto::plan::OpType::GreaterEqual ||
+               op == proto::plan::OpType::LessThan ||
+               op == proto::plan::OpType::LessEqual;
+    }
+
     PhyUnaryRangeFilterExpr(
         std::vector<std::shared_ptr<Expr>> input,
         const std::shared_ptr<const milvus::expr::UnaryRangeFilterExpr>& expr,
@@ -1035,6 +1044,11 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
                        int64_t segment_offset,
                        int64_t batch_size);
 
+    void
+    SetPreferNgramBatch(bool prefer) noexcept {
+        prefer_ngram_batch_ = prefer;
+    }
+
  private:
     template <typename T>
     VectorPtr
@@ -1079,10 +1093,6 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     template <typename T>
     ColumnVectorPtr
     PreCheckOverflow(int64_t batch_size, OffsetVector* input = nullptr);
-
-    template <typename T>
-    bool
-    CanUseIndexForArray();
 
     VectorPtr
     ExecTextMatch();
@@ -1170,6 +1180,7 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     // Cached LIKE pattern matcher — constructed once per segment, reused
     // across batches (the pattern is an expression constant).
     bool like_cache_inited_{false};
+    bool prefer_ngram_batch_{false};
     std::unique_ptr<LikePatternMatcher> cached_like_matcher_;
 
     void
