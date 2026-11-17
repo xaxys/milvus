@@ -232,7 +232,9 @@ func TestJSONFlatSummaryConsumersExcludeRetiredArtifacts(t *testing.T) {
 			case types.QueryViewIndexResolveLocally:
 				require.NotNil(t, results[0].GetManifestIndexes())
 				require.Equal(t, packed.MarshalManifestPath(base, 1), results[0].GetLoadInfo().GetManifestPath())
-				require.Empty(t, results[0].GetManifestIndexes().GetSummaries())
+				require.Len(t, results[0].GetManifestIndexes().GetSummaries(), 1)
+				require.EqualValues(t, 11, results[0].GetManifestIndexes().GetSummaries()[0].GetIndexId())
+				require.False(t, results[0].GetManifestIndexes().GetSummaries()[0].GetHasArtifact())
 				require.Empty(t, results[0].GetManifestIndexes().GetFinishedTasks())
 			case types.QueryViewIndexFull:
 				require.Empty(t, results[0].GetLoadInfo().GetIndexInfos())

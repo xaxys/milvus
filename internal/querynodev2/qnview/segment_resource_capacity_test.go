@@ -257,7 +257,7 @@ func TestInnerAdmissionAfterSuccessfulReservation(t *testing.T) {
 					next := f.request(2, 1, 1)
 					next.View.Partitions[0].SegmentIds = []int64{1000, 1001}
 					next.View.Partitions[0].SegmentManifestVersions = []int64{1, 1}
-					next.OnReady = func(ready map[int64][]int64) {
+					next.OnReady = func(ready map[int64][]int64, _ ...map[int64][]int64) {
 						for _, id := range ready[10] {
 							if id == 1001 {
 								f.ready <- 1

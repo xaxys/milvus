@@ -49,7 +49,7 @@ func TestSegmentResourceCatchupPublishesReadyWithFullScheduler(t *testing.T) {
 		binding := f.r.bindings[0]
 		binding.view.req.Meta.Control = &viewpb.QueryViewControl{PreparationPriority: 12}
 		reported := make(chan struct{})
-		binding.view.req.OnReady = func(map[int64][]int64) { close(reported) }
+		binding.view.req.OnReady = func(map[int64][]int64, ...map[int64][]int64) { close(reported) }
 		f.caughtUp = false
 		f.wake()
 		f.runNext()
