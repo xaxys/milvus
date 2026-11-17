@@ -153,7 +153,7 @@ func (c *CurrentLoadConfig) IntoLoadConfigMessageHeader() *messagespb.AlterLoadC
 		return partitionIDs[i] < partitionIDs[j]
 	})
 
-	loadFields := generateLoadFields(c.GetLoadFields(), c.GetFieldIndexID())
+	loadFields := GenerateLoadFields(c.GetLoadFields(), c.GetFieldIndexID())
 
 	return &messagespb.AlterLoadConfigMessageHeader{
 		DbId:                     c.Collection.DbID,
@@ -171,7 +171,7 @@ func (c *CurrentLoadConfig) IntoLoadConfigMessageHeader() *messagespb.AlterLoadC
 // It returns a nil message (with a nil error) when the expected load config is identical to
 // the current one, i.e. there is nothing to broadcast and the operation is a no-op.
 func GenerateAlterLoadConfigMessage(ctx context.Context, req *AlterLoadConfigRequest) (message.BroadcastMutableMessage, error) {
-	loadFields := generateLoadFields(req.Expected.ExpectedLoadFields, req.Expected.ExpectedFieldIndexID)
+	loadFields := GenerateLoadFields(req.Expected.ExpectedLoadFields, req.Expected.ExpectedFieldIndexID)
 	loadReplicaConfigs, err := req.generateReplicas(ctx)
 	if err != nil {
 		return nil, err
@@ -193,7 +193,7 @@ func GenerateAlterLoadConfigMessage(ctx context.Context, req *AlterLoadConfigReq
 		AutoLoad:                 req.Expected.ExpectedAutoLoad,
 	}
 	// check if the load configuration is changed; nothing to broadcast if not.
-	if previousHeader := req.Current.IntoLoadConfigMessageHeader(); proto.Equal(previousHeader, header) {
+	if previousHeader := req.Current.IntoLoadConfigMessageHeader(); EqualAlterLoadConfigHeaders(previousHeader, header) {
 		return nil, nil
 	}
 	return message.NewAlterLoadConfigMessageBuilderV2().
@@ -203,10 +203,41 @@ func GenerateAlterLoadConfigMessage(ctx context.Context, req *AlterLoadConfigReq
 		MustBuildBroadcast(), nil
 }
 
-// generateLoadFields generates the load fields for the collection.
-func generateLoadFields(loadedFields []int64, fieldIndexID map[int64]int64) []*messagespb.LoadFieldConfig {
+// EqualAlterLoadConfigHeaders compares two AlterLoadConfigMessageHeaders with
+// field lists canonicalized by FieldId and non-authoritative LoadFieldConfig.IndexId
+// ignored, since LoadConfigStore resolves authoritative IndexIds from IndexMeta.
+func EqualAlterLoadConfigHeaders(a, b *messagespb.AlterLoadConfigMessageHeader) bool {
+	if a == nil || b == nil {
+		return proto.Equal(a, b)
+	}
+	return proto.Equal(canonicalizeAlterLoadConfigHeader(a), canonicalizeAlterLoadConfigHeader(b))
+}
+
+func canonicalizeAlterLoadConfigHeader(h *messagespb.AlterLoadConfigMessageHeader) *messagespb.AlterLoadConfigMessageHeader {
+	cloned := proto.Clone(h).(*messagespb.AlterLoadConfigMessageHeader)
+	for _, f := range cloned.RequiredFields {
+		if f != nil {
+			f.IndexId = 0
+		}
+	}
+	for _, f := range cloned.LoadFields {
+		if f != nil {
+			f.IndexId = 0
+		}
+	}
+	sort.Slice(cloned.RequiredFields, func(i, j int) bool {
+		return cloned.RequiredFields[i].GetFieldId() < cloned.RequiredFields[j].GetFieldId()
+	})
+	sort.Slice(cloned.LoadFields, func(i, j int) bool {
+		return cloned.LoadFields[i].GetFieldId() < cloned.LoadFields[j].GetFieldId()
+	})
+	return cloned
+}
+
+// GenerateLoadFields generates the load fields for the collection.
+func GenerateLoadFields(loadedFields []int64, fieldIndexID map[int64]int64) []*messagespb.LoadFieldConfig {
 	loadFields := lo.Map(loadedFields, func(fieldID int64, _ int) *messagespb.LoadFieldConfig {
-		if indexID, ok := fieldIndexID[fieldID]; ok {
+		if indexID, ok := fieldIndexID[fieldID]; ok && indexID != 0 {
 			return &messagespb.LoadFieldConfig{
 				FieldId: fieldID,
 				IndexId: indexID,
@@ -214,7 +245,6 @@ func generateLoadFields(loadedFields []int64, fieldIndexID map[int64]int64) []*m
 		}
 		return &messagespb.LoadFieldConfig{
 			FieldId: fieldID,
-			IndexId: 0,
 		}
 	})
 	sort.Slice(loadFields, func(i, j int) bool {

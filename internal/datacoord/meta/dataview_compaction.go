@@ -23,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -72,7 +73,11 @@ func (m *Meta) LoadableProjection(ctx context.Context, collectionID int64, previ
 
 	var indexes []*model.Index
 	if m.IndexCatalog != nil {
-		indexes = m.IndexCatalog.GetIndexesForCollection(collectionID, "")
+		for _, idx := range m.IndexCatalog.GetIndexesForCollection(collectionID, "") {
+			if common.IsIndexInfoVisible(idx.IndexParams, idx.UserIndexParams) {
+				indexes = append(indexes, idx)
+			}
+		}
 	}
 	collection := m.GetCollection(collectionID)
 	requireSorted := EnableSortCompaction() && (collection == nil || !collection.IsExternal())

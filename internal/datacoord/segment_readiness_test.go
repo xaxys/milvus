@@ -213,6 +213,49 @@ func TestSegmentReadiness_IndexTerm_NoIndexCollection(t *testing.T) {
 	require.True(t, r.IndexReady(seg), "no-index collection must be index-ready without any index")
 }
 
+func TestSegmentReadiness_IndexTerm_InvisibleOnlyScalarIndexDoesNotBlockVectorField(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Name: "readiness_vector_with_invisible_scalar",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 1, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 2, Name: "vec", DataType: schemapb.DataType_FloatVector},
+			{FieldID: 3, Name: "scalar", DataType: schemapb.DataType_Int64},
+		},
+	}
+	coll := readinessCollection(readinessCollID, schema)
+
+	seg := readyFlushedSegment(1)
+	seg.NumOfRows = 100000 // Exceeds MinSegmentNumRowsToEnableIndex so small-segment bypass does not mask readiness.
+
+	invisibleScalarIdx := &model.Index{
+		CollectionID: readinessCollID,
+		FieldID:      3,
+		IndexID:      11,
+		IndexName:    "scalar_hidden",
+		IndexParams: []*commonpb.KeyValuePair{
+			{Key: "index_type", Value: "INVERTED"},
+			{Key: common.IndexVisibleKey, Value: "false"},
+		},
+	}
+	im := newReadinessIndexMeta(readinessCollID, map[int64]*model.Index{11: invisibleScalarIdx}, nil)
+	r := readinessMeta(coll, im).PrepareReadiness(coll)
+	require.NotNil(t, r)
+	require.False(t, r.HasIndex, "collection with only visible=false indexes must behave like a no-index collection")
+	require.Empty(t, r.TargetFieldIDs)
+	require.True(t, r.IndexReady(seg), "large unindexed vector segment must remain index-ready when all collection indexes are hidden")
+
+	// Once the scalar index becomes visible, the collection is indexed and the unindexed vector field requires an index.
+	invisibleScalarIdx.IndexParams = []*commonpb.KeyValuePair{
+		{Key: "index_type", Value: "INVERTED"},
+		{Key: common.IndexVisibleKey, Value: "true"},
+	}
+	rVisible := readinessMeta(coll, im).PrepareReadiness(coll)
+	require.NotNil(t, rVisible)
+	require.True(t, rVisible.HasIndex)
+	require.Contains(t, rVisible.TargetFieldIDs, int64(2))
+	require.False(t, rVisible.IndexReady(seg))
+}
+
 func TestSegmentReadiness_IndexTerm_VectorIndex(t *testing.T) {
 	coll := readinessCollection(readinessCollID, readinessVectorSchema())
 	const (

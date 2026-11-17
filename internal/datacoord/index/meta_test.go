@@ -1129,6 +1129,21 @@ func TestMeta_GetIndexedSegment(t *testing.T) {
 		delete(m.Indexes[collID], deletedIndexID1)
 		delete(m.Indexes[collID], deletedIndexID2)
 	})
+
+	t.Run("with unfinished invisible sibling index", func(t *testing.T) {
+		invisibleIndexID := indexID + 300
+		m.Indexes[collID][invisibleIndexID] = &model.Index{
+			CollectionID:    collID,
+			FieldID:         fieldID,
+			IndexID:         invisibleIndexID,
+			IndexName:       "bg_invisible_idx",
+			UserIndexParams: []*commonpb.KeyValuePair{{Key: common.IndexVisibleKey, Value: "false"}},
+		}
+		defer delete(m.Indexes[collID], invisibleIndexID)
+
+		segments := m.GetIndexedSegments(collID, []int64{segID}, []int64{fieldID})
+		assert.Len(t, segments, 1, "unfinished visible=false index must not block segment readiness")
+	})
 }
 
 func TestMeta_MarkIndexAsDeleted(t *testing.T) {
@@ -2277,6 +2292,60 @@ func TestIndexMeta_GetUnindexedSegments(t *testing.T) {
 	// no index
 	unindexed = im.GetUnindexedSegments(meta.CollID+1, segmentIDs)
 	assert.Equal(t, 0, len(unindexed))
+
+	t.Run("ignores hidden indexes whether unbuilt or finished", func(t *testing.T) {
+		const (
+			collID       = UniqueID(9900)
+			visibleIdxID = UniqueID(9910)
+			hiddenIdxID  = UniqueID(9911)
+			segReady     = UniqueID(9920)
+			segBothBuilt = UniqueID(9921)
+			segUnbuilt   = UniqueID(9922)
+		)
+		m := &IndexMeta{
+			SegmentIndexes: typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]](),
+			Indexes: map[UniqueID]map[UniqueID]*model.Index{
+				collID: {
+					visibleIdxID: {
+						CollectionID: collID,
+						FieldID:      101,
+						IndexID:      visibleIdxID,
+					},
+					hiddenIdxID: {
+						CollectionID: collID,
+						FieldID:      101,
+						IndexID:      hiddenIdxID,
+						IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexVisibleKey, Value: "false"}},
+					},
+				},
+			},
+		}
+		putSegIdx := func(segID, idxID, buildID UniqueID, state commonpb.IndexState) {
+			segMap, _ := m.SegmentIndexes.GetOrInsert(segID, typeutil.NewConcurrentMap[UniqueID, *model.SegmentIndex]())
+			segMap.Insert(idxID, &model.SegmentIndex{
+				CollectionID: collID,
+				SegmentID:    segID,
+				IndexID:      idxID,
+				BuildID:      buildID,
+				IndexState:   state,
+			})
+		}
+		// segReady: visible finished, hidden not yet built -> must be treated as indexed.
+		putSegIdx(segReady, visibleIdxID, 1, commonpb.IndexState_Finished)
+		// segBothBuilt: BOTH visible and hidden finished -> len(states) > len(visibleIndexes), must still be indexed!
+		putSegIdx(segBothBuilt, visibleIdxID, 2, commonpb.IndexState_Finished)
+		putSegIdx(segBothBuilt, hiddenIdxID, 3, commonpb.IndexState_Finished)
+		// segUnbuilt: only hidden finished, visible still InProgress -> must remain unindexed!
+		putSegIdx(segUnbuilt, visibleIdxID, 4, commonpb.IndexState_InProgress)
+		putSegIdx(segUnbuilt, hiddenIdxID, 5, commonpb.IndexState_Finished)
+
+		got := m.GetUnindexedSegments(collID, []int64{segReady, segBothBuilt, segUnbuilt})
+		assert.Equal(t, []int64{segUnbuilt}, got)
+
+		// Collection with only hidden index returns nil (no visible index to wait on).
+		m.Indexes[collID][visibleIdxID].IndexParams = []*commonpb.KeyValuePair{{Key: common.IndexVisibleKey, Value: "false"}}
+		assert.Nil(t, m.GetUnindexedSegments(collID, []int64{segReady, segBothBuilt, segUnbuilt}))
+	})
 }
 
 func TestIndexMeta_GetUnIndexedSegmentIDsForIndexTask(t *testing.T) {

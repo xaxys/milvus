@@ -173,6 +173,44 @@ func hasIndexArtifact(info *querypb.FieldIndexInfo) bool {
 	return len(info.GetIndexFilePaths()) > 0
 }
 
+// skipRawCoveredColumns drops a field's or column group's binlogs from the
+// estimate when every child field in that entry can substitute index raw data
+// for its raw column. Under StorageV3/manifest mode, only vector fields skip
+// raw columns (scalar columns stay resident). Under non-StorageV3 binlog mode,
+// only non-primary fields carrying a single raw-capable index skip raw columns
+// (fields with two or more indexes keep their raw column loaded).
+func skipRawCoveredColumns(id2Binlogs map[int64]*datapb.FieldBinlog, skippableFields map[int64]bool, preferFieldData bool) {
+	if preferFieldData {
+		return
+	}
+	for key, fieldBinlog := range id2Binlogs {
+		childFields := fieldBinlog.GetChildFields()
+		if len(childFields) == 0 {
+			childFields = []int64{key}
+		}
+		allCovered := true
+		for _, fid := range childFields {
+			if !skippableFields[fid] {
+				allCovered = false
+				break
+			}
+		}
+		if allCovered {
+			delete(id2Binlogs, key)
+		}
+	}
+}
+
+func deleteFieldBinlogEntry(id2Binlogs map[int64]*datapb.FieldBinlog, fieldID int64) {
+	delete(id2Binlogs, fieldID)
+	for key, fieldBinlog := range id2Binlogs {
+		childFields := fieldBinlog.GetChildFields()
+		if len(childFields) == 1 && childFields[0] == fieldID {
+			delete(id2Binlogs, key)
+		}
+	}
+}
+
 func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentFinalEstimateOptions, runner Runner) (SegmentResourceUsage, error) {
 	if schema == nil {
 		return SegmentResourceUsage{}, merr.WrapErrServiceInternalMsg("collection schema is nil")
@@ -180,6 +218,10 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 	if loadInfo == nil {
 		return SegmentResourceUsage{}, merr.WrapErrServiceInternalMsg("segment load info is nil")
 	}
+
+	isStorageV3 := loadInfo.GetStorageVersion() == storage.StorageV3 || loadInfo.GetManifestPath() != ""
+	skippableFields := make(map[int64]bool)
+	fieldIndexCounts := make(map[int64]int)
 
 	options = options.normalized()
 	schemaHelper, err := typeutil.CreateSchemaHelper(schema)
@@ -218,12 +260,20 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 		evictable.MemoryBytes += estimate.FinalMemoryBytes
 		evictable.DiskBytes += estimate.FinalDiskBytes
 
-		if estimate.HasRawData && !options.PreferFieldDataWhenIndexHasRawData {
-			delete(id2Binlogs, fieldID)
+		isVector := typeutil.IsVectorType(fieldSchema.GetDataType())
+		rawCapable := estimate.HasRawData && !fieldSchema.GetIsPrimaryKey() && (!isStorageV3 || isVector)
+		fieldIndexCounts[fieldID]++
+		if fieldIndexCounts[fieldID] == 1 {
+			skippableFields[fieldID] = rawCapable
+		} else {
+			skippableFields[fieldID] = false
+		}
+
+		if rawCapable && !options.PreferFieldDataWhenIndexHasRawData {
 			continue
 		}
 
-		if !typeutil.IsVectorType(fieldSchema.GetDataType()) {
+		if !isVector {
 			continue
 		}
 
@@ -235,9 +285,11 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 				fieldIndexInfo.GetBuildID())
 		}
 		if metricType == metric.BM25 {
-			delete(id2Binlogs, fieldID)
+			deleteFieldBinlogEntry(id2Binlogs, fieldID)
 		}
 	}
+
+	skipRawCoveredColumns(id2Binlogs, skippableFields, options.PreferFieldDataWhenIndexHasRawData)
 
 	for fieldID, fieldBinlog := range id2Binlogs {
 		fieldIDs := fieldBinlog.GetChildFields()
@@ -340,6 +392,9 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 //   - when tiered eviction is disabled, the result is the max resource usage of both
 //     the segment evictable and inevictable part
 func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentLoadingEstimateOptions, runner Runner) (SegmentResourceUsage, error) {
+	isStorageV3 := loadInfo.GetStorageVersion() == storage.StorageV3 || loadInfo.GetManifestPath() != ""
+	skippableFields := make(map[int64]bool)
+	fieldIndexCounts := make(map[int64]int)
 	var segMemoryLoadingSize, segDiskLoadingSize uint64
 	var indexMemorySize uint64
 	var fieldGPUMemorySize []uint64
@@ -387,11 +442,18 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 				fieldGPUMemorySize = append(fieldGPUMemorySize, estimateResult.MaxMemoryBytes)
 			}
 
+			rawCapable := estimateResult.HasRawData && !fieldSchema.GetIsPrimaryKey() && (!isStorageV3 || isVectorType)
+			fieldIndexCounts[fieldID]++
+			if fieldIndexCounts[fieldID] == 1 {
+				skippableFields[fieldID] = rawCapable
+			} else {
+				skippableFields[fieldID] = false
+			}
+
 			// could skip binlog or
 			// could be missing for new field or storage v2 group 0
-			if estimateResult.HasRawData &&
+			if rawCapable &&
 				!options.PreferFieldDataWhenIndexHasRawData {
-				delete(id2Binlogs, fieldID)
 				continue
 			}
 
@@ -410,12 +472,14 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 			}
 			// skip raw data for BM25 index
 			if metricType == metric.BM25 {
-				delete(id2Binlogs, fieldID)
+				deleteFieldBinlogEntry(id2Binlogs, fieldID)
 			}
 		}
 	}
 
 	// PART 2: calculate size of binlogs
+	skipRawCoveredColumns(id2Binlogs, skippableFields, options.PreferFieldDataWhenIndexHasRawData)
+
 	for fieldID, fieldBinlog := range id2Binlogs {
 		fieldIDs := fieldBinlog.GetChildFields()
 		// legacy default split

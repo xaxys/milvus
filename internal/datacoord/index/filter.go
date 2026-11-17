@@ -24,6 +24,8 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -44,8 +46,12 @@ func FilterInIndexedSegments(ctx context.Context, handler meta.Handler, indexMet
 
 	ret := make([]*meta.SegmentInfo, 0)
 	for collection, segmentList := range collectionSegments {
-		// No segments will be filtered if there are no indices in the collection.
-		if skipNoIndexCollection && !indexMeta.HasIndex(collection) {
+		allIndices := indexMeta.GetIndexesForCollection(collection, "")
+		visibleIndices := lo.Filter(allIndices, func(idx *model.Index, _ int) bool {
+			return common.IsIndexInfoVisible(idx.IndexParams, idx.UserIndexParams)
+		})
+		// No segments will be filtered if there are no visible indices in the collection.
+		if skipNoIndexCollection && len(visibleIndices) == 0 {
 			ret = append(ret, segmentList...)
 			continue
 		}
@@ -66,10 +72,9 @@ func FilterInIndexedSegments(ctx context.Context, handler meta.Handler, indexMet
 			targetFieldIds = append(targetFieldIds, field.GetFieldID())
 		}
 
-		// include all scalar fields with index
+		// include all scalar fields with visible index
 		if paramtable.Get().DataCoordCfg.DVForceAllIndexReady.GetAsBool() {
-			indices := indexMeta.GetIndexesForCollection(collection, "")
-			for _, index := range indices {
+			for _, index := range visibleIndices {
 				targetFieldIds = append(targetFieldIds, index.FieldID)
 			}
 		}

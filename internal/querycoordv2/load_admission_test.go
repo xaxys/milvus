@@ -36,7 +36,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querycoordv2/params"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
 	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
-	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
+	"github.com/milvus-io/milvus/internal/views/coord/loadmgr/loadmgrtest"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -165,7 +165,7 @@ func (f *admissionFixture) loadCollection(t *testing.T, req *querypb.LoadCollect
 	t.Helper()
 	s := &Server{meta: f.meta, broker: f.broker}
 	current := s.getCurrentLoadConfig(context.Background(), req.GetCollectionID())
-	s.qviewsRuntime = &qviewsRuntime{loadConfigStore: &loadmgr.LoadConfigStore{}}
+	s.qviewsRuntime = &qviewsRuntime{loadConfigStore: loadmgrtest.NewIndexOnlyStore()}
 	currentConfig := mockey.Mock((*Server).getCurrentLoadConfig).Return(current).Build()
 	defer currentConfig.UnPatch()
 	var origin func(context.Context, *meta.Meta, []string, int32, bool) (map[string]int, error)

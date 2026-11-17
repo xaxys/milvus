@@ -84,12 +84,13 @@ type segmentBinding struct {
 }
 
 type preparedSegmentRead struct {
-	schema   int32
-	load     uint64
-	manifest int64
-	snapshot *SegmentLoadInfoSnapshot
-	base     *segmentBase
-	read     segments.ReadState
+	schema        int32
+	load          uint64
+	manifest      int64
+	loadedIndexes map[int64]struct{}
+	snapshot      *SegmentLoadInfoSnapshot
+	base          *segmentBase
+	read          segments.ReadState
 }
 
 type segmentBase struct {
@@ -108,15 +109,16 @@ type segmentBase struct {
 // A resource remains in the registry through Closing. Bindings arriving during
 // closure wait for its done channel before installing a replacement owner.
 type segmentResource struct {
-	manager      *SegmentResourceManager
-	id           int64
-	collectionID int64
-	ctx          context.Context
-	cancel       context.CancelFunc
-	bindings     []*segmentBinding
-	snapshot     *SegmentLoadInfoSnapshot
-	bases        []*segmentBase
-	reads        []*preparedSegmentRead
+	manager             *SegmentResourceManager
+	id                  int64
+	collectionID        int64
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	bindings            []*segmentBinding
+	snapshot            *SegmentLoadInfoSnapshot
+	snapshotLoadVersion uint64
+	bases               []*segmentBase
+	reads               []*preparedSegmentRead
 	// scheduled covers only running or immediately queued work, never backoff.
 	taskHandle         nodescheduler.TaskHandle
 	prioritySelections int
@@ -356,7 +358,12 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 			r.dirty = true
 			b = nil
 		}
-		if b != nil && (b.refreshSnapshot || r.snapshot == nil || snapshotManifestVersion(*r.snapshot) < b.manifest || (b.manifest == 0 && b.snapshot == nil)) {
+		if b != nil && (b.refreshSnapshot ||
+			r.snapshot == nil ||
+			snapshotManifestVersion(*r.snapshot) < b.manifest ||
+			(b.manifest == 0 && b.snapshot == nil) ||
+			r.snapshotNeedsIndexRefreshLocked(b)) {
+			requestedLoadVer := b.view.req.Meta.GetLoadInfoVersion()
 			m.mu.Unlock()
 			ctx, cancel := mergeTaskContext(schedulerCtx, r.ctx)
 			fetchTimer := loadInfoFetch.Begin()
@@ -381,6 +388,9 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 					snapshot.LoadInfo = proto.Clone(snapshot.LoadInfo).(*querypb.SegmentLoadInfo)
 					snapshot.ManifestIndexes = typeutil.Clone(snapshot.ManifestIndexes)
 					r.snapshot = &snapshot
+					if requestedLoadVer > r.snapshotLoadVersion {
+						r.snapshotLoadVersion = requestedLoadVer
+					}
 					if b.manifest == 0 {
 						b.snapshot = r.snapshot
 					}
@@ -545,8 +555,93 @@ func readMatchesBinding(read *preparedSegmentRead, b *segmentBinding) bool {
 			return false
 		}
 	}
-	return read.schema == b.view.req.Meta.GetSchemaVersion() && read.load == b.view.req.Meta.GetLoadInfoVersion() &&
-		read.manifest >= b.manifest && (!typeutil.IsExternalCollection(b.view.collection.Schema()) || b.manifest == 0 || read.manifest == b.manifest)
+	if read.schema != b.view.req.Meta.GetSchemaVersion() ||
+		read.load != b.view.req.Meta.GetLoadInfoVersion() ||
+		read.manifest < b.manifest ||
+		(typeutil.IsExternalCollection(b.view.collection.Schema()) && b.manifest != 0 && read.manifest != b.manifest) {
+		return false
+	}
+	return readCoversRequiredIndexes(read, b)
+}
+
+func snapshotPresentIndexIDs(snapshot SegmentLoadInfoSnapshot) map[int64]struct{} {
+	present := make(map[int64]struct{}, len(snapshot.LoadInfo.GetIndexInfos())+
+		len(snapshot.ManifestIndexes.GetSummaries())+
+		len(snapshot.ManifestIndexes.GetFinishedTasks()))
+	for _, info := range snapshot.LoadInfo.GetIndexInfos() {
+		present[info.GetIndexID()] = struct{}{}
+	}
+	for _, summary := range snapshot.ManifestIndexes.GetSummaries() {
+		present[summary.GetIndexId()] = struct{}{}
+	}
+	for _, task := range snapshot.ManifestIndexes.GetFinishedTasks() {
+		present[task.GetIndexID()] = struct{}{}
+	}
+	return present
+}
+
+func readCoversRequiredIndexes(read *preparedSegmentRead, b *segmentBinding) bool {
+	if b.view.collection == nil {
+		return true
+	}
+	required := b.view.collection.IndexInfos()
+	if len(required) == 0 {
+		return true
+	}
+	missingRequired := false
+	for _, req := range required {
+		if _, ok := read.loadedIndexes[req.GetIndexID()]; !ok {
+			missingRequired = true
+			break
+		}
+	}
+	if !missingRequired {
+		return true
+	}
+	r := b.resource
+	if r == nil {
+		return true
+	}
+	if b.manifest > 0 && r.snapshotLoadVersion < b.view.req.Meta.GetLoadInfoVersion() {
+		return false
+	}
+	snapshot := read.snapshot
+	if snapshot == nil {
+		snapshot = b.snapshot
+	}
+	if snapshot == nil {
+		snapshot = r.snapshot
+	}
+	if snapshot == nil {
+		return false
+	}
+	present := snapshotPresentIndexIDs(*snapshot)
+	for _, req := range required {
+		id := req.GetIndexID()
+		if _, loaded := read.loadedIndexes[id]; !loaded {
+			if _, inSnapshot := present[id]; inSnapshot {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func snapshotCoversRequiredIndexes(snapshot SegmentLoadInfoSnapshot, collection CollectionRuntime) bool {
+	if collection == nil {
+		return true
+	}
+	required := collection.IndexInfos()
+	if len(required) == 0 {
+		return true
+	}
+	present := snapshotPresentIndexIDs(snapshot)
+	for _, req := range required {
+		if _, ok := present[req.GetIndexID()]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *segmentResource) validateSnapshot(snapshot SegmentLoadInfoSnapshot) error {
@@ -566,6 +661,16 @@ func (r *segmentResource) validateSnapshot(snapshot SegmentLoadInfoSnapshot) err
 		return merr.WrapErrServiceNotReadyMsg("segment %d has no certified transform replay cursor", r.id)
 	}
 	return nil
+}
+
+func (r *segmentResource) snapshotNeedsIndexRefreshLocked(b *segmentBinding) bool {
+	if b.manifest <= 0 || r.snapshot == nil || b.view.collection == nil {
+		return false
+	}
+	if r.snapshotLoadVersion >= b.view.req.Meta.GetLoadInfoVersion() {
+		return false
+	}
+	return !snapshotCoversRequiredIndexes(*r.snapshot, b.view.collection)
 }
 
 func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collection CollectionRuntime, snapshot SegmentLoadInfoSnapshot) (_ *preparedSegmentRead, err error) {
@@ -673,6 +778,10 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 		m.mu.Unlock()
 		go r.catchup(base)
 	}
+	loadedIndexes := make(map[int64]struct{}, len(info.GetIndexInfos()))
+	for _, index := range info.GetIndexInfos() {
+		loadedIndexes[index.GetIndexID()] = struct{}{}
+	}
 	// Only this operation uses the filtered copy; the base retains the immutable source snapshot.
 	snapshot.LoadInfo = info
 	onLoadedStartedAt := time.Now()
@@ -682,7 +791,14 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 	if err != nil {
 		return nil, err
 	}
-	return &preparedSegmentRead{schema: b.view.req.Meta.GetSchemaVersion(), load: b.view.req.Meta.GetLoadInfoVersion(), manifest: snapshotManifestVersion(snapshot), base: base, read: read}, nil
+	return &preparedSegmentRead{
+		schema:        b.view.req.Meta.GetSchemaVersion(),
+		load:          b.view.req.Meta.GetLoadInfoVersion(),
+		manifest:      snapshotManifestVersion(snapshot),
+		loadedIndexes: loadedIndexes,
+		base:          base,
+		read:          read,
+	}, nil
 }
 
 func (r *segmentResource) catchup(base *segmentBase) {

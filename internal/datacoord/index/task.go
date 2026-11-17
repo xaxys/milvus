@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
+	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -257,9 +258,30 @@ func (it *indexBuildTask) finishUnpublishedTask(ctx context.Context, result *wor
 	}
 	if result.GetState() == commonpb.IndexState_Finished {
 		it.meta.RecomputeDataView(ctx, it.CollectionID)
+		if err := it.advancePublishedVisibleIndex(ctx, result); err != nil {
+			return err
+		}
 	}
 	it.SetState(indexpb.JobState(result.GetState()), result.GetFailReason())
 	return nil
+}
+
+func (it *indexBuildTask) advancePublishedVisibleIndex(ctx context.Context, result *workerpb.IndexTaskInfo) error {
+	if len(result.GetIndexFileKeys()) == 0 || it.meta == nil || it.indexMeta == nil {
+		return nil
+	}
+	segment := it.meta.GetSegment(ctx, it.SegmentID)
+	if segment == nil || !meta.IsSegmentHealthy(segment) {
+		return nil
+	}
+	indexes := it.indexMeta.GetIndexesByID(it.CollectionID, []int64{it.IndexID})
+	if len(indexes) == 0 || indexes[0] == nil || indexes[0].IsDeleted {
+		return nil
+	}
+	if !common.IsIndexInfoVisible(indexes[0].IndexParams, indexes[0].UserIndexParams) {
+		return nil
+	}
+	return qvresource.AdvancePublishedIndexes(ctx, it.CollectionID)
 }
 
 // publishIndexToManifest records a completed StorageV3 index build in the

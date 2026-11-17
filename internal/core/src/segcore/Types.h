@@ -54,8 +54,9 @@ struct LoadIndexInfo {
     std::map<std::string, std::string> index_params;
     std::vector<std::string> index_files;
     index::IndexPtr index;
-    // Pending factory, moved into the inventory entry during registration.
+    // Pending factory and registration metadata, moved/consumed during registration.
     IndexInventory::Factory lazy_index_factory;
+    std::optional<IndexRegistration> lazy_registration;
     // Query metadata captured when the Index is created.
     std::string index_family;
     DataType index_value_type{DataType::NONE};
@@ -105,6 +106,7 @@ struct LoadIndexInfo {
           index_files(other.index_files),
           index(nullptr),
           lazy_index_factory(nullptr),
+          lazy_registration(std::nullopt),
           index_family(other.index_family),
           index_value_type(other.index_value_type),
           index_caps(other.index_caps),
@@ -139,6 +141,7 @@ struct LoadIndexInfo {
             index_files = other.index_files;
             index = nullptr;
             lazy_index_factory = nullptr;
+            lazy_registration.reset();
             index_family = other.index_family;
             index_value_type = other.index_value_type;
             index_caps = other.index_caps;

@@ -39,9 +39,11 @@ import (
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/views/coord/loadmgr/loadmgrtest"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
@@ -402,7 +404,10 @@ func TestRequiredLoadResourceAppliesCollectionMmap(t *testing.T) {
 			if test.field != "" {
 				field.TypeParams = []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: test.field}}
 			}
-			server := &Server{broker: newAutoscalePrecheckTestBroker(t, nil, nil, nil)}
+			server := &Server{
+				broker:        newAutoscalePrecheckTestBroker(t, nil, nil, nil),
+				qviewsRuntime: &qviewsRuntime{loadConfigStore: loadmgrtest.NewIndexOnlyStore()},
+			}
 
 			usage, err := server.requiredLoadResourceByRG(context.Background(), req)
 
@@ -497,9 +502,10 @@ func newAutoscalePrecheckTestServer(t *testing.T, cluster session.Cluster) *Serv
 	metaManager := meta.NewMeta(nil, catalog, nodeManager, store)
 	metaManager.HandleNodeUp(context.Background(), 1)
 	return &Server{
-		meta:    metaManager,
-		nodeMgr: nodeManager,
-		cluster: cluster,
+		meta:          metaManager,
+		nodeMgr:       nodeManager,
+		cluster:       cluster,
+		qviewsRuntime: &qviewsRuntime{loadConfigStore: loadmgrtest.NewIndexOnlyStore()},
 	}
 }
 
@@ -1303,7 +1309,17 @@ func TestRequiredLoadResourceUsesProjectedIndexResources(t *testing.T) {
 			}
 			broker.EXPECT().GetSegmentInfoForResourceEstimation(mock.Anything, segment.GetCollectionID(), id).
 				Return([]*datapb.SegmentInfo{segment}, map[int64][]*querypb.FieldIndexInfo{id: {index}}, nil).Once()
-			got, err := (&Server{broker: broker}).requiredLoadResourceByRG(t.Context(), req)
+			server := &Server{
+				broker: broker,
+				qviewsRuntime: &qviewsRuntime{
+					loadConfigStore: loadmgrtest.NewIndexOnlyStore(&indexpb.IndexInfo{
+						CollectionID: req.CollectionInfo.ID,
+						FieldID:      100,
+						IndexID:      5,
+					}),
+				},
+			}
+			got, err := server.requiredLoadResourceByRG(t.Context(), req)
 			require.NoError(t, err)
 
 			legacy := typeutil.Clone(index)

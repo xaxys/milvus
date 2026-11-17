@@ -17,6 +17,8 @@
 package meta
 
 import (
+	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -108,13 +110,21 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 	// collection, with no top-level or sub-field vector, leaves the vector set
 	// empty: the term would otherwise be vacuously satisfied, so degrade to
 	// "every scalar index on the collection is Finished" (design §5.3, O3).
-	if m.IndexCatalog != nil && m.IndexCatalog.HasIndex(collection.ID) {
-		r.HasIndex = true
-		r.TargetFieldIDs = append(r.TargetFieldIDs, vectorFieldIDs...)
-		if len(vectorFieldIDs) == 0 || Params.DataCoordCfg.DVForceAllIndexReady.GetAsBool() {
-			for _, index := range m.IndexCatalog.GetIndexesForCollection(collection.ID, "") {
-				r.TargetFieldIDs = append(r.TargetFieldIDs, index.FieldID)
+	if m.IndexCatalog != nil {
+		var visibleIndexes []*model.Index
+		for _, index := range m.IndexCatalog.GetIndexesForCollection(collection.ID, "") {
+			if common.IsIndexInfoVisible(index.IndexParams, index.UserIndexParams) {
+				visibleIndexes = append(visibleIndexes, index)
 			}
+		}
+		if len(visibleIndexes) > 0 {
+			r.TargetFieldIDs = append(r.TargetFieldIDs, vectorFieldIDs...)
+			if len(vectorFieldIDs) == 0 || Params.DataCoordCfg.DVForceAllIndexReady.GetAsBool() {
+				for _, index := range visibleIndexes {
+					r.TargetFieldIDs = append(r.TargetFieldIDs, index.FieldID)
+				}
+			}
+			r.HasIndex = len(r.TargetFieldIDs) > 0
 		}
 	}
 	return r

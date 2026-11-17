@@ -15,3 +15,13 @@ func PublishIndexes(ctx context.Context, collectionID int64) error {
 	}
 	return r.LoadManager.RefreshIndexes(ctx, collectionID)
 }
+
+// AdvancePublishedIndexes advances LoadInfoVersion for an active loaded
+// collection when a non-manifest visible segment index artifact becomes ready.
+func AdvancePublishedIndexes(ctx context.Context, collectionID int64) error {
+	r := Resource()
+	if r == nil || r.LoadManager == nil {
+		return nil
+	}
+	return r.LoadManager.AdvanceIndexVersion(ctx, collectionID)
+}

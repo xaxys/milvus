@@ -35,7 +35,6 @@ import (
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/cache"
-	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr/loadmgrtest"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -93,7 +92,7 @@ func TestLoadCallbacksRecordDemandAfterBroadcast(t *testing.T) {
 					WithBody(&messagespb.AlterLoadConfigMessageBody{}).
 					WithBroadcast([]string{"_ctrl_channel"}).MustBuildBroadcast()
 				mockey.Mock(job.GenerateAlterLoadConfigMessage).Return(msg, nil).Build()
-				server.qviewsRuntime = &qviewsRuntime{loadConfigStore: &loadmgr.LoadConfigStore{}}
+				server.qviewsRuntime = &qviewsRuntime{loadConfigStore: loadmgrtest.NewIndexOnlyStore()}
 				mockey.Mock((*Server).generateAlterLoadConfigMessageForLoadCollection).Return(msg, nil).Build()
 				bapi := mock_broadcaster.NewMockBroadcastAPI(t)
 				bapi.EXPECT().Close().Return().Once()

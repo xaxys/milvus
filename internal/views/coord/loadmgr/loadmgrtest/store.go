@@ -17,10 +17,20 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+// NewIndexOnlyStore returns an in-memory LoadConfigStore wired with an Indexes
+// provider for unit tests that do not exercise etcd persistence.
+func NewIndexOnlyStore(indexes ...*indexpb.IndexInfo) *loadmgr.LoadConfigStore {
+	catalog := catalogkv.NewCollectionLoadInfoCatalog(nil)
+	return loadmgr.NewTestLoadConfigStore(catalog, func(int64, ...int64) []*indexpb.IndexInfo {
+		return indexes
+	})
+}
 
 // Dependencies use a unique metadata root and keep one allocator across recovery.
 // Tests that need particular index/schema metadata replace the relevant provider.

@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
+	"github.com/milvus-io/milvus/internal/views/coord/loadmgr/loadmgrtest"
 	ext "github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -153,7 +154,7 @@ func TestLoadCollectionBroadcastAppliesTheCompletedPlacement(t *testing.T) {
 	s := &Server{
 		broker:        meta.NewMockBroker(t),
 		meta:          newViewMeta(&metacache.CollectionInfo{ID: collectionID, Partitions: []int64{1}, Schema: &schemapb.CollectionSchema{}}),
-		qviewsRuntime: &qviewsRuntime{loadConfigStore: &loadmgr.LoadConfigStore{}},
+		qviewsRuntime: &qviewsRuntime{loadConfigStore: loadmgrtest.NewIndexOnlyStore()},
 	}
 	var captured *capturedPlacement
 	mockey.PatchConvey("a load naming one resource group carries the other's placement", t, func() {
@@ -259,7 +260,7 @@ func TestLoadCollectionBroadcastOfABareRequestKeepsThePlacementItAsksFor(t *test
 	s := &Server{
 		broker:        meta.NewMockBroker(t),
 		meta:          newViewMeta(&metacache.CollectionInfo{ID: collectionID, Partitions: []int64{1}, Schema: &schemapb.CollectionSchema{}}),
-		qviewsRuntime: &qviewsRuntime{loadConfigStore: &loadmgr.LoadConfigStore{}},
+		qviewsRuntime: &qviewsRuntime{loadConfigStore: loadmgrtest.NewIndexOnlyStore()},
 	}
 	var captured *capturedPlacement
 	mockey.PatchConvey("a load naming no resource group states the whole placement", t, func() {
@@ -394,7 +395,7 @@ func TestAStockLoadCollectionBroadcastStatesTheWholePlacement(t *testing.T) {
 	s := &Server{
 		broker:        meta.NewMockBroker(t),
 		meta:          newViewMeta(&metacache.CollectionInfo{ID: collectionID, Partitions: []int64{1}, Schema: &schemapb.CollectionSchema{}}),
-		qviewsRuntime: &qviewsRuntime{loadConfigStore: &loadmgr.LoadConfigStore{}},
+		qviewsRuntime: &qviewsRuntime{loadConfigStore: loadmgrtest.NewIndexOnlyStore()},
 	}
 	var captured *capturedPlacement
 	mockey.PatchConvey("a stock load naming one resource group states the whole placement", t, func() {

@@ -316,12 +316,17 @@ func (s *Server) requiredLoadResourceByRG(ctx context.Context, req *job.AlterLoa
 		maps.Copy(indexes, legacy)
 	}
 
+	expectedIndexes := indexes
+	if allowedIDs, ok := s.expectedAllowedIndexIDs(collectionID, req.CollectionInfo.Schema); ok {
+		expectedIndexes = filterIndexesByIndexIDs(indexes, allowedIDs)
+	}
+
 	expectedUsage, err := estimateLoadResourceForLoadConfig(
 		ctx,
 		req.CollectionInfo.Schema,
 		req.CollectionInfo.Properties,
 		segments,
-		indexes,
+		expectedIndexes,
 		req.Expected.ExpectedLoadFields,
 	)
 	if err != nil {
@@ -337,6 +342,10 @@ func (s *Server) requiredLoadResourceByRG(ctx context.Context, req *job.AlterLoa
 		currentPartitionSet := typeutil.NewSet(req.Current.GetPartitionIDs()...)
 		currentSegments := filterSegmentsByPartitionIDs(segments, currentPartitionSet)
 		if len(currentSegments) > 0 {
+			currentIndexes := indexes
+			if activeIDs, ok := s.currentAllowedIndexIDs(collectionID); ok {
+				currentIndexes = filterIndexesByIndexIDs(indexes, activeIDs)
+			}
 			currentUsage, err = estimateLoadResourceForLoadConfig(
 				ctx,
 				// The live collection view. This used to prefer a schema
@@ -345,7 +354,7 @@ func (s *Server) requiredLoadResourceByRG(ctx context.Context, req *job.AlterLoa
 				req.CollectionInfo.Schema,
 				req.CollectionInfo.Properties,
 				currentSegments,
-				indexes,
+				currentIndexes,
 				req.Current.GetLoadFields(),
 			)
 			if err != nil {
@@ -356,6 +365,55 @@ func (s *Server) requiredLoadResourceByRG(ctx context.Context, req *job.AlterLoa
 	}
 
 	return buildRequiredLoadResourceByRGForLoadConfig(expectedUsage, currentUsage, currentReplicasNumber, req.Expected.ExpectedReplicaNumber), nil
+}
+
+func (s *Server) expectedAllowedIndexIDs(
+	collectionID int64,
+	schema *schemapb.CollectionSchema,
+) (typeutil.Set[int64], bool) {
+	if s.qviewsRuntime == nil || s.qviewsRuntime.loadConfigStore == nil {
+		return nil, false
+	}
+	resolved := s.qviewsRuntime.loadConfigStore.ResolveSchemaFields(collectionID, schema)
+	ids := typeutil.NewSet[int64]()
+	for _, field := range resolved {
+		ids.Insert(field.GetIndexIds()...)
+	}
+	return ids, true
+}
+
+func (s *Server) currentAllowedIndexIDs(collectionID int64) (typeutil.Set[int64], bool) {
+	if s.qviewsRuntime == nil || s.qviewsRuntime.loadConfigStore == nil {
+		return nil, false
+	}
+	cfg := s.qviewsRuntime.loadConfigStore.GetConfig(collectionID)
+	if cfg == nil {
+		return nil, false
+	}
+	ids := typeutil.NewSet[int64]()
+	for _, field := range cfg.RequiredFields {
+		ids.Insert(field.GetIndexIds()...)
+	}
+	return ids, true
+}
+
+func filterIndexesByIndexIDs(indexes map[int64][]*querypb.FieldIndexInfo, allowedIDs typeutil.Set[int64]) map[int64][]*querypb.FieldIndexInfo {
+	if len(indexes) == 0 {
+		return nil
+	}
+	filtered := make(map[int64][]*querypb.FieldIndexInfo, len(indexes))
+	for segmentID, infos := range indexes {
+		kept := lo.Filter(infos, func(info *querypb.FieldIndexInfo, _ int) bool {
+			return allowedIDs.Contain(info.GetIndexID())
+		})
+		if len(kept) > 0 {
+			filtered[segmentID] = kept
+		}
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	return filtered
 }
 
 func estimateLoadResourceForLoadConfig(ctx context.Context, schema *schemapb.CollectionSchema, collectionProperties []*commonpb.KeyValuePair, segments []*datapb.SegmentInfo, indexes map[int64][]*querypb.FieldIndexInfo, loadFields []int64) (autoscaleResourceUsage, error) {

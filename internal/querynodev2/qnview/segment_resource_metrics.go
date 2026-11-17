@@ -59,17 +59,18 @@ func (m *SegmentResourceManager) SegmentMetrics(collectionID, nodeID int64) []*m
 		item.LoadedInsertRowCount = max(item.LoadedInsertRowCount, s.InsertCount())
 		for _, index := range s.Indexes() {
 			info := index.IndexInfo
+			hasRawData := segments.IndexedFieldHasRawData(s, index)
 			found := false
 			for _, existing := range item.IndexedFields {
-				if existing.IndexFieldID == info.FieldID && existing.BuildID == info.BuildID {
+				if existing.IndexFieldID == info.FieldID && existing.IndexID == info.IndexID && existing.BuildID == info.BuildID {
 					existing.IsLoaded = existing.IsLoaded || index.IsLoaded
-					existing.HasRawData = existing.HasRawData || s.HasRawData(info.FieldID)
+					existing.HasRawData = existing.HasRawData || hasRawData
 					found = true
 					break
 				}
 			}
 			if !found {
-				item.IndexedFields = append(item.IndexedFields, &metricsinfo.IndexedField{IndexFieldID: info.FieldID, IndexID: info.IndexID, IndexSize: info.IndexSize, BuildID: info.BuildID, IsLoaded: index.IsLoaded, HasRawData: s.HasRawData(info.FieldID)})
+				item.IndexedFields = append(item.IndexedFields, &metricsinfo.IndexedField{IndexFieldID: info.FieldID, IndexID: info.IndexID, IndexSize: info.IndexSize, BuildID: info.BuildID, IsLoaded: index.IsLoaded, HasRawData: hasRawData})
 			}
 		}
 	}

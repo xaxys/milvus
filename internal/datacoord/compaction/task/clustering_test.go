@@ -784,6 +784,41 @@ func (s *ClusteringCompactionTaskSuite) TestProcessIndexingState() {
 		s.True(task.Process())
 		s.Equal(datapb.CompactionTaskState_completed, task.GetTaskProto().GetState())
 	})
+
+	s.Run("hidden index does not block clustering compaction", func() {
+		task := s.generateBasicTask(false)
+		task.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_indexing))
+		err := s.dm.indexMeta.CreateIndex(context.TODO(), &model.Index{
+			CollectionID: 1,
+			FieldID:      3,
+			IndexID:      3,
+		})
+		s.NoError(err)
+		err = s.dm.indexMeta.CreateIndex(context.TODO(), &model.Index{
+			CollectionID: 1,
+			FieldID:      3,
+			IndexID:      4,
+			IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexVisibleKey, Value: "false"}},
+		})
+		s.NoError(err)
+
+		// Visible index (3) is Finished on result segments; hidden index (4) is Unissued.
+		s.dm.indexMeta.UpdateSegmentIndex(&model.SegmentIndex{
+			IndexID:      3,
+			SegmentID:    1000,
+			CollectionID: 1,
+			IndexState:   commonpb.IndexState_Finished,
+		})
+		s.dm.indexMeta.UpdateSegmentIndex(&model.SegmentIndex{
+			IndexID:      3,
+			SegmentID:    1100,
+			CollectionID: 1,
+			IndexState:   commonpb.IndexState_Finished,
+		})
+
+		s.True(task.Process())
+		s.Equal(datapb.CompactionTaskState_completed, task.GetTaskProto().GetState())
+	})
 }
 
 func (s *ClusteringCompactionTaskSuite) TestProcessAnalyzingState() {

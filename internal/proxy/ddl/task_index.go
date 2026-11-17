@@ -773,7 +773,7 @@ func (t *AlterIndexTask) PreExecute(ctx context.Context) error {
 	// 	return err
 	// }
 
-	if !alterOnlyTouchesVisible(t.req.GetExtraParams(), t.req.GetDeleteKeys()) {
+	if !common.AlterOnlyTouchesVisible(t.req.GetExtraParams(), t.req.GetDeleteKeys()) {
 		loaded, err := isCollectionLoaded(ctx, t.mixCoord, collection)
 		if err != nil {
 			return err
@@ -784,23 +784,6 @@ func (t *AlterIndexTask) PreExecute(ctx context.Context) error {
 	}
 
 	return nil
-}
-
-func alterOnlyTouchesVisible(extraParams []*commonpb.KeyValuePair, deleteKeys []string) bool {
-	if len(extraParams) == 0 && len(deleteKeys) == 0 {
-		return false
-	}
-	for _, kv := range extraParams {
-		if kv.GetKey() != common.IndexVisibleKey {
-			return false
-		}
-	}
-	for _, key := range deleteKeys {
-		if key != common.IndexVisibleKey {
-			return false
-		}
-	}
-	return true
 }
 
 func (t *AlterIndexTask) Execute(ctx context.Context) error {

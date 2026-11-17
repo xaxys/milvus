@@ -208,10 +208,14 @@ void
 PrepareLazySealedIndexSlot(LoadIndexInfo& load_index_info);
 
 IndexRegistration
-MakeSealedIndexRegistration(const LoadIndexInfo& info);
+MakeSealedIndexRegistration(const LoadIndexInfo& info,
+                            bool has_raw_data = false);
+
+IndexRegistration
+MakeLazyTextIndexRegistration(const IndexKey& key, DataType value_type);
 
 IndexCapabilityEntry
-MakeSealedIndexCapability(const LoadIndexInfo& info);
+MakeSealedIndexCapability(const LoadIndexInfo& info, bool has_raw_data = false);
 
 void
 LoadIndexData(milvus::tracer::TraceContext& ctx,

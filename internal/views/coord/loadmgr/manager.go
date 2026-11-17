@@ -88,6 +88,24 @@ func (m *CollectionLoadManager) RefreshIndexes(ctx context.Context, collectionID
 	return nil
 }
 
+// AdvanceIndexVersion forces a new LoadInfoVersion for an active loaded
+// collection when a non-manifest visible segment index build completes after
+// the index DDL had already published the definition. Unloaded collections are
+// a no-op.
+func (m *CollectionLoadManager) AdvanceIndexVersion(ctx context.Context, collectionID int64) error {
+	m.store.collectionLocks.Lock(collectionID)
+	defer m.store.collectionLocks.Unlock(collectionID)
+	cfg := m.store.GetConfig(collectionID)
+	if cfg == nil {
+		return nil
+	}
+	if err := m.store.putLockedWithForce(ctx, cfg, true); err != nil {
+		return err
+	}
+	m.notifyCollection(collectionID)
+	return nil
+}
+
 // ReleaseCollection withdraws intent before the DDL callback starts shard teardown.
 func (m *CollectionLoadManager) ReleaseCollection(
 	ctx context.Context,

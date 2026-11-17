@@ -621,9 +621,11 @@ func (t *ClusteringCompactionTask) processIndexing() error {
 		}
 	}
 	// wait for segment indexed
-	collectionIndexes := t.indexMeta.GetIndexesForCollection(t.GetTaskProto().GetCollectionID(), "")
+	collectionIndexes := lo.Filter(t.indexMeta.GetIndexesForCollection(t.GetTaskProto().GetCollectionID(), ""), func(idx *model.Index, _ int) bool {
+		return common.IsIndexInfoVisible(idx.IndexParams, idx.UserIndexParams)
+	})
 	if len(collectionIndexes) == 0 {
-		mlog.Debug(context.TODO(), "the collection has no index, no need to do indexing")
+		mlog.Debug(context.TODO(), "the collection has no visible index, no need to do indexing")
 		return t.completeTask()
 	}
 	indexed := func() bool {

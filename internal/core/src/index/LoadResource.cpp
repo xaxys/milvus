@@ -316,7 +316,6 @@ ScalarIndexLoadResourceWithOverhead(
     uint64_t stream_memory_overhead) {
     const auto& index_type = index_params.at("index_type");
     LoadResourceRequest request{};
-    request.has_raw_data = false;
 
     if (index_type == milvus::index::ASCENDING_SORT) {
         // Old V3 sort files do not have idx_to_offsets and valid_bitset
@@ -340,7 +339,6 @@ ScalarIndexLoadResourceWithOverhead(
                                                     stream_memory_overhead);
             request.max_disk_cost = 0;
         }
-        request.has_raw_data = true;
     } else if (index_type == milvus::index::MARISA_TRIE ||
                index_type == milvus::index::MARISA_TRIE_UPPER) {
         if (mmap_enable) {
@@ -363,7 +361,6 @@ ScalarIndexLoadResourceWithOverhead(
                 SaturatingAdd(index_size_in_bytes, stream_memory_overhead);
             request.max_disk_cost = index_size_in_bytes;  // trie temp file
         }
-        request.has_raw_data = true;
     } else if (index_type == milvus::index::INVERTED_INDEX_TYPE ||
                index_type == milvus::index::NGRAM_INDEX_TYPE) {
         // Sealed nullable Tantivy indexes materialize an immutable validity
@@ -384,7 +381,6 @@ ScalarIndexLoadResourceWithOverhead(
                 std::max(resident_bytes, stream_memory_overhead);
         }
         request.max_disk_cost = index_size_in_bytes;
-        request.has_raw_data = false;
     } else if (index_type == milvus::index::RTREE_INDEX_TYPE) {
         request.final_memory_cost = SaturatingAdd(
             RTreeHeapBytes(num_rows),
@@ -397,7 +393,6 @@ ScalarIndexLoadResourceWithOverhead(
             SaturatingAdd(stream_memory_overhead,
                           sizeof(rtree_serialization_detail::FileReadBuffer)));
         request.max_disk_cost = index_size_in_bytes;
-        request.has_raw_data = false;
     } else if (index_type == milvus::index::FMINDEX_INDEX_TYPE) {
         // FM-index is a single flat blob. A LoadView (mmap) load views every
         // serialized array in place — wavelet words, sampled bitvector,
@@ -430,7 +425,6 @@ ScalarIndexLoadResourceWithOverhead(
                 SaturatingMultiply(index_size_in_bytes, uint64_t{2});
             request.max_disk_cost = 0;
         }
-        request.has_raw_data = false;
     } else if (index_type == milvus::index::BITMAP_INDEX_TYPE) {
         if (mmap_enable) {
             // V3 streaming: stream to temp file (mmap'd), then MMapIndexData
@@ -456,23 +450,19 @@ ScalarIndexLoadResourceWithOverhead(
                 SaturatingAdd(index_size_in_bytes, stream_memory_overhead));
             request.max_disk_cost = 0;
         }
-
-        request.has_raw_data = false;
     } else if (index_type == milvus::index::HYBRID_INDEX_TYPE) {
         request.final_memory_cost = index_size_in_bytes;
         request.final_disk_cost = index_size_in_bytes;
         request.max_memory_cost =
             SaturatingMultiply(index_size_in_bytes, uint64_t{2});
         request.max_disk_cost = index_size_in_bytes;
-        request.has_raw_data = false;
     } else {
         LOG_ERROR(
             "invalid index type to estimate scalar index load resource: {}",
             index_type);
         return LoadResourceRequest{0, 0, 0, 0, false};
     }
-    request.has_raw_data =
-        CanUseIndexRawDataForField(field_type, request.has_raw_data);
+    request.has_raw_data = ScalarIndexTypeHasRawData(field_type, index_type);
     request.final_memory_cost = SaturatingAdd(request.final_memory_cost,
                                               kScalarIndexFixedResidentBytes);
     request.max_memory_cost =
@@ -485,6 +475,14 @@ bool
 CanUseIndexRawDataForField(DataType field_type, bool has_raw_data) {
     return has_raw_data && field_type != DataType::ARRAY &&
            field_type != DataType::VECTOR_ARRAY && field_type != DataType::JSON;
+}
+
+bool
+ScalarIndexTypeHasRawData(DataType field_type, std::string_view index_type) {
+    const bool raw = index_type == ASCENDING_SORT ||
+                     index_type == MARISA_TRIE ||
+                     index_type == MARISA_TRIE_UPPER;
+    return CanUseIndexRawDataForField(field_type, raw);
 }
 
 LoadResourceRequest

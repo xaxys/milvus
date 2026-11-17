@@ -1154,7 +1154,8 @@ func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs 
 	matchedFields := typeutil.NewUniqueSet()
 
 	targetIndices := lo.Filter(lo.Values(fieldIndexes), func(index *model.Index, _ int) bool {
-		return fieldIDSet.Contain(index.FieldID) && !index.IsDeleted
+		return fieldIDSet.Contain(index.FieldID) && !index.IsDeleted &&
+			common.IsIndexInfoVisible(index.IndexParams, index.UserIndexParams)
 	})
 	for _, index := range targetIndices {
 		matchedFields.Insert(index.FieldID)
@@ -2014,18 +2015,25 @@ func (m *IndexMeta) GetSegmentsIndexStates(collectionID UniqueID, segmentIDs []U
 }
 
 func (m *IndexMeta) GetUnindexedSegments(collectionID int64, segmentIDs []int64) []int64 {
-	indexes := m.GetIndexesForCollection(collectionID, "")
+	indexes := lo.Filter(m.GetIndexesForCollection(collectionID, ""), func(idx *model.Index, _ int) bool {
+		return common.IsIndexInfoVisible(idx.IndexParams, idx.UserIndexParams)
+	})
 	if len(indexes) == 0 {
-		// doesn't have index
+		// doesn't have visible index
 		return nil
 	}
 	indexed := make([]int64, 0, len(segmentIDs))
 	segIndexStates := m.GetSegmentsIndexStates(collectionID, segmentIDs)
 	for segmentID, states := range segIndexStates {
-		indexStates := lo.Filter(lo.Values(states), func(state *indexpb.SegmentIndexState, _ int) bool {
-			return state.GetState() == commonpb.IndexState_Finished
-		})
-		if len(indexStates) == len(indexes) {
+		allVisibleFinished := true
+		for _, idx := range indexes {
+			state, ok := states[idx.IndexID]
+			if !ok || state.GetState() != commonpb.IndexState_Finished {
+				allVisibleFinished = false
+				break
+			}
+		}
+		if allVisibleFinished {
 			indexed = append(indexed, segmentID)
 		}
 	}

@@ -48,6 +48,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -78,6 +79,46 @@ type IndexedFieldInfo struct {
 	FieldBinlog *datapb.FieldBinlog
 	IndexInfo   *querypb.FieldIndexInfo
 	IsLoaded    bool
+}
+
+// IndexedFieldHasRawData reports whether a specific index carries raw field
+// data, rather than reading the segment's field-level HasRawData flag onto
+// every index when a field carries multiple scalar indexes.
+func IndexedFieldHasRawData(s Segment, index *IndexedFieldInfo) bool {
+	if index == nil || index.IndexInfo == nil {
+		return false
+	}
+	info := index.IndexInfo
+	indexType := common.GetIndexType(info.GetIndexParams())
+	switch indexparamcheck.CanonicalScalarIndexType(indexType) {
+	case indexparamcheck.IndexSTLSORT, indexparamcheck.IndexTRIE:
+		for _, kv := range info.GetIndexParams() {
+			if kv.GetKey() == common.JSONPathKey && kv.GetValue() != "" {
+				return false
+			}
+		}
+		if local, ok := s.(*LocalSegment); ok && local != nil && local.collection != nil && local.collection.Schema() != nil {
+			if field := typeutil.GetField(local.collection.Schema(), info.GetFieldID()); field != nil {
+				dt := field.GetDataType()
+				if dt == schemapb.DataType_JSON || dt == schemapb.DataType_Array || dt == schemapb.DataType_ArrayOfVector {
+					return false
+				}
+			}
+		}
+		return true
+	case indexparamcheck.IndexINVERTED,
+		indexparamcheck.IndexBitmap,
+		indexparamcheck.IndexHybrid,
+		indexparamcheck.IndexNGRAM,
+		indexparamcheck.IndexFMINDEX,
+		indexparamcheck.IndexRTREE:
+		return false
+	default:
+		if s == nil {
+			return false
+		}
+		return s.HasRawData(info.GetFieldID())
+	}
 }
 
 type baseSegment struct {

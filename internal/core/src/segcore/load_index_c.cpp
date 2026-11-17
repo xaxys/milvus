@@ -337,6 +337,7 @@ CleanLoadedIndex(CLoadIndexInfo c_load_index_info) {
         AssertInfo(load_index_info != nullptr, "load index info is null");
         load_index_info->index = nullptr;
         load_index_info->lazy_index_factory = nullptr;
+        load_index_info->lazy_registration.reset();
         return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS

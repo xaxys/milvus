@@ -824,3 +824,310 @@ func TestSegmentResourceReleaseDuringFailedPreparationPreservesSiblingSnapshot(t
 		f.drop(t, sibling)
 	})
 }
+
+func TestSegmentResourceRefreshesSnapshotWhenLoadInfoVersionAdvances(t *testing.T) {
+	mockey.PatchConvey("advancing LoadInfoVersion with missing required index refreshes StorageV3 snapshot once", t, func() {
+		f := setupResourceTest(t, nil)
+		f.dependencyMock.UnPatch()
+		mockey.Mock((*fakeQueryViewCollectionRuntimeManager).Acquire).To(func(_ *fakeQueryViewCollectionRuntimeManager, _ context.Context, view *qviews.QueryViewAtQueryNode) (CollectionRuntimeGuard, bool, error) {
+			loadVer := view.IntoProto().GetMeta().GetLoadInfoVersion()
+			var indexes []*indexpb.IndexInfo
+			if loadVer >= 2 {
+				indexes = []*indexpb.IndexInfo{{FieldID: 100, IndexID: 301}}
+			}
+			return &fakeCollectionRuntimeGuard{schemaVersion: 1, schema: &schemapb.CollectionSchema{Version: 1}, updatedIndexes: indexes}, false, nil
+		}).Build()
+
+		v1 := f.acquire(1, 1, 1)
+		f.await(t, 1)
+		require.EqualValues(t, 1, f.gets.Load())
+
+		// Re-LoadCollection bumps LoadInfoVersion (1 -> 2) requiring IndexID 301 without changing manifest version.
+		v2 := f.acquire(2, 1, 2)
+		f.await(t, 1)
+		require.EqualValues(t, 2, f.gets.Load())
+		require.EqualValues(t, 1, f.loads.Load(), "physical base is still shared")
+
+		f.drop(t, v1)
+		f.drop(t, v2)
+	})
+
+	mockey.PatchConvey("in-flight GetQueryViewSegmentLoadInfo does not stamp concurrent future LoadInfoVersion", t, func() {
+		f := setupResourceTest(t, nil)
+		entered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var getCall atomic.Int32
+		var indexBuilt atomic.Bool
+
+		f.getMock.UnPatch()
+		f.getMock = mockey.Mock((*resourceTestMetadata).GetQueryViewSegmentLoadInfo).To(func(_ *resourceTestMetadata, _ context.Context, collectionID, segmentID int64) (SegmentLoadInfoSnapshot, error) {
+			call := getCall.Add(1)
+			f.gets.Add(1)
+			snap := resourceSnapshot(collectionID, segmentID, f.manifest.Load())
+			if call == 1 {
+				close(entered)
+				<-releaseFirst
+			} else if indexBuilt.Load() {
+				snap.LoadInfo.IndexInfos = []*querypb.FieldIndexInfo{{FieldID: 100, IndexID: 301}}
+			}
+			return snap, nil
+		}).Build()
+
+		f.dependencyMock.UnPatch()
+		mockey.Mock((*fakeQueryViewCollectionRuntimeManager).Acquire).To(func(_ *fakeQueryViewCollectionRuntimeManager, _ context.Context, view *qviews.QueryViewAtQueryNode) (CollectionRuntimeGuard, bool, error) {
+			loadVer := view.IntoProto().GetMeta().GetLoadInfoVersion()
+			var indexes []*indexpb.IndexInfo
+			if loadVer >= 2 {
+				indexes = []*indexpb.IndexInfo{{FieldID: 100, IndexID: 301}}
+			}
+			return &fakeCollectionRuntimeGuard{schemaVersion: 1, schema: &schemapb.CollectionSchema{Version: 1}, updatedIndexes: indexes}, false, nil
+		}).Build()
+
+		var preparedWith301 atomic.Int32
+		f.prepareMock.UnPatch()
+		f.prepareMock = mockey.Mock((*resourceTestLoader).PrepareReadState).To(func(_ *resourceTestLoader, _ context.Context, _ TransformSegment, _ segments.ReadState, _ CollectionRuntime, snap SegmentLoadInfoSnapshot) (segments.ReadState, error) {
+			f.prepares.Add(1)
+			for _, idx := range snap.LoadInfo.GetIndexInfos() {
+				if idx.GetIndexID() == 301 {
+					preparedWith301.Add(1)
+				}
+			}
+			return &resourceTestRead{}, nil
+		}).Build()
+
+		v1 := f.acquire(1, 1, 1)
+		<-entered
+
+		// While v1's RPC is in flight, index 301 finishes and v2 (load=2) arrives.
+		indexBuilt.Store(true)
+		v2 := f.acquire(2, 1, 2)
+		// Wait until v2's collection dependency is installed so v2 is in r.bindings with LoadInfoVersion=2.
+		require.Eventually(t, func() bool {
+			f.manager.mu.Lock()
+			defer f.manager.mu.Unlock()
+			vr := f.manager.views[v2.Key]
+			return vr != nil && vr.collection != nil
+		}, 5*time.Second, time.Millisecond)
+
+		close(releaseFirst)
+		f.await(t, 1)
+		f.await(t, 1)
+		require.EqualValues(t, 2, f.gets.Load(), "v2 must trigger its own snapshot refresh instead of inheriting v1's stale snapshot")
+		require.EqualValues(t, 1, preparedWith301.Load())
+
+		f.drop(t, v1)
+		f.drop(t, v2)
+	})
+
+	mockey.PatchConvey("small or unindexed segment stamps snapshotLoadVersion without RPC storm and refreshes on LoadInfoVersion bump", t, func() {
+		f := setupResourceTest(t, nil)
+		var indexBuilt atomic.Bool
+
+		f.getMock.UnPatch()
+		f.getMock = mockey.Mock((*resourceTestMetadata).GetQueryViewSegmentLoadInfo).To(func(_ *resourceTestMetadata, _ context.Context, collectionID, segmentID int64) (SegmentLoadInfoSnapshot, error) {
+			f.gets.Add(1)
+			snap := resourceSnapshot(collectionID, segmentID, f.manifest.Load())
+			if indexBuilt.Load() {
+				snap.LoadInfo.IndexInfos = []*querypb.FieldIndexInfo{{FieldID: 100, IndexID: 301}}
+			}
+			return snap, nil
+		}).Build()
+
+		f.dependencyMock.UnPatch()
+		mockey.Mock((*fakeQueryViewCollectionRuntimeManager).Acquire).To(func(_ *fakeQueryViewCollectionRuntimeManager, _ context.Context, view *qviews.QueryViewAtQueryNode) (CollectionRuntimeGuard, bool, error) {
+			loadVer := view.IntoProto().GetMeta().GetLoadInfoVersion()
+			var indexes []*indexpb.IndexInfo
+			if loadVer >= 2 {
+				indexes = []*indexpb.IndexInfo{{FieldID: 100, IndexID: 301}}
+			}
+			return &fakeCollectionRuntimeGuard{schemaVersion: 1, schema: &schemapb.CollectionSchema{Version: 1}, updatedIndexes: indexes}, false, nil
+		}).Build()
+
+		var preparedWith301 atomic.Int32
+		f.prepareMock.UnPatch()
+		f.prepareMock = mockey.Mock((*resourceTestLoader).PrepareReadState).To(func(_ *resourceTestLoader, _ context.Context, _ TransformSegment, _ segments.ReadState, _ CollectionRuntime, snap SegmentLoadInfoSnapshot) (segments.ReadState, error) {
+			f.prepares.Add(1)
+			for _, idx := range snap.LoadInfo.GetIndexInfos() {
+				if idx.GetIndexID() == 301 {
+					preparedWith301.Add(1)
+				}
+			}
+			return &resourceTestRead{}, nil
+		}).Build()
+
+		v1 := f.acquire(1, 1, 1)
+		f.await(t, 1)
+
+		// LoadInfoVersion advances to 2 while the segment has no built index 301 (e.g. small segment).
+		// v2 refreshes once and stamps snapshotLoadVersion = 2.
+		v2 := f.acquire(2, 1, 2)
+		f.await(t, 1)
+		require.Zero(t, preparedWith301.Load())
+		require.EqualValues(t, 2, f.gets.Load())
+
+		// Subsequent QueryView ticks at the same (manifest=1, load=2) MUST NOT re-fetch in a storm.
+		v3 := f.acquire(3, 1, 2)
+		f.await(t, 1)
+		require.EqualValues(t, 2, f.gets.Load(), "v3 at unchanged LoadInfoVersion and manifest must not re-fetch")
+
+		// Once index 301 exists and LoadInfoVersion advances (e.g. RefreshIndexes / LoadCollection),
+		// the next view refreshes once and opens index 301.
+		indexBuilt.Store(true)
+		v4 := f.acquire(4, 1, 3)
+		f.await(t, 1)
+		require.EqualValues(t, 3, f.gets.Load())
+		require.EqualValues(t, 1, preparedWith301.Load(), "v4 with bumped LoadInfoVersion must refresh snapshot and open index 301")
+
+		f.drop(t, v1)
+		f.drop(t, v2)
+		f.drop(t, v3)
+		f.drop(t, v4)
+	})
+
+	mockey.PatchConvey("transient RPC error during index refresh retries and opens newly built index", t, func() {
+		f := setupResourceTest(t, nil)
+		var callCount atomic.Int32
+
+		f.getMock.UnPatch()
+		f.getMock = mockey.Mock((*resourceTestMetadata).GetQueryViewSegmentLoadInfo).To(func(_ *resourceTestMetadata, _ context.Context, collectionID, segmentID int64) (SegmentLoadInfoSnapshot, error) {
+			n := callCount.Add(1)
+			f.gets.Add(1)
+			if n == 2 {
+				return SegmentLoadInfoSnapshot{}, merr.WrapErrServiceNotReadyMsg("transient rpc timeout")
+			}
+			snap := resourceSnapshot(collectionID, segmentID, f.manifest.Load())
+			if n >= 3 {
+				snap.LoadInfo.IndexInfos = []*querypb.FieldIndexInfo{{FieldID: 100, IndexID: 301}}
+			}
+			return snap, nil
+		}).Build()
+
+		f.dependencyMock.UnPatch()
+		mockey.Mock((*fakeQueryViewCollectionRuntimeManager).Acquire).To(func(_ *fakeQueryViewCollectionRuntimeManager, _ context.Context, view *qviews.QueryViewAtQueryNode) (CollectionRuntimeGuard, bool, error) {
+			loadVer := view.IntoProto().GetMeta().GetLoadInfoVersion()
+			var indexes []*indexpb.IndexInfo
+			if loadVer >= 2 {
+				indexes = []*indexpb.IndexInfo{{FieldID: 100, IndexID: 301}}
+			}
+			return &fakeCollectionRuntimeGuard{schemaVersion: 1, schema: &schemapb.CollectionSchema{Version: 1}, updatedIndexes: indexes}, false, nil
+		}).Build()
+
+		var preparedWith301 atomic.Int32
+		f.prepareMock.UnPatch()
+		f.prepareMock = mockey.Mock((*resourceTestLoader).PrepareReadState).To(func(_ *resourceTestLoader, _ context.Context, _ TransformSegment, _ segments.ReadState, _ CollectionRuntime, snap SegmentLoadInfoSnapshot) (segments.ReadState, error) {
+			f.prepares.Add(1)
+			for _, idx := range snap.LoadInfo.GetIndexInfos() {
+				if idx.GetIndexID() == 301 {
+					preparedWith301.Add(1)
+				}
+			}
+			return &resourceTestRead{}, nil
+		}).Build()
+
+		v1 := f.acquire(1, 1, 1)
+		f.await(t, 1)
+
+		// v2's first index-refresh RPC fails transiently (n==2); retry (n==3) must NOT be skipped.
+		v2 := f.acquire(2, 1, 2)
+		f.await(t, 1)
+		require.GreaterOrEqual(t, f.gets.Load(), int32(3))
+		require.EqualValues(t, 1, preparedWith301.Load())
+
+		f.drop(t, v1)
+		f.drop(t, v2)
+	})
+
+	mockey.PatchConvey("zero-manifest binding checks its own prepared snapshot when sibling updates shared snapshot", t, func() {
+		f := setupResourceTest(t, nil)
+		reg := newFakeTransformRegistration()
+		v1Prepared := make(chan struct{})
+		var getCalls atomic.Int32
+
+		f.registerMock.UnPatch()
+		f.registerMock = mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).To(func(*fakeTransformLogBuffer, context.Context, TransformSegment) (TransformRegistration, error) {
+			return reg, nil
+		}).Build()
+
+		f.getMock.UnPatch()
+		f.getMock = mockey.Mock((*resourceTestMetadata).GetQueryViewSegmentLoadInfo).To(func(_ *resourceTestMetadata, _ context.Context, collectionID, segmentID int64) (SegmentLoadInfoSnapshot, error) {
+			n := getCalls.Add(1)
+			f.gets.Add(1)
+			snap := SegmentLoadInfoSnapshot{
+				CollectionID: collectionID,
+				SegmentID:    segmentID,
+				LoadInfo: &querypb.SegmentLoadInfo{
+					CollectionID:                collectionID,
+					SegmentID:                   segmentID,
+					PartitionID:                 10,
+					NumOfRows:                   10,
+					StorageVersion:              storage.StorageV2,
+					TransformStartAfterTimetick: 50,
+				},
+			}
+			if n >= 2 {
+				snap.LoadInfo.IndexInfos = []*querypb.FieldIndexInfo{{FieldID: 100, IndexID: 301}}
+			}
+			return snap, nil
+		}).Build()
+
+		f.dependencyMock.UnPatch()
+		mockey.Mock((*fakeQueryViewCollectionRuntimeManager).Acquire).To(func(_ *fakeQueryViewCollectionRuntimeManager, _ context.Context, _ *qviews.QueryViewAtQueryNode) (CollectionRuntimeGuard, bool, error) {
+			return &fakeCollectionRuntimeGuard{
+				schemaVersion:  1,
+				schema:         &schemapb.CollectionSchema{Version: 1},
+				updatedIndexes: []*indexpb.IndexInfo{{FieldID: 100, IndexID: 301}},
+			}, false, nil
+		}).Build()
+
+		f.prepareMock.UnPatch()
+		f.prepareMock = mockey.Mock((*resourceTestLoader).PrepareReadState).To(func(_ *resourceTestLoader, _ context.Context, _ TransformSegment, _ segments.ReadState, _ CollectionRuntime, _ SegmentLoadInfoSnapshot) (segments.ReadState, error) {
+			if f.prepares.Add(1) == 1 {
+				close(v1Prepared)
+			}
+			return &resourceTestRead{}, nil
+		}).Build()
+
+		acquireV2 := func(version int64, load uint64) AcquireSegments {
+			meta := buildHandlerTestMeta(version)
+			meta.SchemaVersion, meta.LoadInfoVersion = 1, load
+			view := &viewpb.QueryViewOfQueryNode{
+				NodeId:     1,
+				Partitions: []*viewpb.QueryViewOfPartition{{PartitionId: 10, SegmentIds: []int64{1000}, SegmentManifestVersions: []int64{0}}},
+			}
+			req := AcquireSegments{
+				Meta:    meta,
+				View:    view,
+				Key:     qviews.NewQueryViewAtQueryNode(meta, view).QueryViewKey(),
+				OnReady: func(map[int64][]int64) { f.ready <- int32(load) },
+			}
+			f.manager.Acquire(req)
+			return req
+		}
+
+		v1 := acquireV2(1, 2)
+		<-v1Prepared
+
+		// Sibling zero-manifest binding fetches post-build snapshot (containing 301),
+		// overwriting shared r.snapshot while v1's b.snapshot and result.snapshot lack 301.
+		v2 := acquireV2(2, 3)
+		require.Eventually(t, func() bool {
+			return f.prepares.Load() == 2
+		}, 5*time.Second, time.Millisecond)
+
+		close(reg.waitCh)
+		var readyLoads []int32
+		for range 2 {
+			select {
+			case got := <-f.ready:
+				readyLoads = append(readyLoads, got)
+			case <-time.After(5 * time.Second):
+				t.Fatal("zero-manifest bindings did not converge")
+			}
+		}
+		require.ElementsMatch(t, []int32{2, 3}, readyLoads)
+		require.EqualValues(t, 2, f.prepares.Load(), "v1 must not spin in PrepareReadState after sibling updates r.snapshot")
+
+		f.drop(t, v1)
+		f.drop(t, v2)
+	})
+}

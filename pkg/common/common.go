@@ -623,6 +623,25 @@ func IsIndexProtoVisible(info *indexpb.IndexInfo) bool {
 	return IsIndexInfoVisible(info.GetIndexParams(), info.GetUserIndexParams())
 }
 
+// AlterOnlyTouchesVisible reports whether an AlterIndex mutation modifies or
+// deletes only the "visible" index property.
+func AlterOnlyTouchesVisible(extraParams []*commonpb.KeyValuePair, deleteKeys []string) bool {
+	if len(extraParams) == 0 && len(deleteKeys) == 0 {
+		return false
+	}
+	for _, kv := range extraParams {
+		if kv.GetKey() != IndexVisibleKey {
+			return false
+		}
+	}
+	for _, key := range deleteKeys {
+		if key != IndexVisibleKey {
+			return false
+		}
+	}
+	return true
+}
+
 // GetWarmupPolicy returns the warmup policy value and whether it exists from key-value pairs
 func GetWarmupPolicy(kvs ...*commonpb.KeyValuePair) (string, bool) {
 	for _, kv := range kvs {

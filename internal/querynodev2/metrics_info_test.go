@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/pipeline"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgdispatcher"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -101,7 +102,7 @@ func TestGetSegmentJSON(t *testing.T) {
 	segment.EXPECT().Collection().Return(int64(1001))
 	segment.EXPECT().Partition().Return(int64(2001))
 	segment.EXPECT().MemSize().Return(int64(1024))
-	segment.EXPECT().HasRawData(mock.Anything).Return(true)
+	segment.EXPECT().HasRawData(int64(1)).Return(true)
 	segment.EXPECT().Indexes().Return([]*segments.IndexedFieldInfo{
 		{
 			IndexInfo: &querypb.FieldIndexInfo{
@@ -109,6 +110,39 @@ func TestGetSegmentJSON(t *testing.T) {
 				IndexID:   101,
 				IndexSize: 512,
 				BuildID:   10001,
+			},
+			IsLoaded: true,
+		},
+		{
+			IndexInfo: &querypb.FieldIndexInfo{
+				FieldID:     2,
+				IndexID:     201,
+				IndexSize:   128,
+				BuildID:     20001,
+				IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "STL_SORT"}},
+			},
+			IsLoaded: true,
+		},
+		{
+			IndexInfo: &querypb.FieldIndexInfo{
+				FieldID:     2,
+				IndexID:     202,
+				IndexSize:   256,
+				BuildID:     20002,
+				IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "INVERTED"}},
+			},
+			IsLoaded: true,
+		},
+		{
+			IndexInfo: &querypb.FieldIndexInfo{
+				FieldID:   3,
+				IndexID:   301,
+				IndexSize: 64,
+				BuildID:   30001,
+				IndexParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: "STL_SORT"},
+					{Key: common.JSONPathKey, Value: `meta["price"]`},
+				},
 			},
 			IsLoaded: true,
 		},
@@ -134,12 +168,20 @@ func TestGetSegmentJSON(t *testing.T) {
 	assert.Equal(t, int64(1001), segments[0].CollectionID)
 	assert.Equal(t, int64(2001), segments[0].PartitionID)
 	assert.Equal(t, int64(1024), segments[0].MemSize)
-	assert.Equal(t, 1, len(segments[0].IndexedFields))
+	require.Len(t, segments[0].IndexedFields, 4)
 	assert.Equal(t, int64(1), segments[0].IndexedFields[0].IndexFieldID)
 	assert.Equal(t, int64(101), segments[0].IndexedFields[0].IndexID)
 	assert.Equal(t, int64(512), segments[0].IndexedFields[0].IndexSize)
 	assert.Equal(t, int64(10001), segments[0].IndexedFields[0].BuildID)
 	assert.True(t, segments[0].IndexedFields[0].IsLoaded)
+	assert.True(t, segments[0].IndexedFields[0].HasRawData)
+	// Per-index HasRawData on multi-scalar-index field 2: STL_SORT=true, INVERTED=false, JSON path STL_SORT=false.
+	assert.Equal(t, int64(201), segments[0].IndexedFields[1].IndexID)
+	assert.True(t, segments[0].IndexedFields[1].HasRawData)
+	assert.Equal(t, int64(202), segments[0].IndexedFields[2].IndexID)
+	assert.False(t, segments[0].IndexedFields[2].HasRawData)
+	assert.Equal(t, int64(301), segments[0].IndexedFields[3].IndexID)
+	assert.False(t, segments[0].IndexedFields[3].HasRawData)
 	assert.Equal(t, "Growing", segments[0].State)
 	assert.Equal(t, "default", segments[0].ResourceGroup)
 	assert.Equal(t, int64(100), segments[0].LoadedInsertRowCount)

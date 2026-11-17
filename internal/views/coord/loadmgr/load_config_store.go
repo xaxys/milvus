@@ -75,6 +75,22 @@ type LoadConfigStoreDependencies struct {
 	Indexes         func(int64, ...int64) []*indexpb.IndexInfo
 }
 
+// NewTestLoadConfigStore constructs an in-memory LoadConfigStore wired with an
+// Indexes provider for unit tests that do not exercise catalog persistence.
+func NewTestLoadConfigStore(catalog queryview.CollectionLoadInfoCatalog, indexes func(int64, ...int64) []*indexpb.IndexInfo) *LoadConfigStore {
+	return &LoadConfigStore{
+		collectionLocks: lock.NewKeyLock[int64](),
+		referenceLocks:  lock.NewKeyLock[int64](),
+		catalog:         catalog,
+		indexes:         indexes,
+		version:         1,
+		configs:         make(map[int64]*LoadConfig),
+		versions:        make(map[int64]uint64),
+		history:         make(map[int64]map[uint64]*LoadConfig),
+		references:      make(map[loadInfoKey]int),
+	}
+}
+
 // RecoverLoadConfigStore loads all immutable versions before any View can acquire
 // them. GC remains disabled until the registry has rebuilt every reference.
 func RecoverLoadConfigStore(ctx context.Context, deps LoadConfigStoreDependencies) (*LoadConfigStore, error) {
@@ -124,6 +140,10 @@ func (s *LoadConfigStore) Put(ctx context.Context, cfg *LoadConfig) error {
 }
 
 func (s *LoadConfigStore) putLocked(ctx context.Context, cfg *LoadConfig) error {
+	return s.putLockedWithForce(ctx, cfg, false)
+}
+
+func (s *LoadConfigStore) putLockedWithForce(ctx context.Context, cfg *LoadConfig, forceNewVersion bool) error {
 	cfg, err := s.normalize(ctx, cfg)
 	if err != nil {
 		return err
@@ -131,7 +151,7 @@ func (s *LoadConfigStore) putLocked(ctx context.Context, cfg *LoadConfig) error 
 	s.mu.RLock()
 	previous := s.configs[cfg.CollectionID]
 	s.mu.RUnlock()
-	if sameLoadRequirements(previous, cfg) {
+	if !forceNewVersion && sameLoadRequirements(previous, cfg) {
 		if previous.AutoLoad == cfg.AutoLoad {
 			return nil
 		}

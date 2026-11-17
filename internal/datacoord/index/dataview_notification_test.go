@@ -20,11 +20,17 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/storage"
+	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
+	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 )
@@ -57,6 +63,114 @@ func TestDataViewCompactionAdmissionIndexWithoutManifestNotifies(t *testing.T) {
 			}
 			require.Equal(t, commonpb.IndexState_Finished, dm.IndexMeta.GetSegmentIndexState(1, 3, 10).GetState())
 			require.Equal(t, []int64{1}, recorder.calls)
+		})
+	}
+}
+
+func TestFinishUnpublishedTaskAdvancesPublishedVisibleIndex(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		visible     bool
+		deleted     bool
+		fileKeys    []string
+		segState    commonpb.SegmentState
+		wantAdvance bool
+	}{
+		{
+			name:        "visible StorageV2 finished build advances published indexes",
+			visible:     true,
+			fileKeys:    []string{"idx_0"},
+			segState:    commonpb.SegmentState_Flushed,
+			wantAdvance: true,
+		},
+		{
+			name:        "hidden finished build does not advance published indexes",
+			visible:     false,
+			fileKeys:    []string{"idx_0"},
+			segState:    commonpb.SegmentState_Flushed,
+			wantAdvance: false,
+		},
+		{
+			name:        "deleted index definition does not advance published indexes",
+			visible:     true,
+			deleted:     true,
+			fileKeys:    []string{"idx_0"},
+			segState:    commonpb.SegmentState_Flushed,
+			wantAdvance: false,
+		},
+		{
+			name:        "fake finished build without files does not advance published indexes",
+			visible:     true,
+			fileKeys:    nil,
+			segState:    commonpb.SegmentState_Flushed,
+			wantAdvance: false,
+		},
+		{
+			name:        "dropped segment does not advance published indexes",
+			visible:     true,
+			fileKeys:    []string{"idx_0"},
+			segState:    commonpb.SegmentState_Dropped,
+			wantAdvance: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, dm, err := NewMemoryMetaWithIndex(t)
+			require.NoError(t, err)
+			recorder := &indexDataViewRecorder{}
+			m.DataViewManager = recorder
+
+			require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID:             3,
+				CollectionID:   1,
+				PartitionID:    1,
+				State:          tc.segState,
+				NumOfRows:      100,
+				StorageVersion: storage.StorageV2,
+			})))
+
+			visibleVal := "true"
+			if !tc.visible {
+				visibleVal = "false"
+			}
+			dm.IndexMeta.Indexes[1] = map[int64]*model.Index{
+				10: {
+					CollectionID: 1,
+					FieldID:      2,
+					IndexID:      10,
+					IsDeleted:    tc.deleted,
+					IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexVisibleKey, Value: visibleVal}},
+				},
+			}
+			segIdx := &model.SegmentIndex{
+				CollectionID:          1,
+				PartitionID:           1,
+				SegmentID:             3,
+				IndexID:               10,
+				BuildID:               100,
+				IndexState:            commonpb.IndexState_InProgress,
+				IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED,
+			}
+			require.NoError(t, dm.IndexMeta.AddSegmentIndex(t.Context(), segIdx))
+
+			var advanced []int64
+			patch := mockey.Mock(qvresource.AdvancePublishedIndexes).To(func(_ context.Context, collID int64) error {
+				advanced = append(advanced, collID)
+				return nil
+			}).Build()
+			defer patch.UnPatch()
+
+			task := NewIndexBuildTask(segIdx, 1, m, dm.IndexMeta, nil, nil, nil)
+			require.NoError(t, task.SetJobInfo(&workerpb.IndexTaskInfo{
+				BuildID:               100,
+				State:                 commonpb.IndexState_Finished,
+				IndexFileKeys:         tc.fileKeys,
+				IndexStorePathVersion: segIdx.IndexStorePathVersion,
+			}))
+			if tc.wantAdvance {
+				require.Equal(t, []int64{1}, advanced)
+			} else {
+				require.Empty(t, advanced)
+			}
 		})
 	}
 }

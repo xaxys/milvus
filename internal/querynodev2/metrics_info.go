@@ -285,7 +285,7 @@ func getSegmentJSON(node *QueryNode, collectionID int64) string {
 				IndexSize:    index.IndexInfo.IndexSize,
 				BuildID:      index.IndexInfo.BuildID,
 				IsLoaded:     index.IsLoaded,
-				HasRawData:   s.HasRawData(index.IndexInfo.FieldID),
+				HasRawData:   segments.IndexedFieldHasRawData(s, index),
 			})
 		}
 
