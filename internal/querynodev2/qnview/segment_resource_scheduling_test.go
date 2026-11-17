@@ -198,8 +198,8 @@ func TestSegmentResourceCatchupWaitsForEachBaseFailureCallback(t *testing.T) {
 		first := f.r.bindings[0]
 		second := f.addBinding(2)
 		firstReady, secondReady, firstFailed := make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1)
-		first.view.req.OnReady = func(map[int64][]int64) { firstReady <- struct{}{} }
-		second.view.req.OnReady = func(map[int64][]int64) { secondReady <- struct{}{} }
+		first.view.req.OnReady = func(map[int64][]int64, ...map[int64][]int64) { firstReady <- struct{}{} }
+		second.view.req.OnReady = func(map[int64][]int64, ...map[int64][]int64) { secondReady <- struct{}{} }
 		first.view.req.OnUnrecoverable = func(...*viewpb.SegmentPerparingFailure) { firstFailed <- struct{}{} }
 
 		f.caughtUp = false

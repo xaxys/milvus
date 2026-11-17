@@ -101,12 +101,13 @@ type segmentBinding struct {
 }
 
 type preparedSegmentRead struct {
-	schema   int32
-	load     uint64
-	manifest int64
-	snapshot *SegmentLoadInfoSnapshot
-	base     *segmentBase
-	read     segments.ReadState
+	schema        int32
+	load          uint64
+	manifest      int64
+	snapshot      *SegmentLoadInfoSnapshot
+	base          *segmentBase
+	read          segments.ReadState
+	loadedIndexes []int64
 }
 
 type segmentMetadataFetch struct {
@@ -727,7 +728,8 @@ func (r *segmentResource) reconcileBindingLocked(b *segmentBinding) (needsLoad b
 	if !b.reported {
 		b.reported = true
 		if cb := b.view.req.OnReady; cb != nil {
-			go cb(map[int64][]int64{b.partitionID: {r.id}})
+			loaded := slices.Clone(b.prepared.loadedIndexes)
+			go cb(map[int64][]int64{b.partitionID: {r.id}}, map[int64][]int64{r.id: loaded})
 		}
 	}
 	return false
@@ -880,11 +882,11 @@ type invalidManifestIndexesError struct{ error }
 
 func (e *invalidManifestIndexesError) Unwrap() error { return e.error }
 
-// resolveLoadInfo returns a filtered copy and an owned manifest, if opened here.
-// Failure closes that manifest. On success the caller closes it after all users
-// finish and installs it in the context passed to physical loading. A manifest
-// already present in ctx remains borrowed.
-func (r *segmentResource) resolveLoadInfo(ctx context.Context, collection CollectionRuntime, snapshot SegmentLoadInfoSnapshot) (*querypb.SegmentLoadInfo, *packed.LoadManifest, error) {
+// resolveLoadInfo returns a filtered copy, its prepared index IDs, and an owned
+// manifest, if opened here. Failure closes that manifest. On success the caller
+// closes it after all users finish and installs it in the context passed to
+// physical loading. A manifest already present in ctx remains borrowed.
+func (r *segmentResource) resolveLoadInfo(ctx context.Context, collection CollectionRuntime, snapshot SegmentLoadInfoSnapshot) (*querypb.SegmentLoadInfo, []int64, *packed.LoadManifest, error) {
 	m := r.manager
 	var ownedManifest *packed.LoadManifest
 	transferred := false
@@ -901,7 +903,7 @@ func (r *segmentResource) resolveLoadInfo(ctx context.Context, collection Collec
 		storageConfig = packed.CreateStorageConfig()
 		manifest, err := m.openManifest(ctx, info.GetManifestPath(), storageConfig)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		ownedManifest = manifest
 		ctx = packed.WithLoadManifest(ctx, manifest)
@@ -924,14 +926,14 @@ func (r *segmentResource) resolveLoadInfo(ctx context.Context, collection Collec
 		manifest := packed.LoadManifestFromContext(ctx, info.GetManifestPath())
 		if manifest == nil {
 			err := merr.WrapErrServiceInternalMsg("segment %d has no opened manifest for local index resolution", r.id)
-			return nil, nil, &invalidManifestIndexesError{err}
+			return nil, nil, nil, &invalidManifestIndexesError{err}
 		}
 		indexes, err := resolveQueryViewManifestIndexes(info, snapshot.ManifestIndexes, selected, manifest, storageConfig.GetRootPath())
 		if err != nil {
 			if errors.Is(err, merr.ErrDataIntegrity) || errors.Is(err, merr.ErrServiceInternal) {
-				return nil, nil, &invalidManifestIndexesError{err}
+				return nil, nil, nil, &invalidManifestIndexesError{err}
 			}
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		info.IndexInfos = indexes
 	} else {
@@ -939,8 +941,34 @@ func (r *segmentResource) resolveLoadInfo(ctx context.Context, collection Collec
 			return selected[index.GetIndexID()] == nil
 		})
 	}
+	loadedIndexes := extractPreparedIndexIDs(info, snapshot.ManifestIndexes, selected)
 	transferred = true
-	return info, ownedManifest, nil
+	return info, loadedIndexes, ownedManifest, nil
+}
+
+func extractPreparedIndexIDs(info *querypb.SegmentLoadInfo, manifestIndexes *querypb.QueryViewManifestIndexes, selected map[int64]*indexpb.IndexInfo) []int64 {
+	var ids []int64
+	for _, idx := range info.GetIndexInfos() {
+		// System PK lookup indexes use negative synthetic IDs (-pkFieldID)
+		// and are not user-selected collection indexes.
+		if idx != nil && idx.GetIndexID() > 0 {
+			ids = append(ids, idx.GetIndexID())
+		}
+	}
+	// Artifact-free completed builds (e.g. FLAT, <1024-row small segments,
+	// PK-sorted segments) carry no physical FieldIndexInfo in info.IndexInfos
+	// under StorageV3 local resolution, but their completion is recorded in
+	// ManifestIndexes.Summaries with HasArtifact == false.
+	for _, summary := range manifestIndexes.GetSummaries() {
+		if summary != nil && summary.GetIndexId() > 0 && !summary.GetHasArtifact() && selected[summary.GetIndexId()] != nil {
+			ids = append(ids, summary.GetIndexId())
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
 }
 
 // findCompatibleBaseLocked selects without retaining. The caller holds

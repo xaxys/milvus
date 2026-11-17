@@ -167,7 +167,7 @@ func (a *segmentPreparation) prepare(schedulerCtx context.Context) {
 		return
 	}
 	req := LoadRequest{Collection: a.collection}
-	req.LoadInfo, a.manifest, err = r.resolveLoadInfo(ctx, a.collection, *a.target.snapshot)
+	req.LoadInfo, a.target.loadedIndexes, a.manifest, err = r.resolveLoadInfo(ctx, a.collection, *a.target.snapshot)
 	if err != nil {
 		return
 	}
