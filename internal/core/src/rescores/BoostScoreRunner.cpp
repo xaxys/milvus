@@ -42,6 +42,9 @@ CopyScoresToBuffers(const std::vector<std::optional<float>>& scores,
 std::unique_ptr<exec::ExprSet>
 BuildFilterExprSet(const expr::TypedExprPtr& filter,
                    exec::ExecContext* exec_context) {
+    exec::ExecContext scorer_exec_ctx(exec_context->get_query_context());
+    scorer_exec_ctx.DisableExplain();
+
     std::vector<expr::TypedExprPtr> filters;
     filters.emplace_back(filter);
     // Boost scoring reads only the data bits of the filter output — an
@@ -50,7 +53,7 @@ BuildFilterExprSet(const expr::TypedExprPtr& filter,
     // Scorer filters are not query filter predicates, so they never inherit
     // query-level index_hints or strict hint enforcement.
     return std::make_unique<exec::ExprSet>(filters,
-                                           exec_context,
+                                           &scorer_exec_ctx,
                                            /*null_rejecting=*/true,
                                            /*apply_index_hints=*/false);
 }

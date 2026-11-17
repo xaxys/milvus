@@ -20,13 +20,20 @@
 
 namespace milvus::exec {
 
-// Why a candidate index was not usable for one leaf. Ordered by gate
-// specificity so later-gate declines compare higher directly. Strings exist
-// for logs, strict errors, and tests (see ToString).
+// Why a candidate index was not usable for one leaf (or why evaluation
+// bypassed storage scan). Gate rejection reasons are ordered by gate
+// specificity so later-gate declines compare higher directly. Shared directly
+// by IndexPathSelection, expression nodes, and ExecutionExplainRecorder.
 enum class DeclineReason : uint8_t {
     None = 0,
     // Nothing to choose from: the field carries no index entry on this segment.
     NoIndexOnField,
+    IndexUnusable,
+    Cached,
+    SchemaNotNullable,
+    ConstantFolded,
+    Growing,
+    FlatJsonRequired,
     // The index covers a different JSON path than the leaf asks for.
     JsonPathNotCovered,
     // The index cannot serve this kind of predicate at all (family capability).
@@ -37,6 +44,8 @@ enum class DeclineReason : uint8_t {
     CandidatesNeedRefine,
     // The index refused this literal (for example NGRAM shorter than min_gram).
     LiteralNotSupported,
+    // A hinted index for this field/path was not loaded on the segment.
+    HintedIndexNotSelected,
 };
 
 inline const char*
@@ -54,6 +63,20 @@ ToString(DeclineReason reason) {
             return "candidate_needs_refine";
         case DeclineReason::LiteralNotSupported:
             return "literal_not_supported";
+        case DeclineReason::HintedIndexNotSelected:
+            return "hinted_index_not_selected";
+        case DeclineReason::FlatJsonRequired:
+            return "flat_json_required";
+        case DeclineReason::IndexUnusable:
+            return "index_unusable";
+        case DeclineReason::Cached:
+            return "cached";
+        case DeclineReason::SchemaNotNullable:
+            return "schema_not_nullable";
+        case DeclineReason::ConstantFolded:
+            return "constant_folded";
+        case DeclineReason::Growing:
+            return "growing";
         case DeclineReason::None:
         default:
             return "none";
