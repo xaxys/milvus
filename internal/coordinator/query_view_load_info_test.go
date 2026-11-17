@@ -46,3 +46,19 @@ func TestMixCoordQueryViewCollectionIndexInfos(t *testing.T) {
 	s := &mixCoordImpl{datacoordServer: dc}
 	require.Equal(t, indexes, s.QueryViewCollectionIndexInfos(1, 200))
 }
+
+func TestMixCoordQueryViewArtifactFreeIndexes(t *testing.T) {
+	dc := &datacoord.Server{}
+	expected := map[int64]map[int64]struct{}{10: {200: {}}}
+	patch := mockey.Mock((*datacoord.Server).GetQueryViewArtifactFreeIndexes).To(func(receiver *datacoord.Server, _ context.Context, id int64, segIDs []int64) (map[int64]map[int64]struct{}, error) {
+		require.Same(t, dc, receiver)
+		require.EqualValues(t, 1, id)
+		require.Equal(t, []int64{10}, segIDs)
+		return expected, nil
+	}).Build()
+	defer patch.UnPatch()
+	s := &mixCoordImpl{datacoordServer: dc}
+	got, err := s.QueryViewArtifactFreeIndexes(t.Context(), 1, []int64{10})
+	require.NoError(t, err)
+	require.Equal(t, expected, got)
+}

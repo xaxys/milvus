@@ -75,6 +75,7 @@ type qviewsRuntime struct {
 	queryNodeManager     qnmanager.ManagerClient
 	streamingCoordClient streamingcoordclient.Client
 	streamingNodeHandler snhandler.HandlerClient
+	artifactFreeIndexes  artifactFreeIndexProvider
 }
 
 type qviewsRuntimeDependencies struct {
@@ -83,6 +84,7 @@ type qviewsRuntimeDependencies struct {
 	dataViewReconciler     qvresource.DataViewReconciler
 	vchannels              func(context.Context, int64) ([]string, error)
 	queryViewCatalog       queryview.QueryViewCatalog
+	artifactFreeIndexes    artifactFreeIndexProvider
 
 	pchannels            []string
 	viewSyncClient       syncer.ViewSyncClient
@@ -216,6 +218,7 @@ func newQViewsRuntime(ctx context.Context, deps qviewsRuntimeDependencies) (*qvi
 		queryNodeManager:     deps.queryNodeManager,
 		streamingCoordClient: deps.streamingCoordClient,
 		streamingNodeHandler: deps.streamingNodeHandler,
+		artifactFreeIndexes:  deps.artifactFreeIndexes,
 	}
 	runtime.resources = &qvresource.Resources{ViewFeedback: feedback, DataViews: deps.dataViewProvider, Balancer: balancerController, BalanceCache: balanceCache, LoadConfigs: loadConfigStore, LoadManager: loadManager, ShardViews: shardViewRegistry, Readiness: runtime.readyChanges, Reconciler: deps.dataViewReconciler, VChannels: deps.vchannels, RefreshVersions: &runtime.refreshVersions}
 	loadConfigStore.RegisterObserver(func(collectionID int64, released bool) {
@@ -378,7 +381,15 @@ func newDefaultQViewsRuntimeDependencies(
 			}
 			return coll.GetVirtualChannelNames(), nil
 		},
-		queryViewCatalog:            queryViewCatalog,
+		queryViewCatalog: queryViewCatalog,
+		artifactFreeIndexes: func(ctx context.Context, id int64, segmentIDs []int64) (map[int64]map[int64]struct{}, error) {
+			if source, ok := mixCoord.(interface {
+				QueryViewArtifactFreeIndexes(context.Context, int64, []int64) (map[int64]map[int64]struct{}, error)
+			}); ok {
+				return source.QueryViewArtifactFreeIndexes(ctx, id, segmentIDs)
+			}
+			return nil, nil
+		},
 		queryNodeClient:             queryNodeManager,
 		resourceGroupManager:        resourceGroupManager,
 		dataViewProvider:            dataViewProvider,
