@@ -93,6 +93,11 @@ class PhyMatchFilterExpr : public Expr {
         return false;
     }
 
+    bool
+    SupportOffsetInput() override {
+        return inputs_.empty() || inputs_[0]->SupportOffsetInput();
+    }
+
  private:
     void
     ApplyStructRowValidity(ColumnVector* col_vec,
