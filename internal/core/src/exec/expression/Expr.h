@@ -430,7 +430,7 @@ class Expr : public std::enable_shared_from_this<Expr> {
         ThrowInfo(ErrorCode::NotImplemented, "not implemented");
     }
 
-    void
+    virtual void
     SetHasOffsetInput(bool has_offset_input) {
         has_offset_input_ = has_offset_input;
     }
@@ -556,6 +556,27 @@ class Expr : public std::enable_shared_from_this<Expr> {
     SetFeatureRecorder(FeatureRecorder* recorder, const Schema& schema) {
     }
 
+    virtual void
+    BindQueryContext(const QueryContext* query_context,
+                     bool apply_index_hints) {
+    }
+
+    virtual const query::PlanOptions&
+    GetPlanOptions() const {
+        static const query::PlanOptions kEmpty{};
+        return kEmpty;
+    }
+
+    virtual void
+    CollectIndexAccesses(bool has_offset_input,
+                         std::vector<IndexAccess>& out) const {
+        for (const auto& child : inputs_) {
+            if (child != nullptr) {
+                child->CollectIndexAccesses(has_offset_input, out);
+            }
+        }
+    }
+
  protected:
     DataType type_;
     std::vector<std::shared_ptr<Expr>> inputs_;
@@ -597,7 +618,7 @@ class SegmentExpr : public Expr {
           batch_size_(batch_size),
           consistency_level_(consistency_level),
           is_json_contains_(is_json_contains),
-          plan_options_(plan_options) {
+          expr_use_json_stats_(plan_options.expr_use_json_stats) {
         size_per_chunk_ = segment_->size_per_chunk();
         AssertInfo(
             batch_size_ > 0,
@@ -607,6 +628,31 @@ class SegmentExpr : public Expr {
     }
 
     virtual ~SegmentExpr();
+
+    void
+    BindQueryContext(const QueryContext* query_context,
+                     bool apply_index_hints) override {
+        query_context_ = query_context;
+        apply_index_hints_ = apply_index_hints;
+        if (query_context != nullptr) {
+            expr_use_json_stats_ =
+                query_context->get_plan_options().expr_use_json_stats;
+        }
+    }
+
+    bool
+    AppliesIndexHints() const noexcept {
+        return apply_index_hints_;
+    }
+
+    const query::PlanOptions&
+    GetPlanOptions() const override {
+        static const query::PlanOptions kEmpty{};
+        if (apply_index_hints_ && query_context_ != nullptr) {
+            return query_context_->get_plan_options();
+        }
+        return kEmpty;
+    }
 
     void
     InitSegmentExpr() {
@@ -887,6 +933,16 @@ class SegmentExpr : public Expr {
         // and namespace both modes away from other execution paths' keys.
         return fmt::format(
             "raw:null_rejecting={}:{}", null_rejecting_, ToString());
+    }
+
+    std::string
+    MakeLeafCacheSignature() const {
+        auto sig = this->ToString();
+        if (selected_index_entry_.has_value()) {
+            sig += fmt::format("|idx:{}",
+                               selected_index_entry_->key.identity.ToString());
+        }
+        return sig;
     }
 
     void
@@ -1235,7 +1291,7 @@ class SegmentExpr : public Expr {
             if (!manager.CanCacheSegment(segment_->type())) {
                 return;
             }
-            auto key = MakeExprCacheKey(this->ToString());
+            auto key = MakeExprCacheKey(MakeLeafCacheSignature());
             ExprResCacheManager::Value got;
             got.active_count = active_count_;
             if (manager.Get(key, got)) {
@@ -1266,7 +1322,7 @@ class SegmentExpr : public Expr {
             if (!manager.CanCacheSegment(segment_->type())) {
                 return;
             }
-            auto key = MakeExprCacheKey(this->ToString());
+            auto key = MakeExprCacheKey(MakeLeafCacheSignature());
             ExprResCacheManager::Value v;
             v.result = cached_index_chunk_res_;
             v.valid_result = cached_index_chunk_valid_res_;
@@ -3374,7 +3430,7 @@ class SegmentExpr : public Expr {
             auto cached = ExprCacheHelper::GetOrCompute(
                 segment_,
                 snapshot_,
-                [this]() { return this->ToString(); },
+                [this]() { return this->MakeLeafCacheSignature(); },
                 active_count_,
                 [&]() -> ExprCacheHelper::ComputeResult {
                     TargetBitmap res = func(predicate, values...);
@@ -3818,6 +3874,8 @@ class SegmentExpr : public Expr {
         growing_index_pin_ = {};
         selected_index_reader_ = {};
         selected_index_entry_.reset();
+        selected_prebuilt_id_.reset();
+        selected_hinted_entry_ = false;
         selected_element_level_result_ = false;
         selected_covered_row_end_ = 0;
         num_index_chunk_ = 0;
@@ -3983,6 +4041,7 @@ class SegmentExpr : public Expr {
                        "selected scalar reader has no null interface");
         }
         num_index_chunk_ = 1;
+        selected_prebuilt_id_ = entry->key.identity.pre_built_id();
         // One line per leaf that commits to an index, naming the entry that was
         // chosen: with several indexes on one field the choice is the only way
         // to tell which one served a query.
@@ -4000,6 +4059,7 @@ class SegmentExpr : public Expr {
     bool
     SelectAndCreateIndexReader(const ExprIndexRequirement& base_req,
                                Validator&& post_pin_validator) {
+        ran_index_selector_ = true;
         const segcore::CapabilityResolveHint resolve_hint{
             .json_path =
                 base_req.is_json_field
@@ -4008,19 +4068,46 @@ class SegmentExpr : public Expr {
         };
         auto capabilities =
             segment_->ResolveIndexCapability(op_ctx_, field_id_, resolve_hint);
+        const bool has_field_hint =
+            index_path_detail::HasHintForField(base_req);
         const auto decision = exec::DetermineExecPath(base_req, capabilities);
+        saw_hinted_entry_ = decision.saw_hinted_entry;
+        hint_reject_reason_ = decision.hint_reject_reason;
         if (decision.candidates.empty()) {
             exec_path_ = decision.path;
             return exec_path_ != ExprExecPath::RawData;
         }
         for (const auto& candidate_key : decision.candidates) {
             exec_path_ = decision.path;
+            const auto* candidate_entry = capabilities.Find(candidate_key);
+            const bool candidate_is_hinted =
+                has_field_hint && candidate_entry != nullptr &&
+                index_path_detail::HintRank(base_req, *candidate_entry) >= 0;
             if (TryOpenSelectedIndexReader(
                     base_req, capabilities, candidate_key) &&
                 post_pin_validator()) {
+                selected_hinted_entry_ = candidate_is_hinted;
+                if (!selected_hinted_entry_ && saw_hinted_entry_ &&
+                    hint_reject_reason_ == DeclineReason::kNone) {
+                    hint_reject_reason_ =
+                        DeclineReason::kHintedIndexNotSelected;
+                }
                 return true;
             }
+            if (candidate_is_hinted) {
+                const DeclineReason post_pin_reason =
+                    base_req.has_pattern ? DeclineReason::kLiteralNotSupported
+                                         : DeclineReason::kCapabilityMismatch;
+                if (index_path_detail::DeclineSpecificity(post_pin_reason) >
+                    index_path_detail::DeclineSpecificity(
+                        hint_reject_reason_)) {
+                    hint_reject_reason_ = post_pin_reason;
+                }
+            }
             ClearSelectedIndex();
+        }
+        if (saw_hinted_entry_ && hint_reject_reason_ == DeclineReason::kNone) {
+            hint_reject_reason_ = DeclineReason::kHintedIndexNotSelected;
         }
         exec_path_ = base_req.is_pk_compare ? ExprExecPath::PkIndex
                                             : ExprExecPath::RawData;
@@ -4049,6 +4136,7 @@ class SegmentExpr : public Expr {
     ExprIndexRequirement
     MakeIndexRequirement(
         RequiredReader reader = RequiredReader::Predicate) const {
+        const auto& plan_options = GetPlanOptions();
         return {
             .field_id = field_id_,
             .reader = reader,
@@ -4060,6 +4148,15 @@ class SegmentExpr : public Expr {
             .json_array_cast = is_json_contains_,
             .accepts_candidates = true,
             .is_range = IsRangeExpr(),
+            // Hints come from the query, not from the leaf: every scalar expression of
+            // this request sees the same ordered list. TEXT_MATCH binds its dedicated
+            // full-text index rather than scalar index_hints routing; if a strict scalar
+            // hint on the same field is not consumed by any scalar expression in the
+            // tree, ExprSet::ValidateStrictIndexHints rejects it with capability_mismatch.
+            .index_hints = (reader == RequiredReader::TextMatch ||
+                            plan_options.index_hints.empty())
+                               ? nullptr
+                               : &plan_options.index_hints,
             .has_offset_input = has_offset_input_,
         };
     }
@@ -4157,7 +4254,7 @@ class SegmentExpr : public Expr {
     // All conditions are available before execution path determination.
     bool
     CanUseJsonStatsAtInit() const {
-        return plan_options_.expr_use_json_stats && HasJsonStats(field_id_) &&
+        return expr_use_json_stats_ && HasJsonStats(field_id_) &&
                !nested_path_.empty() && !PathContainsInteger(nested_path_);
     }
 
@@ -4209,6 +4306,43 @@ class SegmentExpr : public Expr {
     UseIndexCursor() const {
         EnsureExecPathDetermined();
         return exec_path_ == ExprExecPath::ScalarIndex;
+    }
+
+    bool
+    SupportOffsetInput() override {
+        if (GetPlanOptions().index_hints.empty() || active_count_ <= 0 ||
+            !ReportsExecPath()) {
+            return true;
+        }
+        EnsureExecPathDetermined();
+        return !selected_hinted_entry_ || is_constant_folded_;
+    }
+
+    void
+    CollectIndexAccesses(bool has_offset_input,
+                         std::vector<IndexAccess>& out) const override {
+        if (ReportsExecPath() && !GetPlanOptions().index_hints.empty()) {
+            EnsureExecPathDetermined();
+            if (!is_constant_folded_) {
+                const bool offset_bypassed =
+                    has_offset_input && selected_hinted_entry_;
+                out.push_back(IndexAccess{
+                    .field_id = field_id_,
+                    .is_json = field_type_ == DataType::JSON,
+                    .json_path = field_type_ == DataType::JSON
+                                     ? milvus::Json::pointer(nested_path_)
+                                     : std::string{},
+                    .ran_selector = ran_index_selector_,
+                    .saw_hinted_entry = saw_hinted_entry_,
+                    .consumed_index_id =
+                        offset_bypassed ? std::nullopt : selected_prebuilt_id_,
+                    .hint_reject_reason = hint_reject_reason_,
+                    .offset_bypassed = offset_bypassed,
+                    .is_ngram = CanUseNgramIndex(),
+                });
+            }
+        }
+        Expr::CollectIndexAccesses(has_offset_input, out);
     }
 
     void
@@ -4621,13 +4755,21 @@ class SegmentExpr : public Expr {
     bool allow_any_json_cast_type_{false};
     bool is_json_contains_{false};
     bool is_data_mode_{false};
-    query::PlanOptions plan_options_;
+    const QueryContext* query_context_{nullptr};
+    bool expr_use_json_stats_{true};
+    bool apply_index_hints_{true};
     // Execution feature recorder of the request, or null; see
     // SetFeatureRecorder.
     FeatureRecorder* feature_recorder_{nullptr};
     // Execution path determined once, preferably by PrefetchAsync() on the
     // prefetch pool. Direct callers that do not prefetch determine it lazily.
     ExprExecPath exec_path_{ExprExecPath::RawData};
+    bool ran_index_selector_{false};
+    bool saw_hinted_entry_{false};
+    bool selected_hinted_entry_{false};
+    std::optional<int64_t> selected_prebuilt_id_;
+    DeclineReason hint_reject_reason_{DeclineReason::kNone};
+    bool is_constant_folded_{false};
     mutable std::once_flag determine_exec_path_once_;
     // Flag set by SetExecuteAllAtOnce() to enable move-based fast paths,
     // avoiding bitmap copies in ProcessIndexChunks/SliceCachedResult.
@@ -4830,18 +4972,21 @@ CompileExpressions(const std::vector<expr::TypedExprPtr>& logical_exprs,
                    ExecContext* context,
                    const std::unordered_set<std::string>& flatten_cadidates =
                        std::unordered_set<std::string>(),
-                   bool enable_constant_folding = false);
+                   bool enable_constant_folding = false,
+                   bool apply_index_hints = true);
 
 std::vector<ExprPtr>
 CompileInputs(const expr::TypedExprPtr& expr,
               QueryContext* config,
-              const std::unordered_set<std::string>& flatten_cadidates);
+              const std::unordered_set<std::string>& flatten_cadidates,
+              bool apply_index_hints = true);
 
 ExprPtr
 CompileExpression(const expr::TypedExprPtr& expr,
                   QueryContext* context,
                   const std::unordered_set<std::string>& flatten_cadidates,
-                  bool enable_constant_folding);
+                  bool enable_constant_folding,
+                  bool apply_index_hints = true);
 
 class ExprSet {
  public:
@@ -4851,9 +4996,19 @@ class ExprSet {
     // active sets early. See Expr::MarkNullRejecting.
     explicit ExprSet(const std::vector<expr::TypedExprPtr>& logical_exprs,
                      ExecContext* exec_ctx,
-                     bool null_rejecting = false)
-        : exec_ctx_(exec_ctx) {
-        exprs_ = CompileExpressions(logical_exprs, exec_ctx);
+                     bool null_rejecting = false,
+                     bool apply_index_hints = true)
+        : query_context_(exec_ctx != nullptr ? exec_ctx->get_query_context()
+                                             : nullptr),
+          enforce_strict_index_hints_(
+              apply_index_hints && query_context_ != nullptr &&
+              query_context_->get_plan_options().index_hint_strict &&
+              !query_context_->get_plan_options().index_hints.empty()) {
+        exprs_ = CompileExpressions(logical_exprs,
+                                    exec_ctx,
+                                    std::unordered_set<std::string>{},
+                                    /*enable_constant_folding=*/false,
+                                    apply_index_hints);
         if (null_rejecting) {
             for (auto& compiled_expr : exprs_) {
                 compiled_expr->MarkNullRejecting();
@@ -4862,6 +5017,14 @@ class ExprSet {
     }
 
     virtual ~ExprSet() = default;
+
+    bool
+    NeedsStrictIndexHintValidation() const noexcept {
+        return enforce_strict_index_hints_ && !strict_hints_validated_;
+    }
+
+    void
+    ValidateStrictIndexHints(bool has_offset_input);
 
     void
     Eval(EvalCtx& ctx, std::vector<VectorPtr>& results) {
@@ -4932,8 +5095,10 @@ class ExprSet {
     }
 
  private:
+    QueryContext* query_context_{nullptr};
+    bool enforce_strict_index_hints_{false};
+    bool strict_hints_validated_{false};
     std::vector<std::shared_ptr<Expr>> exprs_;
-    ExecContext* exec_ctx_;
 };
 
 // Forward declaration for CreateTTLFieldFilterExpression

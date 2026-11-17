@@ -12,6 +12,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
@@ -31,11 +32,39 @@ class PlanNodeVisitor;
 
 struct PlanOptions {
     bool expr_use_json_stats = true;
+    // Ordered (field_id, index_id) hints from the query. Empty means rule-based
+    // selection only.
+    std::vector<IndexHintOption> index_hints;
+    bool index_hint_strict = false;
     // Non-null only when the plan collects execution feature bits. Shared by
     // every copy of the options (query contexts, compiled expressions) so all
     // segments of the request record into one set.
     std::shared_ptr<FeatureRecorder> feature_recorder;
 };
+
+inline std::string
+FormatIndexHintsForCacheKey(const PlanOptions& opts) {
+    if (opts.index_hints.empty()) {
+        return {};
+    }
+    std::vector<IndexHintOption> canonical = opts.index_hints;
+    // Sort across distinct fields while keeping intra-field hint priority order.
+    std::stable_sort(canonical.begin(),
+                     canonical.end(),
+                     [](const IndexHintOption& a, const IndexHintOption& b) {
+                         return a.field_id < b.field_id;
+                     });
+    std::string out = "|index_hints:";
+    for (size_t i = 0; i < canonical.size(); ++i) {
+        if (i > 0) {
+            out.push_back(',');
+        }
+        out += std::to_string(canonical[i].field_id);
+        out.push_back(':');
+        out += std::to_string(canonical[i].index_id);
+    }
+    return out;
+}
 
 // Base of all Nodes
 struct PlanNode {

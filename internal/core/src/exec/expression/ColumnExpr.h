@@ -52,7 +52,8 @@ class PhyColumnExpr : public Expr {
                   milvus::OpContext* op_ctx,
                   const segcore::SegmentInternalInterface* segment,
                   int64_t active_count,
-                  int64_t batch_size)
+                  int64_t batch_size,
+                  const query::PlanOptions& plan_options = {})
         : Expr(expr->type(), std::move(input), name, op_ctx),
           segment_(segment),
           active_count_(active_count),
@@ -63,7 +64,8 @@ class PhyColumnExpr : public Expr {
                         op_ctx,
                         expr->GetColumn().field_id_,
                         expr->GetColumn().data_type_,
-                        active_count) {
+                        active_count,
+                        plan_options) {
         if (segment->type() == SegmentType::Growing && segment->is_chunked()) {
             num_chunk_ = segment_chunk_reader_.NumChunkData(
                 expr_->GetColumn().field_id_);
@@ -79,6 +81,19 @@ class PhyColumnExpr : public Expr {
 
     void
     Eval(EvalCtx& context, VectorPtr& result) override;
+
+    void
+    CollectIndexAccesses(bool has_offset_input,
+                         std::vector<IndexAccess>& out) const override {
+        const auto& col = expr_->GetColumn();
+        const bool is_json = col.data_type_ == DataType::JSON;
+        value_lookup_.AppendIndexAccess(
+            col.field_id_,
+            is_json,
+            is_json ? milvus::Json::pointer(col.nested_path_) : std::string{},
+            out);
+        Expr::CollectIndexAccesses(has_offset_input, out);
+    }
 
     void
     SetSnapshot(const segcore::SegmentReadSnapshot* snapshot) override {

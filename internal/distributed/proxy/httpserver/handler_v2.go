@@ -1681,6 +1681,11 @@ func (h *HandlersV2) query(ctx context.Context, c *gin.Context, anyReq any, dbNa
 	if len(httpReq.GroupByFields) > 0 {
 		req.QueryParams = append(req.QueryParams, &commonpb.KeyValuePair{Key: proxy.GroupByFieldsKey, Value: strings.Join(httpReq.GroupByFields, ",")})
 	}
+	req.QueryParams, err = appendIndexHintParams(req.QueryParams, httpReq.IndexHints, httpReq.IndexHintStrict, nil, "")
+	if err != nil {
+		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
+		return nil, err
+	}
 	resp, err := h.wrapperProxyWithLimit(ctx, c, req, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/Query", true, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {
 		return h.proxy.Query(reqCtx, req.(*milvuspb.QueryRequest))
 	})
@@ -2200,6 +2205,60 @@ func appendSearchLimit(params []*commonpb.KeyValuePair, key string, limit *int32
 	return append(params, &commonpb.KeyValuePair{Key: key, Value: strconv.FormatInt(int64(*limit), 10)})
 }
 
+func stripKeyValuePairs(params []*commonpb.KeyValuePair, keys ...string) []*commonpb.KeyValuePair {
+	if len(params) == 0 {
+		return params
+	}
+	out := params[:0]
+	for _, kv := range params {
+		drop := false
+		for _, k := range keys {
+			if kv.GetKey() == k {
+				drop = true
+				break
+			}
+		}
+		if !drop {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+func appendIndexHintParams(
+	params []*commonpb.KeyValuePair,
+	indexHints []string,
+	indexHintStrict *bool,
+	rawSearchParams map[string]interface{},
+	rawParamsField string,
+) ([]*commonpb.KeyValuePair, error) {
+	if indexHints == nil && indexHintStrict == nil {
+		if rawParamsField != "" {
+			// generateSearchParams already serialized rawSearchParams into the
+			// nested "params" JSON KV; drop fmt.Sprintf-formatted standalone copies
+			// (e.g. "[idx_a idx_b]" or "<nil>") so Proxy validates the JSON once.
+			params = stripKeyValuePairs(params, proxy.IndexHintsKey, proxy.IndexHintStrictKey)
+		}
+		return params, nil
+	}
+	if rawParamsField != "" && searchParamsContainAny(rawSearchParams, proxy.IndexHintsKey, proxy.IndexHintStrictKey) {
+		return nil, merr.WrapErrParameterInvalidMsg(
+			"ambiguous index hints: use either indexHints/indexHintStrict or %s.%s/%s, not both",
+			rawParamsField, proxy.IndexHintsKey, proxy.IndexHintStrictKey)
+	}
+	if indexHints != nil {
+		raw, err := json.Marshal(indexHints)
+		if err != nil {
+			return nil, merr.WrapErrParameterInvalidMsg("invalid indexHints: %v", err)
+		}
+		params = append(params, &commonpb.KeyValuePair{Key: proxy.IndexHintsKey, Value: string(raw)})
+	}
+	if indexHintStrict != nil {
+		params = append(params, &commonpb.KeyValuePair{Key: proxy.IndexHintStrictKey, Value: strconv.FormatBool(*indexHintStrict)})
+	}
+	return params, nil
+}
+
 func (h *HandlersV2) search(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
 	vectorEncoding, err := parseFloatVectorEncoding(c.Request.Header)
 	if err != nil {
@@ -2373,6 +2432,11 @@ func (h *HandlersV2) search(ctx context.Context, c *gin.Context, anyReq any, dbN
 	}
 	if len(httpReq.OrderByFields) > 0 {
 		searchParams = append(searchParams, &commonpb.KeyValuePair{Key: proxy.OrderByFieldsKey, Value: strings.Join(httpReq.OrderByFields, ",")})
+	}
+	searchParams, err = appendIndexHintParams(searchParams, httpReq.IndexHints, httpReq.IndexHintStrict, httpReq.SearchParams, "searchParams")
+	if err != nil {
+		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
+		return nil, err
 	}
 	if len(httpReq.FunctionScore.Functions) != 0 {
 		if req.FunctionScore, err = genFunctionScore(ctx, &httpReq.FunctionScore); err != nil {
@@ -2603,6 +2667,11 @@ func (h *HandlersV2) advancedSearch(ctx context.Context, c *gin.Context, anyReq 
 		searchParams = appendSearchLimit(searchParams, common.TopKKey, subReq.Limit, 0)
 		searchParams = append(searchParams, &commonpb.KeyValuePair{Key: proxy.OffsetKey, Value: strconv.FormatInt(int64(subReq.Offset), 10)})
 		searchParams = append(searchParams, &commonpb.KeyValuePair{Key: proxy.AnnsFieldKey, Value: subReq.AnnsField})
+		searchParams, err = appendIndexHintParams(searchParams, subReq.IndexHints, subReq.IndexHintStrict, subReq.SearchParams, "params")
+		if err != nil {
+			HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
+			return nil, err
+		}
 		placeholderGroup, err := generatePlaceholderGroup(ctx, searchArray[i].Raw, collSchema, subReq.AnnsField)
 		if err != nil {
 			mlog.Warn(ctx, "high level restful api, search with vector invalid", mlog.Err(err))
@@ -2646,6 +2715,13 @@ func (h *HandlersV2) advancedSearch(ctx context.Context, c *gin.Context, anyReq 
 		req.Requests = append(req.Requests, searchReq)
 	}
 
+	if searchParamsContainAny(httpReq.Rerank.Params, proxy.IndexHintsKey, proxy.IndexHintStrictKey) {
+		err := merr.WrapErrParameterInvalidMsg(
+			"rerank.params cannot contain %s or %s; use top-level indexHints/indexHintStrict",
+			proxy.IndexHintsKey, proxy.IndexHintStrictKey)
+		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
+		return nil, err
+	}
 	bs, _ := json.Marshal(httpReq.Rerank.Params)
 	// Leave the rerank check to proxy side.
 	req.RankParams = []*commonpb.KeyValuePair{
@@ -2662,6 +2738,11 @@ func (h *HandlersV2) advancedSearch(ctx context.Context, c *gin.Context, anyReq 
 		}
 	}
 	req.RankParams, err = appendGroupParams(req.RankParams, httpReq.GroupByField, httpReq.GroupSize, httpReq.StrictGroupSize)
+	if err != nil {
+		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
+		return nil, err
+	}
+	req.RankParams, err = appendIndexHintParams(req.RankParams, httpReq.IndexHints, httpReq.IndexHintStrict, nil, "")
 	if err != nil {
 		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
 		return nil, err

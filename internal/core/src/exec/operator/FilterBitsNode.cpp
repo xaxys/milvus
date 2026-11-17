@@ -51,6 +51,8 @@ BuildExprCacheKey(const plan::FilterBitsNode& filter,
                 schema->get_ttl_field_id()->get(),
                 query_context->get_entity_ttl_physical_time_us());
         }
+        key += query::FormatIndexHintsForCacheKey(
+            query_context->get_plan_options());
     }
     return key;
 }
@@ -184,6 +186,10 @@ PhyFilterBitsNode::GetOutput() {
             cache_segment, query_context_->get_read_snapshot().get()) &&
         cache_segment->type() == SegmentType::Sealed &&
         ExprResCacheManager::IsEnabled();
+    if (exprs_->NeedsStrictIndexHintValidation()) {
+        exprs_->ValidateStrictIndexHints(/*has_offset_input=*/false);
+    }
+
     if (can_use_cache) {
         RowVectorPtr cached_output;
         RunExprCacheBestEffort([&]() {

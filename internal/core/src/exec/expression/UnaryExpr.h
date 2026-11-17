@@ -980,7 +980,7 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
         if (IsTextIndexOpType(expr_->op_type_)) {
             return false;
         }
-        return true;
+        return SegmentExpr::SupportOffsetInput();
     }
 
     std::string

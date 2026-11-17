@@ -203,10 +203,6 @@ class PhyMembershipFilterExpr : public SegmentExpr {
 
     void
     DetermineExecPath() override {
-        if (has_field_data_at_init_) {
-            exec_path_ = ExprExecPath::RawData;
-            return;
-        }
         const auto dt = expr_->column_.data_type_;
         const bool supported_type =
             dt == DataType::INT8 || dt == DataType::INT16 ||
@@ -216,18 +212,21 @@ class PhyMembershipFilterExpr : public SegmentExpr {
             exec_path_ = ExprExecPath::RawData;
             return;
         }
-        // No raw data: select an index that exposes typed stored values with a
-        // cheap (non-O(cardinality)) per-row reverse lookup before pinning.
         auto req = MakeIndexRequirement(RequiredReader::ValueLookup);
         req.value_type = dt;
         req.requires_cheap_value_lookup = true;
+        if (has_field_data_at_init_ &&
+            !index_path_detail::HasHintForField(req)) {
+            exec_path_ = ExprExecPath::RawData;
+            return;
+        }
         if (SelectAndCreateIndexReader(req)) {
             return;
         }
         ClearSelectedIndex();
-        // No raw data and no usable index: keep RawData. ExecVisitorImpl
-        // detects this (num_data_chunk_ == 0, not UseIndexCursor()) and throws
-        // a clear SegcoreError instead of asserting.
+        // No usable index: keep RawData (either raw field data is present, or
+        // ExecVisitorImpl detects num_data_chunk_ == 0 and throws a clear
+        // SegcoreError instead of asserting).
         exec_path_ = ExprExecPath::RawData;
     }
 

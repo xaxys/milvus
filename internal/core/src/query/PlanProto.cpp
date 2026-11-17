@@ -105,6 +105,14 @@ ProtoParser::PlanOptionsFromProto(
     const proto::plan::PlanOption& plan_option_proto,
     PlanOptions& plan_options) {
     plan_options.expr_use_json_stats = plan_option_proto.expr_use_json_stats();
+    plan_options.index_hint_strict = plan_option_proto.index_hint_strict();
+    plan_options.index_hints.reserve(plan_option_proto.index_hints_size());
+    for (const auto& hint : plan_option_proto.index_hints()) {
+        plan_options.index_hints.push_back(IndexHintOption{
+            .field_id = hint.field_id(),
+            .index_id = hint.index_id(),
+        });
+    }
     if (plan_option_proto.collect_feature_bits()) {
         plan_options.feature_recorder = std::make_shared<FeatureRecorder>();
     }
@@ -693,6 +701,13 @@ ProtoParser::PlanNodeFromProto(const planpb::PlanNode& plan_node_proto) {
     auto plan_node = std::make_unique<VectorPlanNode>();
     plan_node->placeholder_tag_ = anns_proto.placeholder_tag();
     plan_node->search_info_ = ParseSearchInfo(anns_proto);
+    if (plan_node_proto.plan_options().index_hints_size() > 0) {
+        // Pre-filter evaluation is required when scalar index_hints are active
+        // so expressions evaluate on scalar indexes rather than per-candidate
+        // IterativeFilter offset probes, and VectorSearchNode does not emit
+        // unconsumed vector_iterators_.
+        plan_node->search_info_.iterative_filter_execution = false;
+    }
 
     milvus::plan::PlanNodePtr plannode;
     std::vector<milvus::plan::PlanNodePtr> sources;

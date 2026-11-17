@@ -455,6 +455,14 @@ RawExprCacheAdapter::GetColumnInfo() const {
 }
 
 void
+RawExprCacheAdapter::CollectIndexAccesses(bool has_offset_input,
+                                          std::vector<IndexAccess>& out) const {
+    if (input_ != nullptr) {
+        input_->CollectIndexAccesses(has_offset_input, out);
+    }
+}
+
+void
 RawExprCacheAdapter::PrefetchAsync(
     const std::shared_ptr<folly::CPUThreadPoolExecutor> prefetch_pool) {
     auto self =

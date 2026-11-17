@@ -22,9 +22,11 @@
 
 #include "common/EasyAssert.h"
 #include "common/OpContext.h"
+#include "common/QueryInfo.h"
 #include "common/Types.h"
 #include "exec/expression/IndexPathSelection.h"
 #include "index/contracts/query/IScalarValueReader.h"
+#include "query/PlanNode.h"
 #include "segcore/SegmentInterface.h"
 
 namespace milvus::exec {
@@ -40,15 +42,29 @@ class ValueLookupSource final {
                       OpContext* op_ctx,
                       FieldId field_id,
                       DataType data_type,
-                      int64_t active_count) {
+                      int64_t active_count,
+                      const query::PlanOptions& plan_options = {}) {
+        if (active_count <= 0) {
+            return;
+        }
         const auto capabilities =
             segment->ResolveIndexCapability(op_ctx, field_id);
-        const auto decision =
-            DetermineExecPath({.field_id = field_id,
-                               .reader = RequiredReader::ValueLookup,
-                               .value_type = data_type,
-                               .requires_cheap_value_lookup = true},
-                              capabilities);
+        ExprIndexRequirement req{
+            .field_id = field_id,
+            .reader = RequiredReader::ValueLookup,
+            .value_type = data_type,
+            .requires_cheap_value_lookup = true,
+            // ValueLookupSource honors matching index_hints by priority and
+            // records hint observation/rejection state so ExprSet can enforce
+            // tree-level strict hint consumption across all filter expressions.
+            .index_hints = plan_options.index_hints.empty()
+                               ? nullptr
+                               : &plan_options.index_hints,
+        };
+        has_index_hints_ = !plan_options.index_hints.empty();
+        const auto decision = DetermineExecPath(req, capabilities);
+        saw_hinted_entry_ = decision.saw_hinted_entry;
+        hint_reject_reason_ = decision.hint_reject_reason;
         if (!decision.key.has_value()) {
             return;
         }
@@ -75,11 +91,12 @@ class ValueLookupSource final {
             covered_end_ = active_count;
         }
         AssertInfo(segcore::SameCaps(entry->caps, reader->Caps()),
-                   "value index metadata for field {} does not match reader "
-                   "capabilities",
+                   "value index metadata for field {} does not match "
+                   "reader capabilities",
                    field_id.get());
         ValidateReader(field_id, data_type, reader);
         reader_ = reader;
+        selected_prebuilt_id_ = entry->key.identity.pre_built_id();
     }
 
     ValueLookupSource(const ValueLookupSource&) = delete;
@@ -89,7 +106,12 @@ class ValueLookupSource final {
         : index_reader_(std::move(other.index_reader_)),
           growing_pin_(std::move(other.growing_pin_)),
           reader_(std::exchange(other.reader_, nullptr)),
-          covered_end_(std::exchange(other.covered_end_, 0)) {
+          covered_end_(std::exchange(other.covered_end_, 0)),
+          has_index_hints_(std::exchange(other.has_index_hints_, false)),
+          saw_hinted_entry_(std::exchange(other.saw_hinted_entry_, false)),
+          selected_prebuilt_id_(std::move(other.selected_prebuilt_id_)),
+          hint_reject_reason_(
+              std::exchange(other.hint_reject_reason_, DeclineReason::kNone)) {
     }
     ValueLookupSource&
     operator=(ValueLookupSource&& other) noexcept {
@@ -102,12 +124,36 @@ class ValueLookupSource final {
         growing_pin_ = std::move(other.growing_pin_);
         reader_ = std::exchange(other.reader_, nullptr);
         covered_end_ = std::exchange(other.covered_end_, 0);
+        has_index_hints_ = std::exchange(other.has_index_hints_, false);
+        saw_hinted_entry_ = std::exchange(other.saw_hinted_entry_, false);
+        selected_prebuilt_id_ = std::move(other.selected_prebuilt_id_);
+        hint_reject_reason_ =
+            std::exchange(other.hint_reject_reason_, DeclineReason::kNone);
         return *this;
     }
 
     bool
     HasReader() const {
         return reader_ != nullptr;
+    }
+
+    void
+    AppendIndexAccess(FieldId field_id,
+                      bool is_json,
+                      std::string json_path,
+                      std::vector<IndexAccess>& out) const {
+        if (!has_index_hints_) {
+            return;
+        }
+        out.push_back(IndexAccess{
+            .field_id = field_id,
+            .is_json = is_json,
+            .json_path = std::move(json_path),
+            .ran_selector = true,
+            .saw_hinted_entry = saw_hinted_entry_,
+            .consumed_index_id = selected_prebuilt_id_,
+            .hint_reject_reason = hint_reject_reason_,
+        });
     }
 
     bool
@@ -184,6 +230,10 @@ class ValueLookupSource final {
     index::GrowingIndexSnapshotPin growing_pin_;
     const index::IIndexReaderBase* reader_{nullptr};
     int64_t covered_end_{0};
+    bool has_index_hints_{false};
+    bool saw_hinted_entry_{false};
+    std::optional<int64_t> selected_prebuilt_id_;
+    DeclineReason hint_reject_reason_{DeclineReason::kNone};
 };
 
 }  // namespace milvus::exec
