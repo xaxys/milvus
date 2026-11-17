@@ -4,6 +4,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 )
 
@@ -19,6 +20,13 @@ type Index struct {
 	IndexParams     []*commonpb.KeyValuePair
 	IsAutoIndex     bool
 	UserIndexParams []*commonpb.KeyValuePair
+}
+
+func (i *Index) IsVisible() bool {
+	if i == nil {
+		return true
+	}
+	return common.IsIndexInfoVisible(i.IndexParams, i.UserIndexParams)
 }
 
 func UnmarshalIndexModel(indexInfo *indexpb.FieldIndex) *Index {

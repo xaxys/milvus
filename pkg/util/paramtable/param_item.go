@@ -263,25 +263,26 @@ func (pi *ParamItem) IsSetByUser() bool {
 	return err == nil && raw != pi.DefaultValue
 }
 
-// Get original value with error
-func (pi *ParamItem) get() (string, error) {
-	result, _, err := pi.getWithRaw()
-	return result, err
-}
-
-func (pi *ParamItem) getWithRaw() (result, raw string, err error) {
-	// For unittest.
+// IsPendingVersionGate reports whether this item carries a VersionGateSwitcher
+// whose auto-switch sentinel is active and has not yet resolved to TargetValue.
+func (pi *ParamItem) IsPendingVersionGate() bool {
+	if pi.VersionGateSwitcher == nil || pi.VersionGateSwitcher.localSatisfied {
+		return false
+	}
 	if s := pi.tempValue.Load(); s != nil {
-		return pi.gateValue(*s), *s, nil
+		return *s == pi.VersionGateSwitcher.EnableAutoSwitchValue
 	}
 	if pi.manager == nil {
-		panic(fmt.Sprintf("manager is nil %s", pi.Key))
+		return pi.DefaultValue == pi.VersionGateSwitcher.EnableAutoSwitchValue
 	}
-	// raw is always the primary key's value, used for CAS comparison.
-	// effectiveRaw is the value actually used for computing result (may come from fallback).
+	effectiveRaw, _, _, _ := pi.effectiveRaw()
+	return effectiveRaw == pi.VersionGateSwitcher.EnableAutoSwitchValue
+}
+
+func (pi *ParamItem) effectiveRaw() (effectiveRaw, raw, effectiveSource string, err error) {
 	source, raw, err := pi.manager.GetConfig(pi.Key)
-	effectiveRaw := raw
-	effectiveSource := source
+	effectiveRaw = raw
+	effectiveSource = source
 	if err != nil || raw == pi.DefaultValue {
 		// try fallback if the entry is not exist or default value,
 		//  because default value may already defined in milvus.yaml
@@ -301,6 +302,26 @@ func (pi *ParamItem) getWithRaw() (result, raw string, err error) {
 		effectiveRaw = pi.DefaultValue
 		raw = pi.DefaultValue
 	}
+	return effectiveRaw, raw, effectiveSource, err
+}
+
+// Get original value with error
+func (pi *ParamItem) get() (string, error) {
+	result, _, err := pi.getWithRaw()
+	return result, err
+}
+
+func (pi *ParamItem) getWithRaw() (result, raw string, err error) {
+	// For unittest.
+	if s := pi.tempValue.Load(); s != nil {
+		return pi.gateValue(*s), *s, nil
+	}
+	if pi.manager == nil {
+		panic(fmt.Sprintf("manager is nil %s", pi.Key))
+	}
+	// raw is always the primary key's value, used for CAS comparison.
+	// effectiveRaw is the value actually used for computing result (may come from fallback).
+	effectiveRaw, raw, effectiveSource, err := pi.effectiveRaw()
 	// Config sources replace their value before Manager.OnEvent can reject the
 	// change. Keep a forbidden item's formatted startup value when that happens.
 	// RuntimeSource remains an explicit process-local override used by tests and

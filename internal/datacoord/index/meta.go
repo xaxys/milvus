@@ -20,7 +20,9 @@ package index
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -507,183 +509,477 @@ func checkIdenticalJSON(index *model.Index, req *indexpb.CreateIndexRequest) boo
 	// Skip error handling since json path existence is guaranteed in CreateIndex
 	jsonPath1, _ := GetIndexParam(index.IndexParams, common.JSONPathKey)
 	jsonPath2, _ := GetIndexParam(req.GetIndexParams(), common.JSONPathKey)
-
 	if jsonPath1 != jsonPath2 {
 		return false
 	}
 	castType1, _ := GetIndexParam(index.IndexParams, common.JSONCastTypeKey)
 	castType2, _ := GetIndexParam(req.GetIndexParams(), common.JSONCastTypeKey)
-	return castType1 == castType2
+	if strings.ToUpper(strings.TrimSpace(castType1)) != strings.ToUpper(strings.TrimSpace(castType2)) {
+		return false
+	}
+	castFunc1, _ := GetIndexParam(index.IndexParams, common.JSONCastFunctionKey)
+	castFunc2, _ := GetIndexParam(req.GetIndexParams(), common.JSONCastFunctionKey)
+	return strings.ToUpper(strings.TrimSpace(castFunc1)) == strings.ToUpper(strings.TrimSpace(castFunc2))
 }
 
-func checkParams(fieldIndex *model.Index, req *indexpb.CreateIndexRequest) bool {
-	metaTypeParams := DeleteParams(fieldIndex.TypeParams, []string{common.MmapEnabledKey, common.WarmupKey})
-	reqTypeParams := DeleteParams(req.TypeParams, []string{common.MmapEnabledKey, common.WarmupKey})
-	if len(metaTypeParams) != len(reqTypeParams) {
+func sameKeyValuePairs(a, b []*commonpb.KeyValuePair) bool {
+	if len(a) != len(b) {
 		return false
 	}
-	notEq := false
-	for _, param1 := range metaTypeParams {
-		exist := false
-		for _, param2 := range reqTypeParams {
-			if param2.Key == param1.Key && param2.Value == param1.Value {
-				exist = true
+	for _, p1 := range a {
+		found := false
+		for _, p2 := range b {
+			if p2.Key == p1.Key && p2.Value == p1.Value {
+				found = true
+				break
 			}
 		}
-		if !exist {
-			notEq = true
-			break
+		if !found {
+			return false
 		}
 	}
-	if notEq {
-		return false
-	}
+	return true
+}
 
-	useAutoIndex := false
-	userIndexParamsWithoutConfigableKey := make([]*commonpb.KeyValuePair, 0)
-	for _, param := range fieldIndex.UserIndexParams {
-		if indexparams.IsConfigableIndexParam(param.Key) {
+func hasAutoIndexParam(params []*commonpb.KeyValuePair) bool {
+	v, err := GetIndexParam(params, common.IndexTypeKey)
+	return err == nil && v == common.AutoIndexName
+}
+
+func isScalarAutoIndex(idx *model.Index) bool {
+	return idx.IsAutoIndex || hasAutoIndexParam(idx.UserIndexParams)
+}
+
+func stripConfigurableIndexParams(params []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
+	out := make([]*commonpb.KeyValuePair, 0, len(params))
+	for _, p := range params {
+		if indexparams.IsConfigableIndexParam(p.Key) {
 			continue
 		}
-		if param.Key == common.IndexTypeKey && param.Value == common.AutoIndexName {
-			useAutoIndex = true
+		if p.Key == common.ParamsKey {
+			updated, dropKV := stripNestedParamsKeys(p.Value, indexparams.IsConfigableIndexParam)
+			if dropKV {
+				continue
+			}
+			if updated != p.Value {
+				out = append(out, &commonpb.KeyValuePair{Key: p.Key, Value: updated})
+				continue
+			}
 		}
-		userIndexParamsWithoutConfigableKey = append(userIndexParamsWithoutConfigableKey, param)
+		out = append(out, p)
 	}
+	return out
+}
 
-	if len(userIndexParamsWithoutConfigableKey) != len(req.GetUserIndexParams()) {
+func isAutoIndexDriftIgnoredEntry(k string, v any) bool {
+	if indexparams.IsConfigableIndexParam(k) {
+		return true
+	}
+	switch k {
+	case common.JSONPathKey, common.JSONCastTypeKey, common.JSONCastFunctionKey:
+		return true
+	case common.IndexTypeKey:
+		s, ok := v.(string)
+		return ok && s == common.AutoIndexName
+	default:
 		return false
 	}
-	for _, param1 := range userIndexParamsWithoutConfigableKey {
+}
+
+func stripAutoIndexDriftUserParams(params []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
+	out := make([]*commonpb.KeyValuePair, 0, len(params))
+	for _, p := range params {
+		k, v := p.GetKey(), p.GetValue()
+		if isAutoIndexDriftIgnoredEntry(k, v) {
+			continue
+		}
+		if k == common.ParamsKey {
+			updated, dropKV := stripNestedParamsEntries(v, isAutoIndexDriftIgnoredEntry)
+			if dropKV {
+				continue
+			}
+			if updated != v {
+				out = append(out, &commonpb.KeyValuePair{Key: k, Value: updated})
+				continue
+			}
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+type scalarBuildKey struct {
+	indexType      string
+	jsonPath       string
+	jsonCastType   string
+	jsonCastFunc   string
+	minGram        string
+	maxGram        string
+	fmSaSampleRate string
+	fmBlockBytes   string
+	bitmapLimit    string
+	hybridLowType  string
+	hybridHighType string
+}
+
+func normalizeIntString(raw string) string {
+	if n, err := strconv.Atoi(raw); err == nil {
+		return strconv.Itoa(n)
+	}
+	return raw
+}
+
+func canonicalScalarBuildKey(params []*commonpb.KeyValuePair) (scalarBuildKey, bool) {
+	var (
+		rawType        string
+		jsonPath       string
+		jsonCastType   string
+		jsonCastFunc   string
+		minGram        string
+		maxGram        string
+		fmSaSampleRate string
+		hasFmSample    bool
+		fmBlockBytes   string
+		hasFmBlock     bool
+		bitmapLimit    string
+		hybridLowType  string
+		hybridHighType string
+	)
+	for _, p := range params {
+		switch p.GetKey() {
+		case common.IndexTypeKey:
+			rawType = p.GetValue()
+		case common.JSONPathKey:
+			jsonPath = p.GetValue()
+		case common.JSONCastTypeKey:
+			jsonCastType = p.GetValue()
+		case common.JSONCastFunctionKey:
+			jsonCastFunc = p.GetValue()
+		case indexparamcheck.MinGramKey:
+			minGram = p.GetValue()
+		case indexparamcheck.MaxGramKey:
+			maxGram = p.GetValue()
+		case indexparamcheck.FmSaSampleRateKey:
+			fmSaSampleRate = p.GetValue()
+			hasFmSample = true
+		case indexparamcheck.FmBlockBytesKey:
+			fmBlockBytes = p.GetValue()
+			hasFmBlock = true
+		case common.BitmapCardinalityLimitKey:
+			bitmapLimit = p.GetValue()
+		case common.HybridLowCardinalityIndexTypeKey:
+			hybridLowType = p.GetValue()
+		case common.HybridHighCardinalityIndexTypeKey:
+			hybridHighType = p.GetValue()
+		}
+	}
+	if !indexparamcheck.IsScalarIndexType(rawType) {
+		return scalarBuildKey{}, false
+	}
+	canonType := indexparamcheck.CanonicalScalarIndexType(rawType)
+	key := scalarBuildKey{
+		indexType:    canonType,
+		jsonPath:     jsonPath,
+		jsonCastType: strings.ToUpper(strings.TrimSpace(jsonCastType)),
+		jsonCastFunc: strings.ToUpper(strings.TrimSpace(jsonCastFunc)),
+	}
+	switch canonType {
+	case indexparamcheck.IndexNGRAM:
+		key.minGram = normalizeIntString(minGram)
+		key.maxGram = normalizeIntString(maxGram)
+	case indexparamcheck.IndexFMINDEX:
+		if hasFmSample {
+			key.fmSaSampleRate = normalizeIntString(fmSaSampleRate)
+		} else {
+			key.fmSaSampleRate = strconv.Itoa(indexparamcheck.FmSaSampleRateDefault)
+		}
+		if hasFmBlock {
+			key.fmBlockBytes = normalizeIntString(fmBlockBytes)
+		} else {
+			key.fmBlockBytes = strconv.Itoa(indexparamcheck.FmBlockBytesDefault)
+		}
+	case indexparamcheck.IndexHybrid:
+		key.bitmapLimit = normalizeIntString(bitmapLimit)
+		if hybridLowType != "" {
+			key.hybridLowType = indexparamcheck.CanonicalScalarIndexType(hybridLowType)
+		}
+		if hybridHighType != "" {
+			key.hybridHighType = indexparamcheck.CanonicalScalarIndexType(hybridHighType)
+		}
+	}
+	return key, true
+}
+
+// SameScalarIndexDefinition reports whether req resolves to the exact same scalar
+// index build definition as fieldIndex without mutating req.
+func SameScalarIndexDefinition(fieldIndex *model.Index, req *indexpb.CreateIndexRequest) bool {
+	metaKey, ok1 := canonicalScalarBuildKey(fieldIndex.IndexParams)
+	reqKey, ok2 := canonicalScalarBuildKey(req.GetIndexParams())
+	return ok1 && ok2 && metaKey == reqKey
+}
+
+func matchScalarAutoIndexDrift(fieldIndex *model.Index, req *indexpb.CreateIndexRequest) bool {
+	if !isScalarAutoIndex(fieldIndex) || (!req.GetIsAutoIndex() && !hasAutoIndexParam(req.GetUserIndexParams())) {
+		return false
+	}
+	if !checkIdenticalJSON(fieldIndex, req) {
+		return false
+	}
+	return sameKeyValuePairs(
+		stripAutoIndexDriftUserParams(fieldIndex.UserIndexParams),
+		stripAutoIndexDriftUserParams(req.GetUserIndexParams()),
+	)
+}
+
+func matchVectorIndexParams(fieldIndex *model.Index, req *indexpb.CreateIndexRequest, allowAutoIndexDrift bool) bool {
+	metaTypeParams := DeleteParams(fieldIndex.TypeParams, []string{common.MmapEnabledKey, common.WarmupKey})
+	reqTypeParams := DeleteParams(req.GetTypeParams(), []string{common.MmapEnabledKey, common.WarmupKey})
+	if !sameKeyValuePairs(metaTypeParams, reqTypeParams) {
+		return false
+	}
+
+	useAutoIndex := fieldIndex.IsAutoIndex || hasAutoIndexParam(fieldIndex.UserIndexParams)
+	metaUserParams := stripConfigurableIndexParams(fieldIndex.UserIndexParams)
+	reqUserParams := stripConfigurableIndexParams(req.GetUserIndexParams())
+	if len(metaUserParams) != len(reqUserParams) {
+		return false
+	}
+	for _, param1 := range metaUserParams {
 		exist := false
-		for i, param2 := range req.GetUserIndexParams() {
+		for _, param2 := range reqUserParams {
 			if param2.Key == param1.Key && param2.Value == param1.Value {
 				exist = true
 				break
-			} else if param1.Key == common.MetricTypeKey && param2.Key == param1.Key && useAutoIndex && !req.GetUserAutoindexMetricTypeSpecified() {
-				// when users use autoindex, metric type is the only thing they can specify
-				// if they do not specify metric type, will use autoindex default metric type
-				// when autoindex default config upgraded, remain the old metric type at the very first time for compatibility
-				// warn! replace request metric type
+			}
+			if allowAutoIndexDrift &&
+				param1.Key == common.MetricTypeKey &&
+				param2.Key == param1.Key &&
+				useAutoIndex &&
+				!req.GetUserAutoindexMetricTypeSpecified() {
 				mlog.Warn(context.TODO(), "user not specify autoindex metric type, autoindex config has changed, use old metric for compatibility",
 					mlog.String("old metric type", param1.Value), mlog.String("new metric type", param2.Value))
-				req.GetUserIndexParams()[i].Value = param1.Value
-				for j, param := range req.GetIndexParams() {
-					if param.Key == common.MetricTypeKey {
-						req.GetIndexParams()[j].Value = param1.Value
-						break
-					}
-				}
 				exist = true
 				break
 			}
 		}
 		if !exist {
-			notEq = true
-			break
+			return false
 		}
 	}
-	// Check whether new index type match old, if not, only
-	// allow autoindex config changed when upgraded to new config
-	// using store meta config to rewrite new config
-	if !notEq && req.GetIsAutoIndex() && useAutoIndex {
-		for _, param1 := range fieldIndex.IndexParams {
-			if param1.Key == common.IndexTypeKey &&
-				indexparamcheck.IsScalarIndexType(param1.Value) {
-				for _, param2 := range req.GetIndexParams() {
-					if param1.Key == param2.Key && param1.Value != param2.Value {
-						req.IndexParams = make([]*commonpb.KeyValuePair, len(fieldIndex.IndexParams))
-						copy(req.IndexParams, fieldIndex.IndexParams)
+	return true
+}
+
+func parseNestedIndexVisible(kvs []*commonpb.KeyValuePair) (bool, bool) {
+	for _, kv := range kvs {
+		if kv.GetKey() != common.ParamsKey {
+			continue
+		}
+		nested, err := funcutil.JSONToMap(kv.GetValue())
+		if err != nil {
+			continue
+		}
+		if raw, exists := nested[common.IndexVisibleKey]; exists {
+			if visible, err := strconv.ParseBool(raw); err == nil {
+				return visible, true
+			}
+		}
+	}
+	return true, false
+}
+
+func explicitRequestVisible(req *indexpb.CreateIndexRequest) (bool, bool) {
+	if visible, ok := common.IsIndexVisible(req.GetUserIndexParams()...); ok {
+		return visible, true
+	}
+	if visible, ok := common.IsIndexVisible(req.GetIndexParams()...); ok {
+		return visible, true
+	}
+	if visible, ok := parseNestedIndexVisible(req.GetUserIndexParams()); ok {
+		return visible, true
+	}
+	if visible, ok := parseNestedIndexVisible(req.GetIndexParams()); ok {
+		return visible, true
+	}
+	return true, false
+}
+
+// PlanCreateIndex validates index creation policy, resolves unnamed index names,
+// and checks collection-wide name uniqueness and idempotency in a single read-locked pass.
+func (m *IndexMeta) PlanCreateIndex(
+	req *indexpb.CreateIndexRequest,
+	defaultBaseName string,
+	isVector bool,
+	isJSON bool,
+) (UniqueID, string, error) {
+	m.fieldIndexLock.RLock()
+	defer m.fieldIndexLock.RUnlock()
+
+	reqName := req.GetIndexName()
+	reqPath, _ := GetIndexParam(req.GetIndexParams(), common.JSONPathKey)
+	indexes := m.Indexes[req.GetCollectionID()]
+
+	var fieldActive []*model.Index
+	var sameKeyScalar []*model.Index
+	var collidingIndex *model.Index
+	targetName := reqName
+	if targetName == "" {
+		targetName = defaultBaseName
+	}
+
+	for _, idx := range indexes {
+		if idx.IsDeleted {
+			continue
+		}
+		if idx.FieldID == req.GetFieldID() {
+			fieldActive = append(fieldActive, idx)
+			if !isVector {
+				if isJSON {
+					idxPath, _ := GetIndexParam(idx.IndexParams, common.JSONPathKey)
+					if idxPath == reqPath {
+						sameKeyScalar = append(sameKeyScalar, idx)
+					}
+				} else {
+					sameKeyScalar = append(sameKeyScalar, idx)
+				}
+			}
+		}
+		if idx.IndexName == targetName && (collidingIndex == nil || idx.IndexID < collidingIndex.IndexID) {
+			collidingIndex = idx
+		}
+	}
+
+	sort.Slice(fieldActive, func(i, j int) bool {
+		return fieldActive[i].IndexID < fieldActive[j].IndexID
+	})
+	sort.Slice(sameKeyScalar, func(i, j int) bool {
+		return sameKeyScalar[i].IndexID < sameKeyScalar[j].IndexID
+	})
+
+	// 1. Idempotency check (normalized build key first, then AutoIndex drift fallback).
+	var matchedIdx *model.Index
+	if isVector {
+		for _, idx := range fieldActive {
+			if (reqName == "" || idx.IndexName == reqName) && matchVectorIndexParams(idx, req, true) {
+				matchedIdx = idx
+				break
+			}
+		}
+	} else {
+		if reqKey, ok := canonicalScalarBuildKey(req.GetIndexParams()); ok {
+			if reqName != "" {
+				for _, idx := range sameKeyScalar {
+					if idx.IndexName == reqName {
+						if idxKey, ok := canonicalScalarBuildKey(idx.IndexParams); ok && idxKey == reqKey {
+							matchedIdx = idx
+						}
 						break
+					}
+				}
+			} else {
+				for _, idx := range sameKeyScalar {
+					if idxKey, ok := canonicalScalarBuildKey(idx.IndexParams); ok && idxKey == reqKey {
+						if idx.IndexName == defaultBaseName {
+							matchedIdx = idx
+							break
+						}
+						if matchedIdx == nil {
+							matchedIdx = idx
+						}
 					}
 				}
 			}
 		}
-	}
-	mlog.Info(context.TODO(), "final request", mlog.Any("create index request", req.String()))
-	return !notEq
-}
-
-// CanCreateIndex currently is used in Unittest
-func (m *IndexMeta) CanCreateIndex(req *indexpb.CreateIndexRequest, isJSON bool) (UniqueID, error) {
-	m.fieldIndexLock.RLock()
-	defer m.fieldIndexLock.RUnlock()
-	indexID, err := m.canCreateIndex(req, isJSON)
-	if err != nil {
-		return 0, err
-	}
-
-	return indexID, nil
-}
-
-func (m *IndexMeta) canCreateIndex(req *indexpb.CreateIndexRequest, isJSON bool) (UniqueID, error) {
-	indexes, ok := m.Indexes[req.CollectionID]
-	if !ok {
-		return 0, nil
-	}
-	for _, index := range indexes {
-		if index.IsDeleted {
-			continue
-		}
-		if req.IndexName == index.IndexName {
-			if req.FieldID == index.FieldID && checkParams(index, req) &&
-				/*only check json params when it is json index*/ (!isJSON || checkIdenticalJSON(index, req)) {
-				return index.IndexID, ErrIndexOperationIgnored
-			}
-			errMsg := "at most one distinct index is allowed per field"
-			mlog.Warn(context.TODO(), errMsg,
-				mlog.String("source index", fmt.Sprintf("{index_name: %s, field_id: %d, index_params: %v, user_params: %v, type_params: %v}",
-					index.IndexName, index.FieldID, index.IndexParams, index.UserIndexParams, index.TypeParams)),
-				mlog.String("current index", fmt.Sprintf("{index_name: %s, field_id: %d, index_params: %v, user_params: %v, type_params: %v}",
-					req.GetIndexName(), req.GetFieldID(), req.GetIndexParams(), req.GetUserIndexParams(), req.GetTypeParams())))
-			return 0, merr.WrapErrParameterInvalidMsg("%s", errMsg)
-		}
-		if req.FieldID == index.FieldID {
-			if isJSON {
-				// Skip error handling since json path existence is guaranteed in CreateIndex
-				jsonPath1, _ := GetIndexParam(index.IndexParams, common.JSONPathKey)
-				jsonPath2, _ := GetIndexParam(req.GetIndexParams(), common.JSONPathKey)
-
-				if jsonPath1 != jsonPath2 {
-					// if json path is not same, create index is allowed
-					continue
+		if matchedIdx == nil {
+			if reqName != "" {
+				for _, idx := range sameKeyScalar {
+					if idx.IndexName == reqName {
+						if matchScalarAutoIndexDrift(idx, req) {
+							matchedIdx = idx
+						}
+						break
+					}
+				}
+			} else {
+				var singleAuto *model.Index
+				autoCount := 0
+				for _, idx := range sameKeyScalar {
+					if isScalarAutoIndex(idx) {
+						singleAuto = idx
+						autoCount++
+					}
+				}
+				if autoCount == 1 && matchScalarAutoIndexDrift(singleAuto, req) {
+					matchedIdx = singleAuto
 				}
 			}
-			// creating multiple indexes on same field is not supported
-			errMsg := "CreateIndex failed: creating multiple indexes on same field is not supported"
+		}
+	}
+
+	if matchedIdx != nil {
+		if reqVisible, reqHasVisible := explicitRequestVisible(req); reqHasVisible {
+			existingVisible := matchedIdx.IsVisible()
+			if reqVisible != existingVisible {
+				return 0, "", merr.WrapErrParameterInvalidMsg(
+					"CreateIndex failed: index %q already exists with %s=%t; use AlterIndex to change %s",
+					matchedIdx.IndexName,
+					common.IndexVisibleKey,
+					existingVisible,
+					common.IndexVisibleKey)
+			}
+		}
+		return matchedIdx.IndexID, matchedIdx.IndexName, ErrIndexOperationIgnored
+	}
+
+	// 2. Permanent InputError validations (before rolling-upgrade readiness gate).
+	if isVector {
+		if len(fieldActive) > 0 {
+			errMsg := "CreateIndex failed: creating multiple indexes on a vector field is not supported"
 			mlog.Warn(context.TODO(), errMsg)
-			// Client-caused conflict, same family as the "one distinct index per
-			// field" case above: return an input-class error rather than
-			// ServiceInternal (code 5, "never return out of Milvus") so the
-			// caller is not blamed with a system error / counted as a system-caused failure.
-			return 0, merr.WrapErrParameterInvalidMsg("%s", errMsg)
+			return 0, "", merr.WrapErrParameterInvalidMsg("%s", errMsg)
+		}
+	} else {
+		for _, idx := range sameKeyScalar {
+			if SameScalarIndexDefinition(idx, req) {
+				return 0, "", merr.WrapErrParameterInvalidMsg(
+					"CreateIndex failed: field %d already has index %q with the same definition",
+					req.GetFieldID(),
+					idx.IndexName)
+			}
+		}
+		maxScalarIndexes := MaxScalarIndexNumPerField()
+		if len(sameKeyScalar) >= maxScalarIndexes {
+			return 0, "", merr.WrapErrParameterInvalidMsg(
+				"CreateIndex failed: field %d already has %d indexes, the limit is %d",
+				req.GetFieldID(),
+				len(sameKeyScalar),
+				maxScalarIndexes)
 		}
 	}
-	return 0, nil
-}
 
-// HasSameReq determine whether there are same indexing tasks.
-func (m *IndexMeta) HasSameReq(req *indexpb.CreateIndexRequest) (bool, UniqueID) {
-	m.fieldIndexLock.RLock()
-	defer m.fieldIndexLock.RUnlock()
-
-	for _, fieldIndex := range m.Indexes[req.CollectionID] {
-		if fieldIndex.IsDeleted {
-			continue
+	if collidingIndex != nil {
+		if reqName == "" {
+			return 0, "", merr.WrapErrParameterInvalidMsg(
+				"index name %q derived for field %d is already used by an index with a different definition; specify index_name explicitly",
+				targetName,
+				req.GetFieldID())
 		}
-		if fieldIndex.FieldID != req.FieldID || fieldIndex.IndexName != req.IndexName {
-			continue
-		}
-		if !checkParams(fieldIndex, req) {
-			continue
-		}
-		mlog.Debug(context.TODO(), "has same index", mlog.Int64("collectionID", req.CollectionID),
-			mlog.Int64("fieldID", req.FieldID), mlog.String("indexName", req.IndexName),
-			mlog.Int64("indexID", fieldIndex.IndexID))
-		return true, fieldIndex.IndexID
+		errMsg := "index name is already used by another index in this collection"
+		mlog.Warn(context.TODO(), errMsg,
+			mlog.String("source index", fmt.Sprintf("{index_name: %s, field_id: %d, index_params: %v, user_params: %v, type_params: %v}",
+				collidingIndex.IndexName, collidingIndex.FieldID, collidingIndex.IndexParams, collidingIndex.UserIndexParams, collidingIndex.TypeParams)),
+			mlog.String("current index", fmt.Sprintf("{index_name: %s, field_id: %d, index_params: %v, user_params: %v, type_params: %v}",
+				req.GetIndexName(), req.GetFieldID(), req.GetIndexParams(), req.GetUserIndexParams(), req.GetTypeParams())))
+		return 0, "", merr.WrapErrParameterInvalidMsg("%s", errMsg)
 	}
 
-	return false, 0
+	// 3. Multi-scalar software-upgrade / operator gate.
+	if !isVector && len(sameKeyScalar) > 0 {
+		if err := CheckMultiScalarIndex(req.GetFieldID()); err != nil {
+			return 0, "", err
+		}
+	}
+
+	return 0, targetName, nil
 }
 
 func (m *IndexMeta) CreateIndex(ctx context.Context, index *model.Index) error {

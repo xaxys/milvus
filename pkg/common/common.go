@@ -31,6 +31,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -501,6 +502,7 @@ const (
 // common properties
 const (
 	MmapEnabledKey             = "mmap.enabled"
+	IndexVisibleKey            = "visible"
 	LocalFormatKey             = "local_format"
 	LoadPriorityKey            = "load_priority"
 	PartitionKeyIsolationKey   = "partitionkey.isolation"
@@ -580,6 +582,45 @@ func IsMmapIndexEnabled(kvs ...*commonpb.KeyValuePair) (bool, bool) {
 		}
 	}
 	return false, false
+}
+
+// IsIndexVisible returns whether the "visible" property is true and whether it
+// was explicitly present with a valid boolean value. An index without an
+// explicit "visible" key is visible by default.
+func IsIndexVisible(kvs ...*commonpb.KeyValuePair) (bool, bool) {
+	for _, kv := range kvs {
+		if kv.GetKey() == IndexVisibleKey {
+			visible, err := strconv.ParseBool(kv.GetValue())
+			if err != nil {
+				return true, false
+			}
+			return visible, true
+		}
+	}
+	return true, false
+}
+
+// IsIndexInfoVisible resolves the effective "visible" state of an index across
+// UserIndexParams and IndexParams top-level key-value pairs. Defaults to true
+// when unspecified.
+func IsIndexInfoVisible(indexParams, userIndexParams []*commonpb.KeyValuePair) bool {
+	if visible, ok := IsIndexVisible(userIndexParams...); ok {
+		return visible
+	}
+	if visible, ok := IsIndexVisible(indexParams...); ok {
+		return visible
+	}
+	return true
+}
+
+// IsIndexProtoVisible resolves the effective "visible" state of an IndexInfo
+// message across UserIndexParams and IndexParams. Defaults to true when nil or
+// unspecified.
+func IsIndexProtoVisible(info *indexpb.IndexInfo) bool {
+	if info == nil {
+		return true
+	}
+	return IsIndexInfoVisible(info.GetIndexParams(), info.GetUserIndexParams())
 }
 
 // GetWarmupPolicy returns the warmup policy value and whether it exists from key-value pairs

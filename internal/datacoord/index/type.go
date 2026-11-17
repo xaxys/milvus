@@ -17,6 +17,10 @@
 package index
 
 import (
+	stdjson "encoding/json"
+	"io"
+	"strings"
+
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -50,10 +54,11 @@ func GetIndexParam(indexParams []*commonpb.KeyValuePair, key string) (string, er
 }
 
 func isTypedJSONArrayIndex(indexType, castType string) bool {
-	if indexType != indexparamcheck.IndexHybrid && indexType != indexparamcheck.IndexSTLSORT {
+	canonType := indexparamcheck.CanonicalScalarIndexType(indexType)
+	if canonType != indexparamcheck.IndexHybrid && canonType != indexparamcheck.IndexSTLSORT {
 		return false
 	}
-	return indexparamcheck.IsJSONArrayCastType(castType)
+	return indexparamcheck.IsJSONArrayCastType(strings.ToUpper(strings.TrimSpace(castType)))
 }
 
 func CheckJSONArrayIndexEnabled(indexType, castType string) error {
@@ -67,13 +72,18 @@ func CheckJSONArrayIndexEnabled(indexType, castType string) error {
 // Explicit SORT on ordinary ARRAY is a new logical index type for old readers.
 // Nested ARRAY SORT retains its existing admission rules.
 func CheckOrdinaryArraySortIndex(field *schemapb.FieldSchema, indexType string, versions IndexEngineVersionManager) error {
-	if indexType != indexparamcheck.IndexSTLSORT || field.GetDataType() != schemapb.DataType_Array || typeutil.IsStructSubField(field.GetName()) {
+	canonType := indexparamcheck.CanonicalScalarIndexType(indexType)
+	if field == nil || canonType != indexparamcheck.IndexSTLSORT || field.GetDataType() != schemapb.DataType_Array || typeutil.IsStructSubField(field.GetName()) {
 		return nil
 	}
 	if !Params.DataCoordCfg.EnableArraySortIndex.GetAsBool() {
 		return merr.WrapErrServiceNotReadyMsg("ARRAY STL_SORT is disabled by the cluster software upgrade gate")
 	}
-	if versions.ResolveScalarIndexVersion() < 3 {
+	resolvedVersion := int32(0)
+	if versions != nil {
+		resolvedVersion = versions.ResolveScalarIndexVersion()
+	}
+	if resolvedVersion < 3 {
 		return merr.WrapErrParameterInvalidMsg("ARRAY STL_SORT requires the existing packed scalar index format (version >= 3)")
 	}
 	return nil
@@ -113,15 +123,63 @@ func CheckFMIndexEngineVersion(indexParams []*commonpb.KeyValuePair, resolvedSca
 	return nil
 }
 
-func DeleteParams(from []*commonpb.KeyValuePair, deletes []string) []*commonpb.KeyValuePair {
-	params := make(map[string]string)
-	for _, param := range from {
-		params[param.GetKey()] = param.GetValue()
+func stripNestedParamsEntries(raw string, shouldDelete func(key string, val any) bool) (updated string, dropKV bool) {
+	dec := stdjson.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	var nested map[string]any
+	if err := dec.Decode(&nested); err != nil || nested == nil {
+		return raw, false
 	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return raw, false
+	}
+	if shouldDelete != nil {
+		for k, v := range nested {
+			if shouldDelete(k, v) {
+				delete(nested, k)
+			}
+		}
+	}
+	if len(nested) == 0 {
+		return "", true
+	}
+	encoded, err := stdjson.Marshal(nested)
+	if err != nil {
+		return raw, false
+	}
+	return string(encoded), false
+}
 
-	// delete the params
+func stripNestedParamsKeys(raw string, shouldDelete func(string) bool) (updated string, dropKV bool) {
+	return stripNestedParamsEntries(raw, func(k string, _ any) bool {
+		return shouldDelete != nil && shouldDelete(k)
+	})
+}
+
+func DeleteParams(from []*commonpb.KeyValuePair, deletes []string) []*commonpb.KeyValuePair {
+	deleteSet := make(map[string]struct{}, len(deletes))
 	for _, key := range deletes {
-		delete(params, key)
+		deleteSet[key] = struct{}{}
+	}
+	shouldDelete := func(k string) bool {
+		_, dropped := deleteSet[k]
+		return dropped
+	}
+	params := make(map[string]string, len(from))
+	for _, param := range from {
+		k, v := param.GetKey(), param.GetValue()
+		if shouldDelete(k) {
+			continue
+		}
+		if k == common.ParamsKey && len(deleteSet) > 0 {
+			updated, dropKV := stripNestedParamsKeys(v, shouldDelete)
+			if dropKV {
+				continue
+			}
+			v = updated
+		}
+		params[k] = v
 	}
 
 	return lo.MapToSlice(params, func(k string, v string) *commonpb.KeyValuePair {

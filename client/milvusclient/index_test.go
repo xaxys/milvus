@@ -106,6 +106,98 @@ func (s *IndexSuite) TestCreateIndex() {
 		_, err := s.client.CreateIndex(ctx, NewCreateIndexOption(collectionName, fieldName, index.NewHNSWIndex(entity.L2, 32, 128)).WithIndexName(indexName))
 		s.Error(err)
 	})
+
+	s.Run("unnamed_waits_for_all_field_indexes", func() {
+		collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+		fieldName := fmt.Sprintf("field_%s", s.randString(4))
+
+		secondDone := atomic.NewBool(false)
+
+		s.mock.EXPECT().CreateIndex(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cir *milvuspb.CreateIndexRequest) (*commonpb.Status, error) {
+			s.Equal(collectionName, cir.GetCollectionName())
+			s.Equal(fieldName, cir.GetFieldName())
+			s.Equal("", cir.GetIndexName())
+			return merr.Success(), nil
+		}).Once()
+		descCall := s.mock.EXPECT().DescribeIndex(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, dir *milvuspb.DescribeIndexRequest) (*milvuspb.DescribeIndexResponse, error) {
+			secondState := commonpb.IndexState_InProgress
+			if secondDone.Load() {
+				secondState = commonpb.IndexState_Finished
+			}
+			return &milvuspb.DescribeIndexResponse{
+				Status: merr.Success(),
+				IndexDescriptions: []*milvuspb.IndexDescription{
+					{
+						FieldName: fieldName,
+						IndexName: fieldName + "_inv",
+						State:     commonpb.IndexState_Finished,
+					},
+					{
+						FieldName: fieldName,
+						IndexName: fieldName,
+						State:     secondState,
+					},
+				},
+			}, nil
+		})
+		defer descCall.Unset()
+
+		task, err := s.client.CreateIndex(ctx, NewCreateIndexOption(collectionName, fieldName, index.NewSortedIndex()))
+		s.Require().NoError(err)
+		task.interval = 10 * time.Millisecond
+
+		ch := make(chan error, 1)
+		go func() {
+			ch <- task.Await(ctx)
+		}()
+
+		select {
+		case err := <-ch:
+			s.FailNowf("Await returned early while sibling index was InProgress", "err=%v", err)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		secondDone.Store(true)
+
+		select {
+		case err := <-ch:
+			s.NoError(err)
+		case <-time.After(time.Second):
+			s.FailNow("Await did not finish once all indexes on field finished")
+		}
+	})
+
+	s.Run("unnamed_reports_failed_sibling_after_finished_sibling", func() {
+		collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+		fieldName := fmt.Sprintf("field_%s", s.randString(4))
+
+		s.mock.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(merr.Success(), nil).Once()
+		descCall := s.mock.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(&milvuspb.DescribeIndexResponse{
+			Status: merr.Success(),
+			IndexDescriptions: []*milvuspb.IndexDescription{
+				{
+					FieldName: fieldName,
+					IndexName: fieldName + "_inv",
+					State:     commonpb.IndexState_Finished,
+				},
+				{
+					FieldName:            fieldName,
+					IndexName:            fieldName,
+					State:                commonpb.IndexState_Failed,
+					IndexStateFailReason: "build out of memory",
+				},
+			},
+		}, nil)
+		defer descCall.Unset()
+
+		task, err := s.client.CreateIndex(ctx, NewCreateIndexOption(collectionName, fieldName, index.NewSortedIndex()))
+		s.Require().NoError(err)
+		task.interval = 10 * time.Millisecond
+
+		err = task.Await(ctx)
+		s.Error(err)
+		s.Contains(err.Error(), "build out of memory")
+	})
 }
 
 func (s *IndexSuite) TestListIndexes() {

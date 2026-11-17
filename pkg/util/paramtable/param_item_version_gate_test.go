@@ -157,14 +157,17 @@ func TestVersionGateSwitcher_EffectiveValue(t *testing.T) {
 		defer item.SwapTempValue(old)
 		item.manager.EvictCachedValue(item.Key)
 		assert.False(t, item.GetAsBool())
+		assert.True(t, item.IsPendingVersionGate())
 		item.VersionGateSwitcher.localSatisfied = true
 		item.manager.EvictCachedValue(item.Key)
 		assert.Equal(t, "true", item.GetValue())
 		assert.True(t, item.GetAsBool())
+		assert.False(t, item.IsPendingVersionGate())
 		// An explicit value still wins over the local-satisfied hint.
 		item.SwapTempValue("false")
 		assert.Equal(t, "false", item.GetValue())
 		assert.False(t, item.GetAsBool())
+		assert.False(t, item.IsPendingVersionGate())
 	})
 }
 
@@ -175,19 +178,24 @@ func assertBoolVersionGate(t *testing.T, params *ComponentParam, item *ParamItem
 	assert.Equal(t, gateVersion, item.VersionGateSwitcher.GateVersion)
 	assert.Equal(t, delay, item.VersionGateSwitcher.SwitchDelay)
 	assert.False(t, item.GetAsBool())
+	assert.True(t, item.IsPendingVersionGate())
 
 	// The existing switcher publishes TargetValue through the config manager.
 	assert.NoError(t, params.Save(item.Key, item.VersionGateSwitcher.TargetValue))
 	assert.True(t, item.GetAsBool())
+	assert.False(t, item.IsPendingVersionGate())
 	assert.NoError(t, params.Save(item.Key, "auto"))
 	assert.False(t, item.GetAsBool())
+	assert.True(t, item.IsPendingVersionGate())
 
 	for _, enabled := range []string{"true", "false"} {
 		old := item.SwapTempValue(enabled)
 		assert.Equal(t, enabled == "true", item.GetAsBool())
+		assert.False(t, item.IsPendingVersionGate())
 		item.SwapTempValue(old)
 	}
 	assert.False(t, item.GetAsBool())
+	assert.True(t, item.IsPendingVersionGate())
 }
 
 func TestArraySortVersionGate(t *testing.T) {
@@ -200,4 +208,25 @@ func TestImportV3VersionGate(t *testing.T) {
 	params := &ComponentParam{}
 	params.Init(NewBaseTable(SkipRemote(true)))
 	assertBoolVersionGate(t, params, &params.DataCoordCfg.EnableImportV3, "3.0.7", time.Minute)
+}
+
+func TestMultiScalarIndexVersionGate(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true)))
+	assertBoolVersionGate(t, params, &params.DataCoordCfg.EnableMultiScalarIndex, "3.1.0", time.Minute)
+}
+
+func TestMaxScalarIndexNumPerField(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true)))
+	capItem := &params.DataCoordCfg.MaxScalarIndexNumPerField
+	assert.Equal(t, 10, capItem.GetAsInt())
+	for _, invalid := range []string{"0", "-5", "abc"} {
+		assert.NoError(t, params.Save(capItem.Key, invalid))
+		assert.Equal(t, 10, capItem.GetAsInt(), "invalid=%s", invalid)
+	}
+	assert.NoError(t, params.Save(capItem.Key, "4"))
+	assert.Equal(t, 4, capItem.GetAsInt())
+	assert.NoError(t, params.Reset(capItem.Key))
+	assert.Equal(t, 10, capItem.GetAsInt())
 }
