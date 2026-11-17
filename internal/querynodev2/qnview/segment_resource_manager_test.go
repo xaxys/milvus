@@ -18,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -108,7 +109,7 @@ func (f *resourceTestFixture) request(version int64, schema int32, load uint64) 
 	meta := buildHandlerTestMeta(version)
 	meta.SchemaVersion, meta.LoadInfoVersion = schema, load
 	view := &viewpb.QueryViewOfQueryNode{NodeId: 1, Partitions: []*viewpb.QueryViewOfPartition{{PartitionId: 10, SegmentIds: []int64{1000}, SegmentManifestVersions: []int64{1}}}}
-	req := AcquireSegments{Meta: meta, View: view, Key: qviews.NewQueryViewAtQueryNode(meta, view).QueryViewKey(), OnReady: func(map[int64][]int64) { f.ready <- schema }}
+	req := AcquireSegments{Meta: meta, View: view, Key: qviews.NewQueryViewAtQueryNode(meta, view).QueryViewKey(), OnReady: func(map[int64][]int64, ...map[int64][]int64) { f.ready <- schema }}
 	return req
 }
 
@@ -337,7 +338,7 @@ func TestSegmentResourceEmptyAssignmentPreparesDependencies(t *testing.T) {
 		meta := buildHandlerTestMeta(1)
 		view := &viewpb.QueryViewOfQueryNode{NodeId: 1}
 		ready := make(chan map[int64][]int64, 1)
-		req := AcquireSegments{Meta: meta, View: view, Key: qviews.NewQueryViewAtQueryNode(meta, view).QueryViewKey(), OnReady: func(ids map[int64][]int64) { ready <- ids }}
+		req := AcquireSegments{Meta: meta, View: view, Key: qviews.NewQueryViewAtQueryNode(meta, view).QueryViewKey(), OnReady: func(ids map[int64][]int64, _ ...map[int64][]int64) { ready <- ids }}
 		f.manager.Acquire(req)
 		select {
 		case ids := <-ready:
@@ -909,5 +910,182 @@ func TestMergedSearchBorrowOutlivesViewAndOwner(t *testing.T) {
 		awaitShutdown(t, dropped)
 		newer[0].Release()
 		f.drop(t, next)
+	})
+}
+
+func TestSegmentResourceManagerPushesLoadedIndexesPerView(t *testing.T) {
+	mockey.PatchConvey("Acquire pushes per-view prepared index IDs including 0-index segments", t, func() {
+		f := setupResourceTest(t, nil)
+		f.getMock.UnPatch()
+		mockey.Mock((*resourceTestMetadata).GetQueryViewSegmentLoadInfo).To(func(_ *resourceTestMetadata, _ context.Context, collectionID, segmentID int64) (SegmentLoadInfoSnapshot, error) {
+			snap := resourceSnapshot(collectionID, segmentID, 1)
+			snap.LoadInfo.IndexInfos = []*querypb.FieldIndexInfo{
+				{FieldID: 101, IndexID: 10},
+				{FieldID: 101, IndexID: 20},
+			}
+			return snap, nil
+		}).Build()
+		f.dependencyMock.UnPatch()
+		mockey.Mock((*fakeQueryViewCollectionRuntimeManager).Acquire).To(func(_ *fakeQueryViewCollectionRuntimeManager, _ context.Context, view *qviews.QueryViewAtQueryNode) (CollectionRuntimeGuard, bool, error) {
+			loadVer := view.IntoProto().Meta.GetLoadInfoVersion()
+			var idxs []*indexpb.IndexInfo
+			switch loadVer {
+			case 1:
+				idxs = []*indexpb.IndexInfo{{FieldID: 101, IndexID: 10}}
+			case 2:
+				idxs = []*indexpb.IndexInfo{{FieldID: 101, IndexID: 10}, {FieldID: 101, IndexID: 20}}
+			case 3:
+				idxs = nil
+			}
+			return &fakeCollectionRuntimeGuard{
+				schemaVersion:  1,
+				schema:         &schemapb.CollectionSchema{Version: 1},
+				updatedIndexes: idxs,
+			}, false, nil
+		}).Build()
+
+		acquireAndWait := func(version int64, load uint64) (AcquireSegments, map[int64][]int64) {
+			req := f.request(version, 1, load)
+			pushed := make(chan map[int64][]int64, 1)
+			req.OnReady = func(_ map[int64][]int64, loaded ...map[int64][]int64) {
+				if len(loaded) > 0 {
+					pushed <- loaded[0]
+				} else {
+					pushed <- nil
+				}
+			}
+			f.manager.Acquire(req)
+			select {
+			case got := <-pushed:
+				return req, got
+			case <-time.After(5 * time.Second):
+				t.Fatal("OnReady did not fire")
+				return req, nil
+			}
+		}
+
+		v1, ids1 := acquireAndWait(1, 1)
+		idsFor1, ok1 := ids1[1000]
+		require.True(t, ok1)
+		require.Equal(t, []int64{10}, idsFor1)
+
+		v2, ids2 := acquireAndWait(2, 2)
+		idsFor2, ok2 := ids2[1000]
+		require.True(t, ok2)
+		require.Equal(t, []int64{10, 20}, idsFor2)
+
+		v3, ids3 := acquireAndWait(3, 3)
+		idsFor3, ok3 := ids3[1000]
+		require.True(t, ok3)
+		require.Empty(t, idsFor3)
+
+		f.drop(t, v1)
+		f.drop(t, v2)
+		f.drop(t, v3)
+	})
+}
+
+func TestSegmentResourceManagerReportsArtifactFreeSummaryIndexes(t *testing.T) {
+	mockey.PatchConvey("StorageV3 local resolution reports selected artifact-free summaries without re-fetching metadata on unhide", t, func() {
+		root := t.TempDir()
+		cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+		base := filepath.Join(root, "insert_log/1/2/1000")
+		manifestPath, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), cfg, &packed.ManifestUpdates{
+			Indexes: []packed.ManifestIndexInfo{{
+				ColumnName: "100", IndexName: "idx_phys", IndexType: "STL_SORT", FieldID: 100, IndexID: 10,
+				BuildID: 30, IndexVersion: 1, Path: "30/1", NumRows: 2000, MemSize: 128,
+				IndexFileKeys: []string{"index.bin"}, IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+			}},
+		})
+		require.NoError(t, err)
+		_, manifestVersion, err := packed.UnmarshalManifestPath(manifestPath)
+		require.NoError(t, err)
+
+		f := setupResourceTest(t, nil)
+		f.manager.openManifest = func(ctx context.Context, path string, _ *indexpb.StorageConfig) (*packed.LoadManifest, error) {
+			return packed.OpenLoadManifest(ctx, path, cfg)
+		}
+		var loadInfoIndexes []*querypb.FieldIndexInfo
+		f.prepareMock.UnPatch()
+		mockey.Mock((*resourceTestLoader).PrepareReadState).To(func(_ *resourceTestLoader, _ context.Context, _ TransformSegment, _ segments.ReadState, _ CollectionRuntime, snap SegmentLoadInfoSnapshot) (segments.ReadState, error) {
+			loadInfoIndexes = append([]*querypb.FieldIndexInfo(nil), snap.LoadInfo.GetIndexInfos()...)
+			return &resourceTestRead{}, nil
+		}).Build()
+
+		var getCount atomic.Int32
+		f.getMock.UnPatch()
+		mockey.Mock((*resourceTestMetadata).GetQueryViewSegmentLoadInfo).To(func(_ *resourceTestMetadata, _ context.Context, collectionID, segmentID int64) (SegmentLoadInfoSnapshot, error) {
+			getCount.Add(1)
+			snap := resourceSnapshot(collectionID, segmentID, manifestVersion)
+			snap.LoadInfo.PartitionID = 2
+			snap.LoadInfo.ManifestPath = manifestPath
+			// Index 10: physical in manifest; Index 11: FLAT/small-segment artifact-free;
+			// Index 12: hidden (unselected in v1, unhidden in v2); Index 13: HasArtifact=true without manifest entry (must NOT be trusted).
+			snap.LiveIndexIDs = typeutil.NewUniqueSet(10, 11, 12, 13)
+			snap.ManifestIndexes = &querypb.QueryViewManifestIndexes{
+				Summaries: []*datapb.SegmentIndexSummary{
+					{IndexId: 11, FieldId: 101, BuildId: 31, HasArtifact: false},
+					{IndexId: 12, FieldId: 102, BuildId: 32, HasArtifact: false},
+					{IndexId: 13, FieldId: 103, BuildId: 33, HasArtifact: true},
+				},
+			}
+			return snap, nil
+		}).Build()
+
+		f.dependencyMock.UnPatch()
+		mockey.Mock((*fakeQueryViewCollectionRuntimeManager).Acquire).To(func(_ *fakeQueryViewCollectionRuntimeManager, _ context.Context, view *qviews.QueryViewAtQueryNode) (CollectionRuntimeGuard, bool, error) {
+			loadVer := view.IntoProto().Meta.GetLoadInfoVersion()
+			var idxs []*indexpb.IndexInfo
+			switch loadVer {
+			case 1:
+				idxs = []*indexpb.IndexInfo{
+					{IndexID: 10, FieldID: 100},
+					{IndexID: 11, FieldID: 101},
+					{IndexID: 13, FieldID: 103},
+				}
+			case 2:
+				// Unhiding pre-existing artifact-free index 12 reuses the cached snapshot without an extra metadata RPC.
+				idxs = []*indexpb.IndexInfo{
+					{IndexID: 10, FieldID: 100},
+					{IndexID: 11, FieldID: 101},
+					{IndexID: 12, FieldID: 102},
+				}
+			}
+			return &fakeCollectionRuntimeGuard{
+				schemaVersion:  1,
+				schema:         &schemapb.CollectionSchema{Version: 1},
+				updatedIndexes: idxs,
+			}, false, nil
+		}).Build()
+
+		acquireAndWait := func(version int64, load uint64) (AcquireSegments, map[int64][]int64) {
+			req := f.request(version, 1, load)
+			req.View.Partitions[0].SegmentManifestVersions = []int64{manifestVersion}
+			pushed := make(chan map[int64][]int64, 1)
+			req.OnReady = func(_ map[int64][]int64, loaded ...map[int64][]int64) {
+				pushed <- loaded[0]
+			}
+			f.manager.Acquire(req)
+			select {
+			case got := <-pushed:
+				return req, got
+			case <-time.After(5 * time.Second):
+				t.Fatal("OnReady did not fire")
+				return req, nil
+			}
+		}
+
+		v1, ids1 := acquireAndWait(1, 1)
+		require.Equal(t, []int64{10, 11}, ids1[1000], "physical 10 + artifact-free 11; excludes hidden 12 and phantom HasArtifact=true 13")
+		require.Len(t, loadInfoIndexes, 1, "LoadInfo.IndexInfos remains strictly physical artifacts")
+		require.EqualValues(t, 10, loadInfoIndexes[0].GetIndexID())
+		require.EqualValues(t, 1, getCount.Load())
+
+		v2, ids2 := acquireAndWait(2, 2)
+		require.Equal(t, []int64{10, 11, 12}, ids2[1000], "unhiding artifact-free index 12 reuses cached snapshot")
+		require.EqualValues(t, 1, getCount.Load())
+
+		f.drop(t, v1)
+		f.drop(t, v2)
 	})
 }

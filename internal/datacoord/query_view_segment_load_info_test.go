@@ -368,7 +368,9 @@ func TestQueryViewNegotiatesLocalManifestIndexesWithoutCoordinatorRead(t *testin
 	require.EqualValues(t, 100, local[0].GetLoadInfo().GetTransformStartAfterTimetick())
 	require.EqualValues(t, 512, local[0].GetLoadInfo().GetStats().GetInsertBinlogSize())
 	require.Empty(t, local[0].GetLoadInfo().GetIndexInfos())
-	require.Empty(t, local[0].GetManifestIndexes().GetSummaries())
+	require.Len(t, local[0].GetManifestIndexes().GetSummaries(), 1)
+	require.EqualValues(t, 8, local[0].GetManifestIndexes().GetSummaries()[0].GetIndexId())
+	require.False(t, local[0].GetManifestIndexes().GetSummaries()[0].GetHasArtifact())
 	require.Len(t, local[0].GetManifestIndexes().GetFinishedTasks(), 3)
 	taskFiles := make(map[int64][]string)
 	legacyFlag := &commonpb.KeyValuePair{Key: common.LegacyRowDomainKey, Value: "true"}
@@ -510,4 +512,60 @@ func TestQueryViewFullManifestReadsAreBoundedAndIsolated(t *testing.T) {
 		require.Equal(t, result.GetSegmentID()+10, result.GetLoadInfo().GetIndexInfos()[0].GetBuildID())
 		require.Len(t, result.GetLoadInfo().GetIndexInfos()[0].GetIndexFilePaths(), 1)
 	}
+}
+
+func TestGetQueryViewArtifactFreeIndexes(t *testing.T) {
+	base := "files/insert_log/1/2/10"
+	manifest := packed.MarshalManifestPath(base, 5)
+	segV3 := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		ID: 10, CollectionID: 1, PartitionID: 2, StorageVersion: storage.StorageV3,
+		ManifestPath: manifest, ManifestHasIndex: true,
+		IndexSummaries: []*datapb.SegmentIndexSummary{
+			{IndexId: 101, FieldId: 10, BuildId: 201, HasArtifact: true},
+			{IndexId: 102, FieldId: 11, BuildId: 202, HasArtifact: false},
+			{IndexId: 199, FieldId: 19, BuildId: 299, HasArtifact: false}, // dropped index
+		},
+	}}
+	segV2 := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		ID: 11, CollectionID: 1, PartitionID: 2, StorageVersion: storage.StorageV2,
+	}}
+	defer mockLoadIndexSnapshot(
+		[]*model.Index{
+			{CollectionID: 1, IndexID: 101, FieldID: 10, IndexName: "phys"},
+			{CollectionID: 1, IndexID: 102, FieldID: 11, IndexName: "small_v3"},
+			{CollectionID: 1, IndexID: 103, FieldID: 12, IndexName: "flat_legacy"},
+			{CollectionID: 1, IndexID: 104, FieldID: 13, IndexName: "building"},
+			{CollectionID: 1, IndexID: 105, FieldID: 14, IndexName: "phys_legacy"},
+		},
+		map[int64]map[int64]*model.SegmentIndex{
+			10: {
+				104: {CollectionID: 1, SegmentID: 10, IndexID: 104, BuildID: 204, IndexState: commonpb.IndexState_InProgress},
+			},
+			11: {
+				103: {CollectionID: 1, SegmentID: 11, IndexID: 103, BuildID: 203, IndexState: commonpb.IndexState_Finished},
+				105: {CollectionID: 1, SegmentID: 11, IndexID: 105, BuildID: 205, IndexState: commonpb.IndexState_Finished, IndexFileKeys: []string{"idx.bin"}},
+			},
+		},
+	).UnPatch()
+	defer mockey.Mock((*meta.Meta).GetSegment).To(func(_ *meta.Meta, _ context.Context, id int64) *meta.SegmentInfo {
+		switch id {
+		case 10:
+			return segV3
+		case 11:
+			return segV2
+		default:
+			return nil
+		}
+	}).Build().UnPatch()
+
+	s := &Server{
+		meta:        &meta.Meta{},
+		domainMetas: domainMetas{indexMeta: &index.IndexMeta{}},
+	}
+	got, err := s.GetQueryViewArtifactFreeIndexes(t.Context(), 1, []int64{10, 11, 404, 10})
+	require.NoError(t, err)
+	require.Equal(t, map[int64]map[int64]struct{}{
+		10: {102: {}},
+		11: {103: {}},
+	}, got)
 }

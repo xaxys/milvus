@@ -1623,10 +1623,20 @@ func (s *mixCoordImpl) GetQueryViewLoadInfo(ctx context.Context, req *querypb.Ge
 	return s.queryCoordServer.GetQueryViewLoadInfo(ctx, req)
 }
 
+func (s *mixCoordImpl) GetIndexLoadStatus(ctx context.Context, req *querypb.GetIndexLoadStatusRequest) (*querypb.GetIndexLoadStatusResponse, error) {
+	return s.queryCoordServer.GetIndexLoadStatus(ctx, req)
+}
+
 // QueryViewCollectionIndexInfos supplies current index descriptors to the load-info
 // store, which filters them by the retained required field scope on every read.
 func (s *mixCoordImpl) QueryViewCollectionIndexInfos(collectionID int64, indexIDs ...int64) []*indexpb.IndexInfo {
 	return s.datacoordServer.GetQueryViewCollectionIndexInfos(collectionID, indexIDs...)
+}
+
+// QueryViewArtifactFreeIndexes supplies finished artifact-free index IDs per
+// segment to QueryCoord index load status without object-storage I/O.
+func (s *mixCoordImpl) QueryViewArtifactFreeIndexes(ctx context.Context, collectionID int64, segmentIDs []int64) (map[int64]map[int64]struct{}, error) {
+	return s.datacoordServer.GetQueryViewArtifactFreeIndexes(ctx, collectionID, segmentIDs)
 }
 
 func (s *mixCoordImpl) GetStreamingNodeQueryViewResources(ctx context.Context, req *datapb.GetStreamingNodeQueryViewResourcesRequest) (*datapb.GetStreamingNodeQueryViewResourcesResponse, error) {

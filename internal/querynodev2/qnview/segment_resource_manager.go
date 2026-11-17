@@ -84,12 +84,13 @@ type segmentBinding struct {
 }
 
 type preparedSegmentRead struct {
-	schema   int32
-	load     uint64
-	manifest int64
-	snapshot *SegmentLoadInfoSnapshot
-	base     *segmentBase
-	read     segments.ReadState
+	schema        int32
+	load          uint64
+	manifest      int64
+	snapshot      *SegmentLoadInfoSnapshot
+	base          *segmentBase
+	read          segments.ReadState
+	loadedIndexes []int64
 }
 
 type segmentBase struct {
@@ -483,8 +484,9 @@ func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
 		if b.prepared != nil && !b.reported {
 			b.reported = true
 			cb, partition, id := b.view.req.OnReady, b.partitionID, r.id
+			loaded := slices.Clone(b.prepared.loadedIndexes)
 			if cb != nil {
-				go cb(map[int64][]int64{partition: {id}})
+				go cb(map[int64][]int64{partition: {id}}, map[int64][]int64{id: loaded})
 			}
 		}
 	}
@@ -687,7 +689,37 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 	if err != nil {
 		return nil, err
 	}
-	return &preparedSegmentRead{schema: b.view.req.Meta.GetSchemaVersion(), load: b.view.req.Meta.GetLoadInfoVersion(), manifest: snapshotManifestVersion(snapshot), base: base, read: read}, nil
+	return &preparedSegmentRead{
+		schema:        b.view.req.Meta.GetSchemaVersion(),
+		load:          b.view.req.Meta.GetLoadInfoVersion(),
+		manifest:      snapshotManifestVersion(snapshot),
+		base:          base,
+		read:          read,
+		loadedIndexes: extractPreparedIndexIDs(info, snapshot.ManifestIndexes, selected),
+	}, nil
+}
+
+func extractPreparedIndexIDs(info *querypb.SegmentLoadInfo, manifestIndexes *querypb.QueryViewManifestIndexes, selected map[int64]*indexpb.IndexInfo) []int64 {
+	var ids []int64
+	for _, idx := range info.GetIndexInfos() {
+		if idx != nil {
+			ids = append(ids, idx.GetIndexID())
+		}
+	}
+	// Artifact-free completed builds (e.g. FLAT, <1024-row small segments,
+	// PK-sorted segments) carry no physical FieldIndexInfo in info.IndexInfos
+	// under StorageV3 local resolution, but their completion is recorded in
+	// ManifestIndexes.Summaries with HasArtifact == false.
+	for _, summary := range manifestIndexes.GetSummaries() {
+		if summary != nil && !summary.GetHasArtifact() && selected[summary.GetIndexId()] != nil {
+			ids = append(ids, summary.GetIndexId())
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
 }
 
 func (r *segmentResource) catchup(base *segmentBase) {

@@ -86,6 +86,51 @@ func (s *Server) GetQueryViewSegmentLoadInfos(ctx context.Context, collectionID 
 	return results, indexInfos, nil
 }
 
+// GetQueryViewArtifactFreeIndexes returns, per segment, the set of live index
+// IDs whose build finished without producing physical index files (such as
+// FLAT, <1024-row small segments, or PK-sorted segments). It reads only
+// in-memory segment summaries and index task metadata without object-storage
+// I/O, and skips segments that no longer exist in metadata.
+func (s *Server) GetQueryViewArtifactFreeIndexes(ctx context.Context, collectionID int64, segmentIDs []int64) (map[int64]map[int64]struct{}, error) {
+	if s == nil || s.meta == nil || s.indexMeta == nil || collectionID == 0 || len(segmentIDs) == 0 {
+		return nil, nil
+	}
+	segmentIDs = lo.Uniq(segmentIDs)
+	indexes, tasks, segments := s.captureLoadIndexSnapshot(ctx, collectionID, segmentIDs)
+	liveIndexes := make(map[int64]struct{}, len(indexes))
+	for _, idx := range packQueryViewCollectionIndexInfos(indexes) {
+		liveIndexes[idx.GetIndexID()] = struct{}{}
+	}
+	live := func(id int64) bool {
+		_, ok := liveIndexes[id]
+		return ok
+	}
+	var result map[int64]map[int64]struct{}
+	for _, segmentID := range segmentIDs {
+		segment := segments[segmentID]
+		if segment == nil || segment.GetCollectionID() != collectionID {
+			continue
+		}
+		records, _, err := meta.MergeSegmentIndexSummaries(segment.SegmentInfo, tasks[segmentID], live)
+		if err != nil {
+			return nil, err
+		}
+		for _, record := range records {
+			if record == nil || record.IsDeleted || record.IndexState != commonpb.IndexState_Finished || record.HasArtifact() {
+				continue
+			}
+			if result == nil {
+				result = make(map[int64]map[int64]struct{})
+			}
+			if result[segmentID] == nil {
+				result[segmentID] = make(map[int64]struct{})
+			}
+			result[segmentID][record.IndexID] = struct{}{}
+		}
+	}
+	return result, nil
+}
+
 func (s *Server) getQueryViewSegmentLoadInfo(ctx context.Context, collectionID, segmentID int64, segment *meta.SegmentInfo, indexInfos map[int64]*indexpb.IndexInfo, segmentIndexes map[int64]*model.SegmentIndex, indexMode types.QueryViewIndexMode) (*querypb.SegmentLoadInfo, *querypb.QueryViewManifestIndexes, error) {
 	if segment == nil {
 		return nil, nil, merr.WrapErrSegmentNotFound(segmentID, "missing segment info for query view")
@@ -125,10 +170,17 @@ func (s *Server) getQueryViewSegmentLoadInfo(ctx context.Context, collectionID, 
 	return info, manifestIndexes, err
 }
 
-// packQueryViewManifestIndexes sends the catalog side of local resolution.
-// QueryNode gets the manifest side from the accepted revision.
+// packQueryViewManifestIndexes sends the catalog side of local resolution:
+// finished catalog tasks plus live artifact-free index summaries (such as FLAT,
+// small segments, or PK-sorted segments) that have no manifest index entry.
+// QueryNode resolves physical index artifacts directly from the accepted manifest.
 func (s *Server) packQueryViewManifestIndexes(segment *datapb.SegmentInfo, definitions map[int64]*indexpb.IndexInfo, tasks map[int64]*model.SegmentIndex) (*querypb.QueryViewManifestIndexes, error) {
 	result := &querypb.QueryViewManifestIndexes{}
+	for _, summary := range segment.GetIndexSummaries() {
+		if summary != nil && !summary.GetHasArtifact() && definitions[summary.GetIndexId()] != nil {
+			result.Summaries = append(result.Summaries, summary)
+		}
+	}
 	for id, task := range tasks {
 		definition := definitions[id]
 		if definition == nil || task == nil || task.IsDeleted || task.IndexState != commonpb.IndexState_Finished {
