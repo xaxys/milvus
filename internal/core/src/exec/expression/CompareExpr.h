@@ -932,6 +932,11 @@ class PhyCompareFilterExpr : public Expr {
     VectorPtr
     ExecCompareRightType(EvalCtx& context);
 
+    void
+    RecordCompareExplain(bool left_used_index,
+                         bool right_used_index,
+                         int64_t batch_rows);
+
  private:
     const FieldId left_field_;
     const FieldId right_field_;
@@ -956,6 +961,9 @@ class PhyCompareFilterExpr : public Expr {
     // Growing and remaining legacy operations alone use Chunk compatibility.
     const segcore::SegmentChunkReader segment_chunk_reader_;
     int64_t batch_size_;
+    bool explain_recorded_{false};
+    ExplainAccessDecision left_explain_;
+    ExplainAccessDecision right_explain_;
     std::shared_ptr<const milvus::expr::CompareExpr> expr_;
     ValueLookupSource left_value_lookup_;
     ValueLookupSource right_value_lookup_;

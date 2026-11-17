@@ -25,6 +25,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/EasyAssert.h"
+#include "common/ExplainOperatorKind.h"
 #include "common/QueryInfo.h"
 #include "common/Types.h"
 #include "common/Utils.h"
@@ -152,28 +154,7 @@ struct ExprIndexRequirement {
 // Why a candidate was not usable for one leaf. Kept deliberately coarse: each value
 // names the gate that rejected it, which is what a user can act on. Strings only
 // exist for logs and tests (see ToString).
-enum class DeclineReason {
-    kNone = 0,
-    // Nothing to choose from: the field carries no index entry on this segment.
-    kNoIndexOnField,
-    // The index cannot serve this kind of predicate at all (family capability).
-    kCapabilityMismatch,
-    // The index serves predicates of another value type.
-    kValueTypeMismatch,
-    // The index covers a different JSON path than the leaf asks for.
-    kJsonPathNotCovered,
-    // The index returns a superset and the leaf cannot refine it.
-    kCandidatesNeedRefine,
-    // Pattern-match NGRAM candidate evaluation does not accept an offset input;
-    // row-domain INullReader queries on NGRAM remain eligible.
-    kOffsetInputWithNgram,
-    // A flat JSON index is required for this literal (out-of-range int64).
-    kFlatJsonRequired,
-    // The index refused this literal (for example NGRAM shorter than min_gram).
-    kLiteralNotSupported,
-    // A hinted index for this field/path is not loaded on the segment.
-    kHintedIndexNotSelected,
-};
+using DeclineReason = milvus::DeclineReason;
 
 inline const char*
 ToString(DeclineReason reason) {
@@ -196,6 +177,16 @@ ToString(DeclineReason reason) {
             return "literal_not_supported";
         case DeclineReason::kHintedIndexNotSelected:
             return "hinted_index_not_selected";
+        case DeclineReason::kIndexUnusable:
+            return "index_unusable";
+        case DeclineReason::kCached:
+            return "cached";
+        case DeclineReason::kSchemaNotNullable:
+            return "schema_not_nullable";
+        case DeclineReason::kConstantFolded:
+            return "constant_folded";
+        case DeclineReason::kGrowing:
+            return "growing";
         case DeclineReason::kNone:
         default:
             return "none";
@@ -261,6 +252,11 @@ DeclineSpecificity(DeclineReason r) {
             return 5;
         case DeclineReason::kHintedIndexNotSelected:
             return 6;
+        case DeclineReason::kIndexUnusable:
+        case DeclineReason::kCached:
+        case DeclineReason::kSchemaNotNullable:
+        case DeclineReason::kConstantFolded:
+        case DeclineReason::kGrowing:
         default:
             return 1;
     }
@@ -773,7 +769,8 @@ DetermineExecPath(const ExprIndexRequirement& req,
         segcore::IndexKey key;
     };
     std::vector<RankedCandidate> ranked;
-
+    // Most specific gate reached across candidates on this field, plus the
+    // most specific gate reached among hinted candidates for strict-hint errors.
     DeclineReason best_reject = capabilities.has_unmatched_entries()
                                     ? DeclineReason::kJsonPathNotCovered
                                     : DeclineReason::kNone;
@@ -904,6 +901,7 @@ DetermineExecPath(const ExprIndexRequirement& req,
         .path = req.reader == RequiredReader::TextMatch
                     ? ExprExecPath::TextIndex
                     : ExprExecPath::ScalarIndex,
+        .fallback_reason = best_reject,
         .hint_reject_reason =
             saw_hinted_entry ? hint_reject : DeclineReason::kNone,
         .saw_hinted_entry = saw_hinted_entry,

@@ -84,28 +84,46 @@ ToSpatialOp(proto::plan::GISFunctionFilterExpr_GISOp op) {
 // predicates are unaffected: they run on `prepared`'s context, which the caller
 // already built on its own thread.
 inline bool
+GISOpNeedsPreparedGeometry(proto::plan::GISFunctionFilterExpr_GISOp op) {
+    switch (op) {
+        case proto::plan::GISFunctionFilterExpr_GISOp_Equals:
+        case proto::plan::GISFunctionFilterExpr_GISOp_DWithin:
+        case proto::plan::GISFunctionFilterExpr_GISOp_STIsValid:
+            return false;
+        default:
+            return true;
+    }
+}
+
+inline bool
 EvaluateGISPreparedOp(proto::plan::GISFunctionFilterExpr_GISOp op,
-                      const PreparedGeometry& prepared,
+                      const PreparedGeometry* prepared,
                       const Geometry& query_geom,
                       const Geometry& left,
                       double distance,
                       GEOSContextHandle_t ctx) {
     switch (op) {
         case proto::plan::GISFunctionFilterExpr_GISOp_Intersects:
+            AssertInfo(prepared != nullptr, "missing prepared GIS geometry");
             // Symmetric: prepared.intersects(left) == left.intersects(query)
-            return prepared.intersects(left);
+            return prepared->intersects(left);
         case proto::plan::GISFunctionFilterExpr_GISOp_Touches:
-            return prepared.touches(left);
+            AssertInfo(prepared != nullptr, "missing prepared GIS geometry");
+            return prepared->touches(left);
         case proto::plan::GISFunctionFilterExpr_GISOp_Overlaps:
-            return prepared.overlaps(left);
+            AssertInfo(prepared != nullptr, "missing prepared GIS geometry");
+            return prepared->overlaps(left);
         case proto::plan::GISFunctionFilterExpr_GISOp_Crosses:
-            return prepared.crosses(left);
+            AssertInfo(prepared != nullptr, "missing prepared GIS geometry");
+            return prepared->crosses(left);
         case proto::plan::GISFunctionFilterExpr_GISOp_Contains:
+            AssertInfo(prepared != nullptr, "missing prepared GIS geometry");
             // left.contains(query) == query.within(left)
-            return prepared.within(left);
+            return prepared->within(left);
         case proto::plan::GISFunctionFilterExpr_GISOp_Within:
+            AssertInfo(prepared != nullptr, "missing prepared GIS geometry");
             // left.within(query) == query.contains(left)
-            return prepared.contains(left);
+            return prepared->contains(left);
         case proto::plan::GISFunctionFilterExpr_GISOp_Equals:
             // No prepared version - fall back to regular geometry, on the
             // caller's per-thread context (see the note on `ctx` above).
@@ -118,6 +136,16 @@ EvaluateGISPreparedOp(proto::plan::GISFunctionFilterExpr_GISOp op,
             ThrowInfo(
                 NotImplemented, "unknown GIS op : {}", static_cast<int>(op));
     }
+}
+
+inline bool
+EvaluateGISPreparedOp(proto::plan::GISFunctionFilterExpr_GISOp op,
+                      const PreparedGeometry& prepared,
+                      const Geometry& query_geom,
+                      const Geometry& left,
+                      double distance,
+                      GEOSContextHandle_t ctx) {
+    return EvaluateGISPreparedOp(op, &prepared, query_geom, left, distance, ctx);
 }
 
 // Promote a SHORT R-Tree coarse bitmap to the full active row space.
@@ -191,6 +219,59 @@ class PhyGISFunctionFilterExpr : public SegmentExpr {
         return expr_->op_ != proto::plan::GISFunctionFilterExpr_GISOp_STIsValid;
     }
 
+    void
+    PrefetchRawData() override {
+        if (segment_ != nullptr &&
+            segment_->GetGeometryCache(field_id_) != nullptr) {
+            return;
+        }
+        SegmentExpr::PrefetchRawData();
+    }
+
+    void
+    RecordExplainDecision() override {
+        auto* explain = explain_;
+        if (explain == nullptr) {
+            return;
+        }
+        const bool used_index =
+            exec_path_ == ExprExecPath::ScalarIndex && !short_index_degraded_;
+        int64_t index_id = 0;
+        std::string family;
+        std::string path;
+        bool nested = false;
+        if (used_index && selected_index_entry_.has_value()) {
+            if (auto id = selected_index_entry_->key.identity.pre_built_id();
+                id.has_value()) {
+                index_id = *id;
+            }
+            family = selected_index_entry_->family;
+            path = selected_index_entry_->json_path;
+            nested = selected_index_entry_->caps.nested;
+        }
+        DeclineReason reason = DeclineReason::kNone;
+        if (!used_index) {
+            const bool cache_used =
+                served_from_cache_ ||
+                (short_index_degraded_ &&
+                 segment_->GetGeometryCache(field_id_) != nullptr);
+            reason = cache_used ? DeclineReason::kCached
+                                : (short_index_degraded_
+                                       ? DeclineReason::kIndexUnusable
+                                       : ResolveExplainDeclineReason(
+                                             /*offset_bypassed=*/false,
+                                             /*served_from_cache=*/false));
+        }
+        explain->RecordDecision(field_id_,
+                                expr_id_,
+                                used_index,
+                                index_id,
+                                family,
+                                nested,
+                                path,
+                                reason);
+    }
+
     std::optional<milvus::expr::ColumnInfo>
     GetColumnInfo() const override {
         return expr_->column_;
@@ -254,6 +335,7 @@ class PhyGISFunctionFilterExpr : public SegmentExpr {
      */
     // whether coarse results have been prefetched once
     bool coarse_cached_ = false;
+    bool short_index_degraded_ = false;
     // global coarse bitmap (segment-level)
     TargetBitmap coarse_global_;
     // global not-null bitmap (segment-level)
