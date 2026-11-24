@@ -66,6 +66,10 @@ class ElementFilterIterator : public VectorIterator {
     // Reusable buffers for batch fetching (avoid repeated allocations)
     FixedVector<int32_t> element_ids_buffer_;
     FixedVector<float> distances_buffer_;
+
+    // Latches true once base_iterator_ yields an empty batch so subsequent
+    // HasNext() calls return immediately without re-entering FetchAndFilterBatch.
+    bool base_exhausted_{false};
 };
 
 }  // namespace milvus
