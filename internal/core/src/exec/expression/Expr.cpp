@@ -83,9 +83,10 @@ Expr::JoinPrefetch(std::optional<folly::Future<folly::Unit>>& pending) {
     pending.reset();
     const auto start = std::chrono::steady_clock::now();
     std::move(future).get();
-    prefetch_wait_us_ += std::chrono::duration<double, std::micro>(
+    const auto wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                              std::chrono::steady_clock::now() - start)
                              .count();
+    RecordForegroundPrefetchWaitNs(wait_ns);
 }
 
 double
@@ -332,7 +333,14 @@ ExprSet::Eval(int32_t begin,
         exec_ctx != nullptr ? exec_ctx->get_query_context() : nullptr;
     auto* explain =
         exec_ctx != nullptr ? exec_ctx->get_explain().get() : nullptr;
-    if (explain != nullptr && !explain_eval_marked_) {
+    if (explain == nullptr) {
+        for (size_t i = begin; i < end; ++i) {
+            milvus::exec::checkCancellation(query_ctx);
+            exprs_[i]->Eval(context, results[i]);
+        }
+        return;
+    }
+    if (!explain_eval_marked_) {
         explain_eval_marked_ = true;
         for (size_t i = begin; i < end; ++i) {
             MarkExplainEvalEntered({exprs_[i]}, explain);
@@ -1472,6 +1480,28 @@ ForEachCompiledExplainExprId(const ExprPtr& expr, Fn&& fn) {
                                [&](int64_t expr_id, FieldId) { fn(expr_id); });
 }
 
+void
+AssignCompiledExplainOpStep(const ExprPtr& expr, int32_t op_step) {
+    if (!expr || op_step < 0) {
+        return;
+    }
+    expr->SetExplainOpStep(op_step);
+    if (auto cached = std::dynamic_pointer_cast<RawExprCacheAdapter>(expr)) {
+        AssignCompiledExplainOpStep(cached->wrapped_expr(), op_step);
+        return;
+    }
+    if (auto like_conjunct =
+            std::dynamic_pointer_cast<PhyLikeConjunctExpr>(expr)) {
+        for (const auto& leaf : like_conjunct->ngram_exprs()) {
+            AssignCompiledExplainOpStep(leaf, op_step);
+        }
+        return;
+    }
+    for (const auto& child : expr->GetInputsRef()) {
+        AssignCompiledExplainOpStep(child, op_step);
+    }
+}
+
 }  // namespace
 
 void
@@ -1490,7 +1520,8 @@ void
 RecordWholeFilterCacheHitExplain(const std::vector<ExprPtr>& exprs,
                                  ExplainRecorder* explain,
                                  int64_t rows_in,
-                                 int64_t rows_out) {
+                                 int64_t rows_out,
+                                 int64_t bare_leaf_eval_ns) {
     if (explain == nullptr) {
         return;
     }
@@ -1514,6 +1545,9 @@ RecordWholeFilterCacheHitExplain(const std::vector<ExprPtr>& exprs,
                 explain->MarkLeafEvaluated(expr_id);
                 if (bare_single_leaf) {
                     explain->AddRows(expr_id, rows_in, rows_out);
+                    if (bare_leaf_eval_ns > 0) {
+                        explain->AddLeafEvalNs(expr_id, bare_leaf_eval_ns);
+                    }
                 }
             });
     }
@@ -1548,6 +1582,7 @@ RegisterCompiledExplainLeaves(const std::vector<ExprPtr>& exprs,
         explain->SetDefaultFilterStep(op_step);
     }
     for (const auto& expr : exprs) {
+        AssignCompiledExplainOpStep(expr, op_step);
         ForEachCompiledExplainLeaf(
             expr, [&](int64_t expr_id, FieldId field_id) {
                 explain->RegisterLeaf(expr_id, field_id, op_step);

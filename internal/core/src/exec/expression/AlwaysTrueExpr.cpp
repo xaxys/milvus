@@ -25,15 +25,21 @@ namespace exec {
 
 void
 PhyAlwaysTrueExpr::Eval(EvalCtx& context, VectorPtr& result) {
-    RecordExplainDecision();
     auto input = context.get_offset_input();
     has_offset_input_ = (input != nullptr);
     const int64_t batch_size =
         has_offset_input_ ? static_cast<int64_t>(input->size())
                           : std::min(batch_size_, active_count_ - current_pos_);
     if (batch_size == 0) {
+        if (active_count_ == 0 && !has_offset_input_) {
+            RecordExplainDecision();
+        }
         result = nullptr;
         return;
+    }
+
+    if (explain_ != nullptr && HasActiveEvalInput(context)) {
+        RecordExplainDecision();
     }
 
     const auto count =

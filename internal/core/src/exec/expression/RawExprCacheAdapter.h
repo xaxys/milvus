@@ -94,6 +94,12 @@ class RawExprCacheAdapter final : public Expr {
         input_->SetExplainRecorder(explain);
     }
 
+    void
+    SetExplainOpStep(int32_t op_step) noexcept override {
+        Expr::SetExplainOpStep(op_step);
+        input_->SetExplainOpStep(op_step);
+    }
+
     const std::shared_ptr<SegmentExpr>&
     wrapped_expr() const {
         return input_;

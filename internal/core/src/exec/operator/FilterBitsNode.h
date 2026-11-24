@@ -119,6 +119,7 @@ class PhyFilterBitsNode : public Operator {
     bool cache_lookup_done_ = false;
     bool prefetch_started_ = false;
     bool whole_filter_cache_hit_ = false;
+    int64_t operator_cache_lookup_ns_ = 0;
     RowVectorPtr prefetched_cached_output_;
     std::optional<ExprCacheSignature> expr_cache_key_;
 };

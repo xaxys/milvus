@@ -83,6 +83,15 @@ struct UsedAccum {
     int64_t element_hits{0};
 };
 
+void
+SetTimeAccum(proto::explain::ExplainTimeAccum* dst, int64_t ns) {
+    const int64_t clamped = std::max<int64_t>(0, ns);
+    dst->set_count(1);
+    dst->set_sum_ns(clamped);
+    dst->set_min_ns(clamped);
+    dst->set_max_ns(clamped);
+}
+
 }  // namespace
 
 bool
@@ -118,11 +127,20 @@ ExplainRecorder::PopulateOps(
             op_pb->set_domain(op.domain);
         }
         op_pb->set_segments(1);
-        if (op.cached) {
+        if (op.cached.load(std::memory_order_relaxed)) {
             op_pb->set_cached_segments(1);
         }
         op_pb->set_rows_in(op.rows_in);
         op_pb->set_rows_out(op.rows_out);
+        const int64_t raw_time_ns = std::max<int64_t>(
+            0,
+            op.time_ns.load(std::memory_order_relaxed) -
+                op.delegated_out_ns.load(std::memory_order_relaxed));
+        const int64_t raw_pw_ns = std::max<int64_t>(
+            0, op.prefetch_wait_ns.load(std::memory_order_relaxed));
+        const int64_t clamped_pw_ns = std::min(raw_time_ns, raw_pw_ns);
+        SetTimeAccum(op_pb->mutable_time(), raw_time_ns);
+        SetTimeAccum(op_pb->mutable_prefetch_wait_time(), clamped_pw_ns);
         op_nodes[i] = op_pb;
     }
     return op_nodes;
@@ -135,7 +153,10 @@ ExplainRecorder::ResolveParentOp(
     proto::explain::ExplainSegmentGroup* seg_group,
     proto::explain::ExplainOpStats*& standalone_filter) const {
     if (!op_nodes.empty()) {
-        int32_t step = leaf.op_step >= 0 ? leaf.op_step : default_filter_step_;
+        int32_t step =
+            leaf.op_step >= 0
+                ? leaf.op_step
+                : default_filter_step_.load(std::memory_order_relaxed);
         if (step >= 0 && static_cast<size_t>(step) < op_nodes.size() &&
             op_nodes[step] != nullptr) {
             return op_nodes[step];
@@ -221,6 +242,8 @@ ExplainRecorder::PopulateCondition(int64_t expr_id,
     c_pb->set_element_hits(cond_element_hits);
     standalone_out = std::max(standalone_out, rows_out);
 
+    const int64_t eval_ns = leaf.slot.eval_ns.load(std::memory_order_relaxed);
+    const int64_t pf_ns = leaf.slot.prefetch_ns.load(std::memory_order_relaxed);
     const bool single_access_path =
         (used_map.size() + reason_raw_map.size()) == 1;
     const bool rows_recorded =
@@ -231,6 +254,13 @@ ExplainRecorder::PopulateCondition(int64_t expr_id,
         reason_raw_map.count("cached") == 1;
     const bool populate_sub_rows =
         single_access_path && !unmeasured_whole_filter_cache;
+
+    if (expr_id != 0) {
+        SetTimeAccum(c_pb->mutable_prefetch_time(), pf_ns);
+        if (!unmeasured_whole_filter_cache) {
+            SetTimeAccum(c_pb->mutable_eval_time(), eval_ns);
+        }
+    }
 
     for (const auto& [uk, u] : used_map) {
         auto* u_pb = c_pb->add_used();
@@ -249,6 +279,10 @@ ExplainRecorder::PopulateCondition(int64_t expr_id,
             u_pb->set_rows_segments(1);
             u_pb->set_rows_in(rows_in);
             u_pb->set_rows_out(rows_out);
+            if (expr_id != 0) {
+                SetTimeAccum(u_pb->mutable_eval_time(), eval_ns);
+                SetTimeAccum(u_pb->mutable_prefetch_time(), pf_ns);
+            }
         }
     }
 
@@ -266,6 +300,10 @@ ExplainRecorder::PopulateCondition(int64_t expr_id,
             r_pb->set_rows_segments(1);
             r_pb->set_rows_in(rows_in);
             r_pb->set_rows_out(rows_out);
+            if (expr_id != 0) {
+                SetTimeAccum(r_pb->mutable_eval_time(), eval_ns);
+                SetTimeAccum(r_pb->mutable_prefetch_time(), pf_ns);
+            }
         }
     }
     if (has_raw_fallback) {
@@ -301,6 +339,11 @@ ExplainRecorder::Finish() const {
             c_pb->set_field_id(leaf.field_id);
             c_pb->set_segments(1);
             c_pb->set_skipped_segments(1);
+            if (key.expr_id != 0) {
+                SetTimeAccum(
+                    c_pb->mutable_prefetch_time(),
+                    leaf.slot.prefetch_ns.load(std::memory_order_relaxed));
+            }
             continue;
         }
         PopulateCondition(key.expr_id, leaf, c_pb, standalone_out);

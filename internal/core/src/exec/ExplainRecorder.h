@@ -18,13 +18,16 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/IndexDecision.h"
@@ -54,8 +57,72 @@ class ExplainRecorder {
         std::atomic<int64_t> raw_scan{0};
         std::atomic<int64_t> rows_out{0};
         std::atomic<int64_t> phase1_idx_scan{0};
+        std::atomic<int64_t> eval_ns{0};
+        std::atomic<int64_t> prefetch_ns{0};
         std::atomic<bool> rows_recorded{false};
         std::atomic<bool> evaluated{false};
+    };
+
+    class ScopedLeafEvalTimer {
+     public:
+        explicit ScopedLeafEvalTimer(LeafSlot* slot) noexcept : slot_(slot) {
+            if (slot_ != nullptr) {
+                prev_wait_acc_ = ActiveWaitAccumSlot();
+                ActiveWaitAccumSlot() = &waited_ns_;
+                start_ = std::chrono::steady_clock::now();
+            }
+        }
+
+        ScopedLeafEvalTimer(const ScopedLeafEvalTimer&) = delete;
+        ScopedLeafEvalTimer&
+        operator=(const ScopedLeafEvalTimer&) = delete;
+
+        static bool
+        IsActiveOnCurrentThread() noexcept {
+            return ActiveWaitAccumSlot() != nullptr;
+        }
+
+        static void
+        RecordCurrentThreadWaitNs(int64_t ns) noexcept {
+            if (int64_t* acc = ActiveWaitAccumSlot();
+                acc != nullptr && ns > 0) {
+                *acc += ns;
+            }
+        }
+
+        void
+        Cancel() noexcept {
+            if (slot_ != nullptr) {
+                ActiveWaitAccumSlot() = prev_wait_acc_;
+                slot_ = nullptr;
+            }
+        }
+
+        ~ScopedLeafEvalTimer() noexcept {
+            if (slot_ != nullptr) {
+                ActiveWaitAccumSlot() = prev_wait_acc_;
+                const auto elapsed_ns =
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - start_)
+                        .count();
+                const int64_t net_ns = elapsed_ns - waited_ns_;
+                if (net_ns > 0) {
+                    slot_->eval_ns.fetch_add(net_ns, std::memory_order_relaxed);
+                }
+            }
+        }
+
+     private:
+        static int64_t*&
+        ActiveWaitAccumSlot() noexcept {
+            thread_local int64_t* active = nullptr;
+            return active;
+        }
+
+        LeafSlot* slot_{nullptr};
+        int64_t* prev_wait_acc_{nullptr};
+        int64_t waited_ns_{0};
+        std::chrono::steady_clock::time_point start_{};
     };
 
     explicit ExplainRecorder(int64_t rows_total, bool is_growing = false)
@@ -136,6 +203,20 @@ class ExplainRecorder {
         slot->evaluated.store(true, std::memory_order_relaxed);
         if (rows > 0) {
             slot->phase1_idx_scan.fetch_add(rows, std::memory_order_relaxed);
+        }
+    }
+
+    static void
+    AddSlotEvalNs(LeafSlot* slot, int64_t ns) noexcept {
+        if (slot != nullptr && ns > 0) {
+            slot->eval_ns.fetch_add(ns, std::memory_order_relaxed);
+        }
+    }
+
+    static void
+    AddSlotPrefetchNs(LeafSlot* slot, int64_t ns) noexcept {
+        if (slot != nullptr && ns > 0) {
+            slot->prefetch_ns.fetch_add(ns, std::memory_order_relaxed);
         }
     }
 
@@ -253,14 +334,58 @@ class ExplainRecorder {
     }
 
     void
-    MarkOpCached(int32_t step) {
-        if (step < 0) {
+    AddOpTimeNs(int32_t step, int64_t ns) noexcept {
+        if (step < 0 || ns <= 0 ||
+            static_cast<size_t>(step) >=
+                ops_size_.load(std::memory_order_acquire)) {
             return;
         }
-        std::lock_guard lock(mu_);
-        if (static_cast<size_t>(step) < ops_.size()) {
-            ops_[step].cached = true;
+        ops_[step].time_ns.fetch_add(ns, std::memory_order_relaxed);
+    }
+
+    // Credits lazy work performed inside consumer_step's execution window back
+    // to producer_step (e.g., CountingVectorIterator pulls or StrictGroup Phase 2
+    // vector searches) monotonically without negative intermediate counters.
+    // Finish() subtracts delegated_out_ns once when finalizing net operator time.
+    void
+    RecordDelegatedTimeNs(int32_t producer_step,
+                          int32_t consumer_step,
+                          int64_t ns) noexcept {
+        if (ns <= 0 || producer_step == consumer_step) {
+            return;
         }
+        const size_t n = ops_size_.load(std::memory_order_acquire);
+        if (producer_step >= 0 && static_cast<size_t>(producer_step) < n) {
+            ops_[producer_step].time_ns.fetch_add(ns,
+                                                  std::memory_order_relaxed);
+        }
+        if (consumer_step >= 0 && static_cast<size_t>(consumer_step) < n) {
+            ops_[consumer_step].delegated_out_ns.fetch_add(
+                ns, std::memory_order_relaxed);
+        }
+    }
+
+    void
+    AddOpPrefetchWaitNs(int32_t step, int64_t ns) noexcept {
+        if (step < 0 || ns <= 0 ||
+            static_cast<size_t>(step) >=
+                ops_size_.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (!ops_[step].cached.load(std::memory_order_relaxed)) {
+            ops_[step].prefetch_wait_ns.fetch_add(ns,
+                                                  std::memory_order_relaxed);
+        }
+    }
+
+    void
+    MarkOpCached(int32_t step) noexcept {
+        if (step < 0 || static_cast<size_t>(step) >=
+                            ops_size_.load(std::memory_order_acquire)) {
+            return;
+        }
+        ops_[step].cached.store(true, std::memory_order_relaxed);
+        ops_[step].prefetch_wait_ns.store(0, std::memory_order_relaxed);
     }
 
     void
@@ -273,14 +398,18 @@ class ExplainRecorder {
     }
 
     void
-    SetDefaultFilterStep(int32_t step) {
+    SetDefaultFilterStep(int32_t step) noexcept {
         if (step < 0) {
             return;
         }
-        std::lock_guard lock(mu_);
-        if (default_filter_step_ < 0) {
-            default_filter_step_ = step;
-        }
+        int32_t expected = -1;
+        default_filter_step_.compare_exchange_strong(
+            expected, step, std::memory_order_relaxed);
+    }
+
+    int32_t
+    default_filter_step() const noexcept {
+        return default_filter_step_.load(std::memory_order_relaxed);
     }
 
     void
@@ -342,6 +471,22 @@ class ExplainRecorder {
             return;
         }
         AddSlotPhase1IdxScan(EnsureLeafSlot(expr_id), rows);
+    }
+
+    void
+    AddLeafEvalNs(int64_t expr_id, int64_t ns) {
+        if (expr_id == 0 || ns <= 0) {
+            return;
+        }
+        AddSlotEvalNs(EnsureLeafSlot(expr_id), ns);
+    }
+
+    void
+    AddLeafPrefetchNs(int64_t expr_id, int64_t ns) {
+        if (expr_id == 0 || ns <= 0) {
+            return;
+        }
+        AddSlotPrefetchNs(EnsureLeafSlot(expr_id), ns);
     }
 
     void
@@ -432,12 +577,20 @@ class ExplainRecorder {
     };
 
     struct OpSlot {
+        OpSlot() noexcept = default;
+        OpSlot(const OpSlot&) = delete;
+        OpSlot&
+        operator=(const OpSlot&) = delete;
+
         int32_t step{0};
         ExplainOp kind{proto::explain::EXPLAIN_OP_UNKNOWN};
         std::string domain;
         int64_t rows_in{0};
         int64_t rows_out{0};
-        bool cached{false};
+        std::atomic<int64_t> time_ns{0};
+        std::atomic<int64_t> delegated_out_ns{0};
+        std::atomic<int64_t> prefetch_wait_ns{0};
+        std::atomic<bool> cached{false};
     };
 
     struct AccessPath {
@@ -558,6 +711,7 @@ class ExplainRecorder {
     EnsureOpSlotLocked(int32_t step) {
         if (static_cast<size_t>(step) >= ops_.size()) {
             ops_.resize(static_cast<size_t>(step) + 1);
+            ops_size_.store(ops_.size(), std::memory_order_release);
         }
     }
 
@@ -586,8 +740,9 @@ class ExplainRecorder {
     std::deque<LeafRecord> leaves_;
     std::unordered_map<int64_t, LeafRecord*> by_expr_id_;
     std::map<LeafKey, LeafRecord*> leaf_map_;
-    std::vector<OpSlot> ops_;
-    int32_t default_filter_step_{-1};
+    std::deque<OpSlot> ops_;
+    std::atomic<size_t> ops_size_{0};
+    std::atomic<int32_t> default_filter_step_{-1};
 };
 
 }  // namespace milvus::exec

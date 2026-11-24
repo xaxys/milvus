@@ -145,6 +145,32 @@ type usedMergeKey struct {
 	path    string
 }
 
+func mergeTimeAccum(dst **explainpb.ExplainTimeAccum, src *explainpb.ExplainTimeAccum) {
+	if src == nil || src.GetCount() <= 0 {
+		return
+	}
+	sumNs := max(int64(0), src.GetSumNs())
+	minNs := max(int64(0), src.GetMinNs())
+	maxNs := max(int64(0), src.GetMaxNs())
+	if *dst == nil || (*dst).GetCount() <= 0 {
+		*dst = &explainpb.ExplainTimeAccum{
+			Count: src.GetCount(),
+			SumNs: sumNs,
+			MinNs: minNs,
+			MaxNs: maxNs,
+		}
+		return
+	}
+	(*dst).Count += src.GetCount()
+	(*dst).SumNs += sumNs
+	if minNs < (*dst).MinNs {
+		(*dst).MinNs = minNs
+	}
+	if maxNs > (*dst).MaxNs {
+		(*dst).MaxNs = maxNs
+	}
+}
+
 type condAcc struct {
 	dst      *explainpb.ExplainConditionStats
 	byUsed   map[usedMergeKey]*explainpb.ExplainIndexUseStats
@@ -164,6 +190,8 @@ func (ca *condAcc) add(src *explainpb.ExplainConditionStats) {
 	dst.IdxScan += src.GetIdxScan()
 	dst.RawScan += src.GetRawScan()
 	dst.ElementHits += src.GetElementHits()
+	mergeTimeAccum(&dst.EvalTime, src.GetEvalTime())
+	mergeTimeAccum(&dst.PrefetchTime, src.GetPrefetchTime())
 
 	if len(src.GetUsed()) > 0 {
 		if ca.byUsed == nil {
@@ -182,6 +210,8 @@ func (ca *condAcc) add(src *explainpb.ExplainConditionStats) {
 				existing.RowsSegments += u.GetRowsSegments()
 				existing.RowsIn += u.GetRowsIn()
 				existing.RowsOut += u.GetRowsOut()
+				mergeTimeAccum(&existing.EvalTime, u.GetEvalTime())
+				mergeTimeAccum(&existing.PrefetchTime, u.GetPrefetchTime())
 			} else {
 				cloned := proto.Clone(u).(*explainpb.ExplainIndexUseStats)
 				dst.Used = append(dst.Used, cloned)
@@ -204,6 +234,8 @@ func (ca *condAcc) add(src *explainpb.ExplainConditionStats) {
 				existing.RowsSegments += r.GetRowsSegments()
 				existing.RowsIn += r.GetRowsIn()
 				existing.RowsOut += r.GetRowsOut()
+				mergeTimeAccum(&existing.EvalTime, r.GetEvalTime())
+				mergeTimeAccum(&existing.PrefetchTime, r.GetPrefetchTime())
 			} else {
 				cloned := proto.Clone(r).(*explainpb.ExplainDeclineStats)
 				dst.Reasons = append(dst.Reasons, cloned)
@@ -248,6 +280,8 @@ func (oa *opAcc) add(src *explainpb.ExplainOpStats) {
 	dst.CachedSegments += src.GetCachedSegments()
 	dst.RowsIn += src.GetRowsIn()
 	dst.RowsOut += src.GetRowsOut()
+	mergeTimeAccum(&dst.Time, src.GetTime())
+	mergeTimeAccum(&dst.PrefetchWaitTime, src.GetPrefetchWaitTime())
 
 	if len(src.GetConditions()) == 0 {
 		return

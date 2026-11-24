@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <exception>
 #include <memory>
 #include <string>
@@ -189,6 +190,7 @@ DriverFactory::CreateDriver(
     ctx->driver_ = driver.get();
     if (auto* qc = ctx->task_ ? ctx->task_->query_context().get() : nullptr;
         qc != nullptr && qc->get_explain() != nullptr) {
+        driver->explain_ = qc->get_explain().get();
         const auto* pg = qc->get_placeholder_group();
         const bool element_level_search =
             pg != nullptr && !pg->empty() && pg->at(0).element_level_;
@@ -337,6 +339,20 @@ Driver::initializeOperators() {
     if (!operatorsInitialized_.exchange(true, std::memory_order_acq_rel)) {
         // This thread won the initialization race. Perform initialization.
         for (auto& op : operators_) {
+            if (explain_ == nullptr) {
+                op->initialize();
+                continue;
+            }
+            const auto start = std::chrono::steady_clock::now();
+            auto guard = folly::makeGuard([&]() noexcept {
+                const auto ns =
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - start)
+                        .count();
+                if (ns > 0) {
+                    explain_->AddOpTimeNs(op->get_operator_id(), ns);
+                }
+            });
             op->initialize();
         }
         // Use release semantics to ensure all initialization writes are
@@ -384,6 +400,9 @@ Driver::Close() {
         [task = ctx_->task_, this]() { Task::RemoveDriver(task, this); });
     std::exception_ptr close_error;
     for (auto& op : operators_) {
+        const auto close_start = explain_ != nullptr
+                                     ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
         try {
             op->WaitPrefetch();
         } catch (...) {
@@ -396,6 +415,15 @@ Driver::Close() {
         } catch (...) {
             if (close_error == nullptr) {
                 close_error = std::current_exception();
+            }
+        }
+        if (explain_ != nullptr) {
+            const auto ns =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - close_start)
+                    .count();
+            if (ns > 0) {
+                explain_->AddOpTimeNs(op->get_operator_id(), ns);
             }
         }
     }
@@ -428,42 +456,57 @@ Driver::Next(std::shared_ptr<BlockingState>& blocking_state) {
 //     (the classification chosen at the throw site, e.g. ExprInvalid, must
 //     survive to the CGO boundary instead of collapsing to UnexpectedError).
 //   - any other std::exception -> legacy UnexpectedError classification.
-#define CALL_OPERATOR(call_func, operator, method_name)               \
-    try {                                                             \
-        call_func;                                                    \
-    } catch (folly::FutureCancellation & e) {                         \
-        auto err_msg = fmt::format(                                   \
-            "Operator::{} cancelled for [Operator:{}, plan node "     \
-            "id: {}] : {}",                                           \
-            method_name,                                              \
-            operator->ToString(),                                     \
-            operator->get_plannode_id(),                              \
-            e.what());                                                \
-        throw ExecOperatorException(ErrorCode::FollyCancel, err_msg); \
-    } catch (milvus::SegcoreError & e) {                              \
-        std::string stack_trace = milvus::impl::EasyStackTrace();     \
-        auto err_msg = fmt::format(                                   \
-            "Operator::{} failed for [Operator:{}, plan node id: "    \
-            "{}] : {}\nStack trace: {}",                              \
-            method_name,                                              \
-            operator->ToString(),                                     \
-            operator->get_plannode_id(),                              \
-            e.what(),                                                 \
-            stack_trace);                                             \
-        LOG_ERROR("{}", err_msg);                                     \
-        throw ExecOperatorException(e.get_error_code(), err_msg);     \
-    } catch (std::exception & e) {                                    \
-        std::string stack_trace = milvus::impl::EasyStackTrace();     \
-        auto err_msg = fmt::format(                                   \
-            "Operator::{} failed for [Operator:{}, plan node id: "    \
-            "{}] : {}\nStack trace: {}",                              \
-            method_name,                                              \
-            operator->ToString(),                                     \
-            operator->get_plannode_id(),                              \
-            e.what(),                                                 \
-            stack_trace);                                             \
-        LOG_ERROR("{}", err_msg);                                     \
-        throw ExecOperatorException(err_msg);                         \
+#define CALL_OPERATOR(call_func, operator, method_name)                    \
+    try {                                                                  \
+        if (explain_ == nullptr) {                                         \
+            call_func;                                                     \
+        } else {                                                           \
+            const int32_t op_step_ = (operator)->get_operator_id();        \
+            const auto op_call_start_ = std::chrono::steady_clock::now();  \
+            auto op_time_guard_ = folly::makeGuard([&]() noexcept {        \
+                const auto ns =                                            \
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(  \
+                        std::chrono::steady_clock::now() - op_call_start_) \
+                        .count();                                          \
+                if (ns > 0 && op_step_ >= 0) {                             \
+                    explain_->AddOpTimeNs(op_step_, ns);                   \
+                }                                                          \
+            });                                                            \
+            call_func;                                                     \
+        }                                                                  \
+    } catch (folly::FutureCancellation & e) {                              \
+        auto err_msg = fmt::format(                                        \
+            "Operator::{} cancelled for [Operator:{}, plan node "          \
+            "id: {}] : {}",                                                \
+            method_name,                                                   \
+            operator->ToString(),                                          \
+            operator->get_plannode_id(),                                   \
+            e.what());                                                     \
+        throw ExecOperatorException(ErrorCode::FollyCancel, err_msg);      \
+    } catch (milvus::SegcoreError & e) {                                   \
+        std::string stack_trace = milvus::impl::EasyStackTrace();          \
+        auto err_msg = fmt::format(                                        \
+            "Operator::{} failed for [Operator:{}, plan node id: "         \
+            "{}] : {}\nStack trace: {}",                                   \
+            method_name,                                                   \
+            operator->ToString(),                                          \
+            operator->get_plannode_id(),                                   \
+            e.what(),                                                      \
+            stack_trace);                                                  \
+        LOG_ERROR("{}", err_msg);                                          \
+        throw ExecOperatorException(e.get_error_code(), err_msg);          \
+    } catch (std::exception & e) {                                         \
+        std::string stack_trace = milvus::impl::EasyStackTrace();          \
+        auto err_msg = fmt::format(                                        \
+            "Operator::{} failed for [Operator:{}, plan node id: "         \
+            "{}] : {}\nStack trace: {}",                                   \
+            method_name,                                                   \
+            operator->ToString(),                                          \
+            operator->get_plannode_id(),                                   \
+            e.what(),                                                      \
+            stack_trace);                                                  \
+        LOG_ERROR("{}", err_msg);                                          \
+        throw ExecOperatorException(err_msg);                              \
     }
 
 StopReason
@@ -580,7 +623,23 @@ Driver::RunInternal(std::shared_ptr<Driver>& self,
 void
 Driver::PrefetchAsync() {
     auto prefetch_pool = GetPrefetchThreadPool();
+    if (explain_ == nullptr) {
+        for (auto& op : operators_) {
+            op->PrefetchAsync(prefetch_pool);
+        }
+        return;
+    }
     for (auto& op : operators_) {
+        const auto start = std::chrono::steady_clock::now();
+        auto guard = folly::makeGuard([this, op = op.get(), start]() noexcept {
+            const auto ns =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - start)
+                    .count();
+            if (ns > 0) {
+                explain_->AddOpTimeNs(op->get_operator_id(), ns);
+            }
+        });
         op->PrefetchAsync(prefetch_pool);
     }
 }

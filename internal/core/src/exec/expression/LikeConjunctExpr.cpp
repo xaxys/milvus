@@ -78,8 +78,9 @@ PhyLikeConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
     auto* explain = context.get_exec_context() == nullptr
                         ? nullptr
                         : context.get_exec_context()->get_explain().get();
+    const bool track_explain = explain != nullptr;
     const bool track_leaf_rows =
-        explain != nullptr &&
+        track_explain &&
         std::any_of(ngram_exprs_.begin(),
                     ngram_exprs_.end(),
                     [](const auto& e) { return e && e->expr_id() != 0; });
@@ -87,17 +88,21 @@ PhyLikeConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
     if (cached_phase1_res_ == nullptr) {
         TargetBitmap candidates(active_count_, true);
         for (auto& expr : ngram_exprs_) {
-            const int64_t p1_in = explain != nullptr
-                                      ? static_cast<int64_t>(candidates.count())
-                                      : 0;
-            expr->ExecuteNgramPhase1(candidates);
+            const int64_t p1_in =
+                track_explain ? static_cast<int64_t>(candidates.count()) : 0;
+            auto* slot = expr->explain_slot();
+            if (track_explain) {
+                expr->FlushSyncPrepareNs();
+            }
+            {
+                ExplainRecorder::ScopedLeafEvalTimer p1_timer(
+                    track_explain ? slot : nullptr);
+                expr->EnsureExecPathDetermined();
+                expr->ExecuteNgramPhase1(candidates);
+            }
             expr->EnsureExplainDecisionRecorded();
-            if (explain != nullptr && expr->expr_id() != 0) {
-                if (auto* slot = expr->explain_slot(); slot != nullptr) {
-                    ExplainRecorder::AddSlotPhase1IdxScan(slot, p1_in);
-                } else {
-                    explain->AddPhase1IdxScan(expr->expr_id(), p1_in);
-                }
+            if (track_explain && expr->expr_id() != 0) {
+                ExplainRecorder::AddSlotPhase1IdxScan(slot, p1_in);
             }
             if (candidates.none()) {
                 break;
@@ -119,8 +124,12 @@ PhyLikeConjunctExpr::Eval(EvalCtx& context, VectorPtr& result) {
             const int64_t in_rows =
                 track_leaf_rows ? static_cast<int64_t>(batch_candidates.count())
                                 : 0;
-            ngram_exprs_[i]->ExecuteNgramPhase2(
-                batch_candidates, current_pos_, real_batch_size);
+            {
+                ExplainRecorder::ScopedLeafEvalTimer p2_timer(
+                    track_explain ? ngram_exprs_[i]->explain_slot() : nullptr);
+                ngram_exprs_[i]->ExecuteNgramPhase2(
+                    batch_candidates, current_pos_, real_batch_size);
+            }
             if (track_leaf_rows) {
                 const int64_t out_rows =
                     static_cast<int64_t>(batch_candidates.count());

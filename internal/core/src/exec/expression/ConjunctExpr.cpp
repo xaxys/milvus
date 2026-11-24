@@ -135,8 +135,10 @@ PhyConjunctFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
         if (!has_input_offset) {
             for (size_t idx : like_indices_) {
                 auto input = inputs_[idx];
+                input->WaitPrefetch();
                 if (auto cached =
-                        std::dynamic_pointer_cast<RawExprCacheAdapter>(input)) {
+                        std::dynamic_pointer_cast<RawExprCacheAdapter>(input);
+                    cached) {
                     input = cached->wrapped_expr();
                 }
                 auto unary_expr =

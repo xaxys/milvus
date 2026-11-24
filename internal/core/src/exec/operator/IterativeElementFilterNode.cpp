@@ -141,7 +141,9 @@ PhyIterativeElementFilterNode::GetOutput() {
                 std::move(wrapped_iter),
                 explain,
                 get_operator_id(),
-                downstream_step);
+                downstream_step,
+                /*time_has_next=*/true,
+                /*time_next=*/false);
         }
 
         wrapped_iterators.push_back(std::move(wrapped_iter));

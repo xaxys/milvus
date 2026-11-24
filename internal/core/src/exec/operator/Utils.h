@@ -16,11 +16,13 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <memory>
 #include <optional>
 #include <utility>
+#include <folly/ScopeGuard.h>
 #include "common/OpContext.h"
 #include "common/QueryInfo.h"
 #include "common/QueryResult.h"
@@ -255,23 +257,34 @@ class CountingVectorIterator final : public VectorIterator {
     CountingVectorIterator(std::shared_ptr<VectorIterator> inner,
                            std::weak_ptr<ExplainRecorder> explain,
                            int32_t out_step,
-                           int32_t in_step = -1)
+                           int32_t in_step = -1,
+                           bool time_has_next = false,
+                           bool time_next = true)
         : inner_(std::move(inner)),
           explain_(std::move(explain)),
           out_step_(out_step),
-          in_step_(in_step) {
+          in_step_(in_step),
+          time_has_next_(time_has_next && !explain_.expired() &&
+                         out_step >= 0 && in_step >= 0),
+          time_next_(time_next && !explain_.expired() && out_step >= 0 &&
+                     in_step >= 0) {
         AssertInfo(inner_ != nullptr,
                    "CountingVectorIterator inner iterator cannot be null");
     }
 
     ~CountingVectorIterator() override {
-        if (yielded_ > 0) {
+        if (yielded_ > 0 || iter_ns_ > 0) {
             if (auto rec = explain_.lock(); rec != nullptr) {
-                if (out_step_ >= 0) {
-                    rec->AddOpRowsOut(out_step_, yielded_);
+                if (yielded_ > 0) {
+                    if (out_step_ >= 0) {
+                        rec->AddOpRowsOut(out_step_, yielded_);
+                    }
+                    if (in_step_ >= 0) {
+                        rec->AddOpRowsIn(in_step_, yielded_);
+                    }
                 }
-                if (in_step_ >= 0) {
-                    rec->AddOpRowsIn(in_step_, yielded_);
+                if (iter_ns_ > 0 && out_step_ >= 0 && in_step_ >= 0) {
+                    rec->RecordDelegatedTimeNs(out_step_, in_step_, iter_ns_);
                 }
             }
         }
@@ -279,11 +292,41 @@ class CountingVectorIterator final : public VectorIterator {
 
     bool
     HasNext() override {
+        if (!time_has_next_) {
+            return inner_->HasNext();
+        }
+        const auto start = std::chrono::steady_clock::now();
+        auto guard = folly::makeGuard([&]() noexcept {
+            const auto ns =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - start)
+                    .count();
+            if (ns > 0) {
+                iter_ns_ += ns;
+            }
+        });
         return inner_->HasNext();
     }
 
     std::optional<std::pair<int64_t, float>>
     Next() override {
+        if (!time_next_) {
+            auto val = inner_->Next();
+            if (val.has_value()) {
+                ++yielded_;
+            }
+            return val;
+        }
+        const auto start = std::chrono::steady_clock::now();
+        auto guard = folly::makeGuard([&]() noexcept {
+            const auto ns =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - start)
+                    .count();
+            if (ns > 0) {
+                iter_ns_ += ns;
+            }
+        });
         auto val = inner_->Next();
         if (val.has_value()) {
             ++yielded_;
@@ -296,7 +339,10 @@ class CountingVectorIterator final : public VectorIterator {
     std::weak_ptr<ExplainRecorder> explain_;
     int32_t out_step_{-1};
     int32_t in_step_{-1};
+    bool time_has_next_{false};
+    bool time_next_{false};
     int64_t yielded_{0};
+    int64_t iter_ns_{0};
 };
 
 inline int64_t

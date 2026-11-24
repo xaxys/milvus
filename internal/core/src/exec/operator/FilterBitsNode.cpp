@@ -189,6 +189,10 @@ PhyFilterBitsNode::EnsureOperatorCacheLookup() {
         return false;
     }
     auto* cache_segment = query_context_->get_segment();
+    const bool track_explain = query_context_->get_explain() != nullptr;
+    const auto lookup_start = track_explain
+                                  ? std::chrono::steady_clock::now()
+                                  : std::chrono::steady_clock::time_point{};
     RunExprCacheBestEffort([&]() {
         auto key =
             ExprCacheHelper::MakeKey(cache_segment,
@@ -211,6 +215,12 @@ PhyFilterBitsNode::EnsureOperatorCacheLookup() {
             std::make_shared<RowVector>(std::move(col_res));
         whole_filter_cache_hit_ = true;
     });
+    if (track_explain) {
+        operator_cache_lookup_ns_ =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - lookup_start)
+                .count();
+    }
     return whole_filter_cache_hit_;
 }
 
@@ -275,7 +285,8 @@ PhyFilterBitsNode::GetOutput() {
                 RecordWholeFilterCacheHitExplain(exprs_->exprs(),
                                                  explain.get(),
                                                  need_process_rows_,
-                                                 rows_out);
+                                                 rows_out,
+                                                 operator_cache_lookup_ns_);
             }
         }
         MarkFeature(query_context_->get_plan_options().feature_recorder.get(),
