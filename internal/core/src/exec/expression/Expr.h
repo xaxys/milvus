@@ -545,10 +545,17 @@ class Expr : public std::enable_shared_from_this<Expr> {
         RefreshExplainSlot();
     }
 
-    void
-    SetOperatorExplain(std::weak_ptr<ExecutionExplainRecorder> op_explain) {
-        op_explain_ = std::move(op_explain);
-        RefreshExplainSlot();
+    static bool
+    HasActiveEvalInput(EvalCtx& context) noexcept {
+        if (auto* offsets = context.get_offset_input();
+            offsets != nullptr && offsets->empty()) {
+            return false;
+        }
+        const auto& bitmap = context.get_bitmap_input();
+        if (!bitmap.empty() && bitmap.none()) {
+            return false;
+        }
+        return true;
     }
 
     virtual void
@@ -597,8 +604,18 @@ class Expr : public std::enable_shared_from_this<Expr> {
 
     virtual void
     WaitPrefetch() {
+        std::exception_ptr first_exc;
         for (const auto& input : inputs_) {
-            input->WaitPrefetch();
+            try {
+                input->WaitPrefetch();
+            } catch (...) {
+                if (!first_exc) {
+                    first_exc = std::current_exception();
+                }
+            }
+        }
+        if (first_exc) {
+            std::rethrow_exception(first_exc);
         }
     }
 
@@ -655,7 +672,6 @@ class Expr : public std::enable_shared_from_this<Expr> {
     int64_t expr_id_{0};
     ExecutionExplainRecorder* explain_{nullptr};
     ExecutionExplainRecorder::LeafSlot* explain_slot_{nullptr};
-    std::weak_ptr<ExecutionExplainRecorder> op_explain_;
 
     // whether we have offset input and do expr filtering on these data
     // default is false which means we will do expr filtering on the total segment data
@@ -4627,10 +4643,32 @@ class SegmentExpr : public Expr {
     // completed.
     struct LeafEvalGuard {
         SegmentExpr* self{nullptr};
+        bool record_decision{false};
+
+        LeafEvalGuard() noexcept = default;
+
+        LeafEvalGuard(SegmentExpr* s, bool rec) noexcept
+            : self(s), record_decision(rec) {
+        }
+
+        LeafEvalGuard(LeafEvalGuard&& other) noexcept
+            : self(std::exchange(other.self, nullptr)),
+              record_decision(std::exchange(other.record_decision, false)) {
+        }
+
+        LeafEvalGuard(const LeafEvalGuard&) = delete;
+        LeafEvalGuard&
+        operator=(const LeafEvalGuard&) = delete;
+
+        void
+        Cancel() noexcept {
+            record_decision = false;
+        }
+
         ~LeafEvalGuard() noexcept {
             if (self != nullptr) {
                 self->current_bitmap_input_ = TargetBitmapView{};
-                if (!self->explain_decision_recorded_ &&
+                if (record_decision && !self->explain_decision_recorded_ &&
                     std::uncaught_exceptions() == 0) {
                     self->EnsureExplainDecisionRecorded();
                 }
@@ -4645,13 +4683,25 @@ class SegmentExpr : public Expr {
             !prefetch_future_.has_value()) {
             SetHasOffsetInput(true);
         }
-        WaitPrefetch();
+        JoinPrefetchFuture();
         SetHasOffsetInput(input != nullptr);
         EnsureExecPathDetermined();
-        if (explain_ != nullptr) {
-            current_bitmap_input_ = context.get_bitmap_input();
+
+        if (explain_ == nullptr) {
+            return LeafEvalGuard{};
         }
-        return LeafEvalGuard{explain_ != nullptr ? this : nullptr};
+
+        const bool has_batch_rows =
+            input != nullptr ? !input->empty() : (GetNextBatchSize() > 0);
+        if (!has_batch_rows || !HasActiveEvalInput(context)) {
+            if (active_count_ == 0 && input == nullptr) {
+                EnsureExplainDecisionRecorded();
+            }
+            return LeafEvalGuard{};
+        }
+
+        current_bitmap_input_ = context.get_bitmap_input();
+        return LeafEvalGuard(this, !explain_decision_recorded_);
     }
 
     void
@@ -5021,24 +5071,55 @@ class SegmentExpr : public Expr {
     PrefetchAsync(const std::shared_ptr<folly::CPUThreadPoolExecutor>
                       prefetch_pool) override {
         auto self = std::static_pointer_cast<SegmentExpr>(shared_from_this());
-        prefetch_future_.emplace(folly::via(prefetch_pool.get(), [self]() {
-            self->PrefetchOnCurrentThread();
-        }));
+        auto weak_rec = explain_ != nullptr
+                            ? explain_->weak_from_this()
+                            : std::weak_ptr<ExecutionExplainRecorder>{};
+        prefetch_future_.emplace(folly::via(
+            prefetch_pool.get(),
+            [self, weak_rec = std::move(weak_rec)]() {
+                const auto rec = weak_rec.lock();
+                self->PrefetchOnCurrentThread(rec != nullptr &&
+                                              rec.get() == self->explain_);
+            }));
     }
 
     // Execute the prefetch body without scheduling another task. This keeps
     // composition wrappers that already run on the prefetch pool from adding
     // a second queueing hop.
     void
-    PrefetchOnCurrentThread() {
+    PrefetchOnCurrentThread(bool track_explain = false) {
         if (op_ctx_ != nullptr &&
             op_ctx_->cancellation_token.isCancellationRequested()) {
             return;
         }
-        EnsureExecPathDetermined();
+        if (track_explain) {
+            const auto prep_start = std::chrono::steady_clock::now();
+            EnsureExecPathDetermined();
+            const auto prep_ns =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - prep_start)
+                    .count();
+            if (prep_ns > 0) {
+                AttributePrefetchNs(prep_ns);
+            }
+        } else {
+            EnsureExecPathDetermined();
+        }
         if (exec_path_ != ExprExecPath::RawData &&
             selected_reader_ != nullptr) {
-            selected_reader_->Prefetch();
+            if (track_explain) {
+                const auto io_start = std::chrono::steady_clock::now();
+                selected_reader_->Prefetch();
+                const auto io_ns =
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - io_start)
+                        .count();
+                if (io_ns > 0) {
+                    AttributePrefetchNs(io_ns);
+                }
+            } else {
+                selected_reader_->Prefetch();
+            }
         }
         if (exec_path_ == ExprExecPath::RawData) {
             auto column = CaptureDataScanResources().first;
@@ -5049,7 +5130,19 @@ class SegmentExpr : public Expr {
                 return;
             }
             if (ShouldPrefetchRawDataEagerly()) {
-                PrefetchRawData();
+                if (track_explain && !SkipsRawDataPrefetch()) {
+                    const auto io_start = std::chrono::steady_clock::now();
+                    PrefetchRawData();
+                    const auto io_ns =
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - io_start)
+                            .count();
+                    if (io_ns > 0) {
+                        AttributePrefetchNs(io_ns);
+                    }
+                } else {
+                    PrefetchRawData();
+                }
                 prefetched_ = true;
             } else {
                 raw_data_prefetch_deferred_ = true;
@@ -5105,6 +5198,11 @@ class SegmentExpr : public Expr {
         return raw_data_prefetch_start_chunk_;
     }
 
+    virtual bool
+    SkipsRawDataPrefetch() const {
+        return false;
+    }
+
     virtual void
     PrefetchRawData() {
         PrefetchRawData(field_id_);
@@ -5143,17 +5241,25 @@ class SegmentExpr : public Expr {
     }
 
     void
-    WaitPrefetch() override {
+    JoinPrefetchFuture() {
         if (prefetch_future_.has_value()) {
             auto future = std::move(*prefetch_future_);
             prefetch_future_.reset();
             std::move(future).get();
-            return;
         }
-        EnsureExecPathDetermined();
+    }
+
+    void
+    WaitPrefetch() override {
+        JoinPrefetchFuture();
     }
 
  protected:
+    virtual void
+    AttributePrefetchNs(int64_t ns) {
+        ExecutionExplainRecorder::AddSlotPrefetchNs(explain_slot_, ns);
+    }
+
     // Non-reentrant nested-index check for callers already inside
     // DetermineExecPath(). Do not call CanUseNestedIndex() from there because
     // it re-enters EnsureExecPathDetermined()'s std::call_once.
@@ -5431,7 +5537,8 @@ void
 RecordWholeFilterCacheHitExplain(const std::vector<ExprPtr>& exprs,
                                  ExecutionExplainRecorder* explain,
                                  int64_t rows_in,
-                                 int64_t rows_out);
+                                 int64_t rows_out,
+                                 int64_t bare_leaf_eval_ns = 0);
 
 void
 MarkExplainDomainEmpty(const ExprPtr& expr, ExecutionExplainRecorder* explain);
@@ -5441,11 +5548,9 @@ MarkExplainDomainNonEmpty(const ExprPtr& expr,
                           ExecutionExplainRecorder* explain);
 
 void
-BindExplainExprsToOperator(
-    const std::vector<ExprPtr>& exprs,
-    const std::shared_ptr<ExecutionExplainRecorder>& explain_shared,
-    ExecutionExplainRecorder* explain,
-    int32_t operator_step);
+BindExplainExprsToOperator(const std::vector<ExprPtr>& exprs,
+                           ExecutionExplainRecorder* explain,
+                           int32_t operator_step);
 
 std::vector<ExprPtr>
 CompileExpressions(const std::vector<expr::TypedExprPtr>& logical_exprs,
@@ -5492,10 +5597,8 @@ class ExprSet {
                                     /*enable_constant_folding=*/false,
                                     apply_index_hints);
         if (exec_ctx != nullptr && exec_ctx->explain() != nullptr) {
-            BindExplainExprsToOperator(exprs_,
-                                       exec_ctx->explain_shared(),
-                                       exec_ctx->explain(),
-                                       exec_ctx->operator_step());
+            BindExplainExprsToOperator(
+                exprs_, exec_ctx->explain(), exec_ctx->operator_step());
         }
         if (null_rejecting) {
             for (auto& compiled_expr : exprs_) {
@@ -5577,8 +5680,18 @@ class ExprSet {
 
     void
     WaitPrefetch() {
+        std::exception_ptr first_exc;
         for (const auto& expr : exprs_) {
-            expr->WaitPrefetch();
+            try {
+                expr->WaitPrefetch();
+            } catch (...) {
+                if (!first_exc) {
+                    first_exc = std::current_exception();
+                }
+            }
+        }
+        if (first_exc) {
+            std::rethrow_exception(first_exc);
         }
     }
 
