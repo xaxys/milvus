@@ -319,7 +319,14 @@ ExprSet::Eval(int32_t begin,
     auto* query_ctx =
         exec_ctx != nullptr ? exec_ctx->get_query_context() : nullptr;
     auto* explain = exec_ctx != nullptr ? exec_ctx->explain() : nullptr;
-    if (explain != nullptr && !explain_eval_marked_) {
+    if (explain == nullptr) {
+        for (size_t i = begin; i < end; ++i) {
+            milvus::exec::checkCancellation(query_ctx);
+            exprs_[i]->Eval(context, results[i]);
+        }
+        return;
+    }
+    if (!explain_eval_marked_) {
         explain_eval_marked_ = true;
         for (size_t i = begin; i < end; ++i) {
             MarkExplainEvalEntered({exprs_[i]}, explain);
@@ -327,14 +334,22 @@ ExprSet::Eval(int32_t begin,
     }
     for (size_t i = begin; i < end; ++i) {
         milvus::exec::checkCancellation(query_ctx);
-        exprs_[i]->Eval(context, results[i]);
+        const bool is_leaf = exprs_[i] != nullptr && exprs_[i]->expr_id() != 0;
+        const bool has_active = is_leaf && Expr::HasActiveEvalInput(context);
+        {
+            ExecutionExplainRecorder::ScopedLeafEvalTimer leaf_timer(
+                has_active ? exprs_[i]->explain_slot() : nullptr);
+            exprs_[i]->Eval(context, results[i]);
+            if (results[i] == nullptr || results[i]->size() == 0) {
+                leaf_timer.Cancel();
+            }
+        }
         // The set is where a top-level leaf is evaluated, so report the rows it
         // was handed and matched here. A logical top-level expression carries no
         // expr_id; the conjunction that owns the nested leaves reports them.
-        if (explain != nullptr && exprs_[i]->expr_id() != 0 &&
-            results[i] != nullptr) {
+        if (has_active && results[i] != nullptr) {
             if (auto col = std::dynamic_pointer_cast<ColumnVector>(results[i]);
-                col != nullptr && col->IsBitmap()) {
+                col != nullptr && col->IsBitmap() && col->size() > 0) {
                 const auto& mask = context.get_bitmap_input();
                 const auto rows_in = mask.empty()
                                          ? static_cast<int64_t>(col->size())
@@ -1610,7 +1625,8 @@ void
 RecordWholeFilterCacheHitExplain(const std::vector<ExprPtr>& exprs,
                                  ExecutionExplainRecorder* explain,
                                  int64_t rows_in,
-                                 int64_t rows_out) {
+                                 int64_t rows_out,
+                                 int64_t bare_leaf_eval_ns) {
     if (explain == nullptr) {
         return;
     }
@@ -1634,6 +1650,9 @@ RecordWholeFilterCacheHitExplain(const std::vector<ExprPtr>& exprs,
                 explain->MarkLeafEvaluated(expr_id);
                 if (bare_single_leaf) {
                     explain->AddRows(expr_id, rows_in, rows_out);
+                    if (bare_leaf_eval_ns > 0) {
+                        explain->AddLeafEvalNs(expr_id, bare_leaf_eval_ns);
+                    }
                 }
             });
     }
@@ -1658,54 +1677,18 @@ MarkExplainDomainNonEmpty(const ExprPtr& expr,
         expr, [&](int64_t expr_id) { explain->MarkDomainNonEmpty(expr_id); });
 }
 
-namespace {
-
 void
-BindExprNodeToOperator(
-    const ExprPtr& expr,
-    const std::shared_ptr<ExecutionExplainRecorder>& explain_shared) {
-    if (!expr) {
+BindExplainExprsToOperator(const std::vector<ExprPtr>& exprs,
+                           ExecutionExplainRecorder* explain,
+                           int32_t operator_step) {
+    if (explain == nullptr || operator_step < 0) {
         return;
     }
-    expr->SetOperatorExplain(explain_shared);
-    if (auto cached = std::dynamic_pointer_cast<RawExprCacheAdapter>(expr)) {
-        BindExprNodeToOperator(cached->wrapped_expr(), explain_shared);
-        return;
-    }
-    if (auto like_conjunct =
-            std::dynamic_pointer_cast<PhyLikeConjunctExpr>(expr)) {
-        for (const auto& leaf : like_conjunct->ngram_exprs()) {
-            BindExprNodeToOperator(leaf, explain_shared);
-        }
-    }
-    for (const auto& child : expr->GetInputsRef()) {
-        BindExprNodeToOperator(child, explain_shared);
-    }
-}
-
-}  // namespace
-
-void
-BindExplainExprsToOperator(
-    const std::vector<ExprPtr>& exprs,
-    const std::shared_ptr<ExecutionExplainRecorder>& explain_shared,
-    ExecutionExplainRecorder* explain,
-    int32_t operator_step) {
-    if (explain_shared == nullptr && explain == nullptr) {
-        return;
-    }
-    if (explain != nullptr && operator_step >= 0) {
-        explain->SetDefaultFilterStep(operator_step);
-    }
+    explain->SetDefaultFilterStep(operator_step);
     for (const auto& expr : exprs) {
-        if (explain_shared != nullptr) {
-            BindExprNodeToOperator(expr, explain_shared);
-        }
-        if (explain != nullptr && operator_step >= 0) {
-            ForEachCompiledExplainExprId(expr, [&](int64_t expr_id) {
-                explain->BindExprToOperator(expr_id, operator_step);
-            });
-        }
+        ForEachCompiledExplainExprId(expr, [&](int64_t expr_id) {
+            explain->BindExprToOperator(expr_id, operator_step);
+        });
     }
 }
 
