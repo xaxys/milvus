@@ -769,6 +769,155 @@ func (s *ReadSuite) TestQuerySessionTs() {
 	s.Equal(uint64(2024), rs.SessionTs)
 }
 
+func (s *ReadSuite) TestExplainResults() {
+	ctx := context.Background()
+
+	s.Run("search_multi_nq_and_zero_nq", func() {
+		collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+		s.setupCache(collectionName, s.schema)
+
+		s.mock.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, sr *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+			params := entity.KvPairsMap(sr.GetSearchParams())
+			s.Equal("summary", params[spExplain])
+			return &milvuspb.SearchResults{
+				Status: merr.Success(),
+				Explain: &milvuspb.ExplainResult{
+					Format: "text",
+					Text:   "query (segments=2, rows_total=100)\n",
+				},
+				Results: &schemapb.SearchResultData{
+					NumQueries: 2,
+					TopK:       1,
+					Topks:      []int64{1, 1},
+					Scores:     []float32{0.9, 0.8},
+					Ids: &schemapb.IDs{
+						IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}},
+					},
+				},
+			}, nil
+		}).Once()
+
+		vec := entity.FloatVector(make([]float32, 128))
+		var explainOut ExplainResult
+		rs, err := s.client.Search(ctx, NewSearchOption(collectionName, 1, []entity.Vector{vec, vec}).
+			WithExplain(ExplainSummary, &explainOut))
+		s.Require().NoError(err)
+		s.Len(rs, 2)
+		s.Equal(ExplainFormatText, explainOut.Format)
+		s.Equal("query (segments=2, rows_total=100)\n", explainOut.Text)
+
+		// nq == 0 response still delivers request-level ExplainResult.
+		s.mock.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, sr *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+			params := entity.KvPairsMap(sr.GetSearchParams())
+			s.Equal("detail", params[spExplain])
+			s.Equal("json", params[spExplainFormat])
+			return &milvuspb.SearchResults{
+				Status: merr.Success(),
+				Explain: &milvuspb.ExplainResult{
+					Format: "json",
+					Text:   `{"level":"detail","segments":0,"rows_total":0}`,
+				},
+				Results: &schemapb.SearchResultData{
+					NumQueries: 0,
+					TopK:       0,
+				},
+			}, nil
+		}).Once()
+
+		var zeroNqOut ExplainResult
+		zeroRs, err := s.client.Search(ctx, NewSearchOption(collectionName, 1, nil).
+			WithExplain(ExplainDetail, &zeroNqOut).
+			WithExplainFormat(ExplainFormatJSON))
+		s.Require().NoError(err)
+		s.Empty(zeroRs)
+		s.Equal(ExplainFormatJSON, zeroNqOut.Format)
+		s.JSONEq(`{"level":"detail","segments":0,"rows_total":0}`, zeroNqOut.Text)
+	})
+
+	s.Run("hybrid_search_and_nil_receiver", func() {
+		collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+		s.setupCache(collectionName, s.schema)
+
+		s.mock.EXPECT().HybridSearch(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, hsr *milvuspb.HybridSearchRequest) (*milvuspb.SearchResults, error) {
+			rankParams := entity.KvPairsMap(hsr.GetRankParams())
+			s.Equal("summary", rankParams[spExplain])
+			s.Equal("json", rankParams[spExplainFormat])
+			return &milvuspb.SearchResults{
+				Status: merr.Success(),
+				Explain: &milvuspb.ExplainResult{
+					Format: "json",
+					Text:   `{"level":"summary","segments":1}`,
+				},
+				Results: &schemapb.SearchResultData{
+					NumQueries: 1,
+					TopK:       1,
+					Topks:      []int64{1},
+					Scores:     []float32{0.5},
+					Ids: &schemapb.IDs{
+						IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7}}},
+					},
+				},
+			}, nil
+		}).Twice()
+
+		vec := entity.FloatVector(make([]float32, 128))
+		var hybridOut ExplainResult
+		rs, err := s.client.HybridSearch(ctx, NewHybridSearchOption(collectionName, 1, NewAnnRequest("Vector", 1, vec)).
+			WithExplain(ExplainSummary, &hybridOut).
+			WithExplainFormat(ExplainFormatJSON))
+		s.Require().NoError(err)
+		s.Len(rs, 1)
+		s.Equal(ExplainFormatJSON, hybridOut.Format)
+		s.JSONEq(`{"level":"summary","segments":1}`, hybridOut.Text)
+
+		// Passing nil receiver pointer is a safe no-op.
+		_, err = s.client.HybridSearch(ctx, NewHybridSearchOption(collectionName, 1, NewAnnRequest("Vector", 1, vec)).
+			WithExplain(ExplainSummary, nil).
+			WithExplainFormat(ExplainFormatJSON))
+		s.Require().NoError(err)
+	})
+
+	s.Run("query_explain_and_reuse_clears_stale", func() {
+		collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+		s.setupCache(collectionName, s.schema)
+
+		s.mock.EXPECT().Query(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, qr *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
+			params := entity.KvPairsMap(qr.GetQueryParams())
+			s.Equal("detail", params[spExplain])
+			return &milvuspb.QueryResults{
+				Status: merr.Success(),
+				Explain: &milvuspb.ExplainResult{
+					Format: "text",
+					Text:   "query (segments=1, rows_total=10)\n",
+				},
+				FieldsData: []*schemapb.FieldData{
+					s.getInt64FieldData("ID", []int64{1}),
+				},
+			}, nil
+		}).Once()
+
+		var queryOut ExplainResult
+		opt := NewQueryOption(collectionName).
+			WithFilter("ID > 0").
+			WithOutputFields("ID").
+			WithExplain(ExplainDetail, &queryOut)
+		rs, err := s.client.Query(ctx, opt)
+		s.Require().NoError(err)
+		s.Equal(1, rs.Len())
+		s.Equal(ExplainFormatText, queryOut.Format)
+		s.Equal("query (segments=1, rows_total=10)\n", queryOut.Text)
+
+		// Second call returning nil Explain clears stale receiver contents.
+		s.mock.EXPECT().Query(mock.Anything, mock.Anything).Return(&milvuspb.QueryResults{
+			Status:     merr.Success(),
+			FieldsData: []*schemapb.FieldData{s.getInt64FieldData("ID", []int64{1})},
+		}, nil).Once()
+		_, err = s.client.Get(ctx, opt)
+		s.Require().NoError(err)
+		s.Equal(ExplainResult{}, queryOut)
+	})
+}
+
 func TestRead(t *testing.T) {
 	suite.Run(t, new(ReadSuite))
 }

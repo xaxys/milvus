@@ -62,6 +62,11 @@ func (c *Client) Search(ctx context.Context, option SearchOption, callOptions ..
 			return err
 		}
 		resultSets, err = c.handleSearchResult(collection.Schema, req.GetOutputFields(), int(resp.GetResults().GetNumQueries()), resp)
+		if err == nil {
+			if receiver, ok := option.(explainReceiver); ok {
+				receiver.setExplainResult(resp.GetExplain())
+			}
+		}
 
 		return err
 	})
@@ -435,6 +440,11 @@ func (c *Client) Query(ctx context.Context, option QueryOption, callOptions ...g
 			outputFields = req.GetOutputFields()
 		}
 		resultSet, err = c.parseQueryResult(collection.Schema, outputFields, resp)
+		if err == nil {
+			if receiver, ok := option.(explainReceiver); ok {
+				receiver.setExplainResult(resp.GetExplain())
+			}
+		}
 		return err
 	})
 	return resultSet, err
@@ -501,6 +511,11 @@ func (c *Client) HybridSearch(ctx context.Context, option HybridSearchOption, ca
 		}
 
 		resultSets, err = c.handleSearchResult(collection.Schema, req.GetOutputFields(), int(resp.GetResults().GetNumQueries()), resp)
+		if err == nil {
+			if receiver, ok := option.(explainReceiver); ok {
+				receiver.setExplainResult(resp.GetExplain())
+			}
+		}
 
 		return err
 	})

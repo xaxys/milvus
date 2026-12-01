@@ -28,6 +28,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/client/v3/common"
 	"github.com/milvus-io/milvus/client/v3/entity"
 	"github.com/milvus-io/milvus/client/v3/index"
 	"github.com/milvus-io/milvus/client/v3/internal/merr"
@@ -106,6 +107,233 @@ func (s *IndexSuite) TestCreateIndex() {
 		_, err := s.client.CreateIndex(ctx, NewCreateIndexOption(collectionName, fieldName, index.NewHNSWIndex(entity.L2, 32, 128)).WithIndexName(indexName))
 		s.Error(err)
 	})
+
+	s.Run("unnamed_waits_for_all_field_indexes", func() {
+		collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+		fieldName := fmt.Sprintf("field_%s", s.randString(4))
+
+		secondDone := atomic.NewBool(false)
+
+		s.mock.EXPECT().CreateIndex(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cir *milvuspb.CreateIndexRequest) (*commonpb.Status, error) {
+			s.Equal(collectionName, cir.GetCollectionName())
+			s.Equal(fieldName, cir.GetFieldName())
+			s.Equal("", cir.GetIndexName())
+			return merr.Success(), nil
+		}).Once()
+		descCall := s.mock.EXPECT().DescribeIndex(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, dir *milvuspb.DescribeIndexRequest) (*milvuspb.DescribeIndexResponse, error) {
+			secondState := commonpb.IndexState_InProgress
+			if secondDone.Load() {
+				secondState = commonpb.IndexState_Finished
+			}
+			return &milvuspb.DescribeIndexResponse{
+				Status: merr.Success(),
+				IndexDescriptions: []*milvuspb.IndexDescription{
+					{
+						FieldName: fieldName,
+						IndexName: fieldName + "_inv",
+						State:     commonpb.IndexState_Finished,
+					},
+					{
+						FieldName: fieldName,
+						IndexName: fieldName,
+						State:     secondState,
+					},
+				},
+			}, nil
+		})
+		defer descCall.Unset()
+
+		task, err := s.client.CreateIndex(ctx, NewCreateIndexOption(collectionName, fieldName, index.NewSortedIndex()))
+		s.Require().NoError(err)
+		task.interval = 10 * time.Millisecond
+
+		ch := make(chan error, 1)
+		go func() {
+			ch <- task.Await(ctx)
+		}()
+
+		select {
+		case err := <-ch:
+			s.FailNowf("Await returned early while sibling index was InProgress", "err=%v", err)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		secondDone.Store(true)
+
+		select {
+		case err := <-ch:
+			s.NoError(err)
+		case <-time.After(time.Second):
+			s.FailNow("Await did not finish once all indexes on field finished")
+		}
+	})
+
+	s.Run("unnamed_reports_failed_sibling_after_finished_sibling", func() {
+		collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+		fieldName := fmt.Sprintf("field_%s", s.randString(4))
+
+		s.mock.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(merr.Success(), nil).Once()
+		descCall := s.mock.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(&milvuspb.DescribeIndexResponse{
+			Status: merr.Success(),
+			IndexDescriptions: []*milvuspb.IndexDescription{
+				{
+					FieldName: fieldName,
+					IndexName: fieldName + "_inv",
+					State:     commonpb.IndexState_Finished,
+				},
+				{
+					FieldName:            fieldName,
+					IndexName:            fieldName + "_sort",
+					State:                commonpb.IndexState_Failed,
+					IndexStateFailReason: "build out of memory",
+				},
+			},
+		}, nil)
+		defer descCall.Unset()
+
+		task, err := s.client.CreateIndex(ctx, NewCreateIndexOption(collectionName, fieldName, index.NewSortedIndex()))
+		s.Require().NoError(err)
+		task.interval = 10 * time.Millisecond
+
+		err = task.Await(ctx)
+		s.Error(err)
+		s.Contains(err.Error(), fieldName+"_sort")
+		s.Contains(err.Error(), "build out of memory")
+	})
+
+	s.Run("unnamed_nested_json_path_matches_base_field", func() {
+		collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+		nestedPath := "meta['a']['b']"
+
+		// Failed state on nested JSON path must surface immediately instead of hanging.
+		s.mock.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(merr.Success(), nil).Once()
+		failCall := s.mock.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(&milvuspb.DescribeIndexResponse{
+			Status: merr.Success(),
+			IndexDescriptions: []*milvuspb.IndexDescription{
+				{
+					FieldName:            "meta",
+					IndexName:            "meta_ab_idx",
+					State:                commonpb.IndexState_Failed,
+					IndexStateFailReason: "invalid json cast",
+				},
+			},
+		}, nil)
+		task, err := s.client.CreateIndex(ctx, NewCreateIndexOption(collectionName, nestedPath, index.NewInvertedIndex()))
+		s.Require().NoError(err)
+		task.interval = 10 * time.Millisecond
+		err = task.Await(ctx)
+		failCall.Unset()
+		s.Error(err)
+		s.Contains(err.Error(), "meta_ab_idx")
+		s.Contains(err.Error(), "invalid json cast")
+
+		// Finished state on nested JSON path must complete cleanly.
+		s.mock.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(merr.Success(), nil).Once()
+		okCall := s.mock.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(&milvuspb.DescribeIndexResponse{
+			Status: merr.Success(),
+			IndexDescriptions: []*milvuspb.IndexDescription{
+				{
+					FieldName: "meta",
+					IndexName: "meta_ab_idx",
+					State:     commonpb.IndexState_Finished,
+				},
+			},
+		}, nil)
+		defer okCall.Unset()
+		task, err = s.client.CreateIndex(ctx, NewCreateIndexOption(collectionName, nestedPath, index.NewInvertedIndex()))
+		s.Require().NoError(err)
+		task.interval = 10 * time.Millisecond
+		s.NoError(task.Await(ctx))
+	})
+
+	s.Run("unnamed_waits_when_no_matching_index_yet", func() {
+		collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+		fieldName := fmt.Sprintf("field_%s", s.randString(4))
+
+		visibleInMeta := atomic.NewBool(false)
+
+		s.mock.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(merr.Success(), nil).Once()
+		descCall := s.mock.EXPECT().DescribeIndex(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, dir *milvuspb.DescribeIndexRequest) (*milvuspb.DescribeIndexResponse, error) {
+			var descs []*milvuspb.IndexDescription
+			if visibleInMeta.Load() {
+				descs = []*milvuspb.IndexDescription{
+					{
+						FieldName: fieldName,
+						IndexName: fieldName,
+						State:     commonpb.IndexState_Finished,
+					},
+				}
+			}
+			return &milvuspb.DescribeIndexResponse{
+				Status:            merr.Success(),
+				IndexDescriptions: descs,
+			}, nil
+		})
+		defer descCall.Unset()
+
+		task, err := s.client.CreateIndex(ctx, NewCreateIndexOption(collectionName, fieldName, index.NewSortedIndex()))
+		s.Require().NoError(err)
+		task.interval = 10 * time.Millisecond
+
+		ch := make(chan error, 1)
+		go func() {
+			ch <- task.Await(ctx)
+		}()
+
+		select {
+		case err := <-ch:
+			s.FailNowf("Await returned early before index description appeared", "err=%v", err)
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		visibleInMeta.Store(true)
+
+		select {
+		case err := <-ch:
+			s.NoError(err)
+		case <-time.After(time.Second):
+			s.FailNow("Await did not finish once index description appeared as Finished")
+		}
+	})
+
+	s.Run("with_visible", func() {
+		collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+		fieldName := fmt.Sprintf("field_%s", s.randString(4))
+		indexName := fmt.Sprintf("idx_%s", s.randString(6))
+
+		// Default: visible key is omitted when WithVisible is not called.
+		defaultReq := NewCreateIndexOption(collectionName, fieldName, index.NewInvertedIndex()).
+			WithIndexName(indexName).
+			Request()
+		_, hasVisible := entity.KvPairsMap(defaultReq.GetExtraParams())[common.IndexVisibleKey]
+		s.False(hasVisible)
+
+		// Explicit visible=false + custom extra param preserved.
+		optFalse := NewCreateIndexOption(collectionName, fieldName, index.NewInvertedIndex()).
+			WithIndexName(indexName).
+			WithVisible(false)
+		optFalse.WithExtraParam(common.MmapEnabledKey, true)
+
+		s.mock.EXPECT().CreateIndex(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cir *milvuspb.CreateIndexRequest) (*commonpb.Status, error) {
+			s.Equal(collectionName, cir.GetCollectionName())
+			s.Equal(fieldName, cir.GetFieldName())
+			s.Equal(indexName, cir.GetIndexName())
+			params := entity.KvPairsMap(cir.GetExtraParams())
+			s.Equal("false", params[common.IndexVisibleKey])
+			s.Equal("true", params[common.MmapEnabledKey])
+			return merr.Success(), nil
+		}).Once()
+
+		_, err := s.client.CreateIndex(ctx, optFalse)
+		s.Require().NoError(err)
+
+		// Explicit visible=true.
+		reqTrue := NewCreateIndexOption(collectionName, fieldName, index.NewSortedIndex()).
+			WithIndexName(indexName).
+			WithVisible(true).
+			Request()
+		s.Equal("true", entity.KvPairsMap(reqTrue.GetExtraParams())[common.IndexVisibleKey])
+	})
 }
 
 func (s *IndexSuite) TestListIndexes() {
@@ -127,6 +355,25 @@ func (s *IndexSuite) TestListIndexes() {
 		names, err := s.client.ListIndexes(ctx, NewListIndexOption(collectionName))
 		s.NoError(err)
 		s.ElementsMatch([]string{"test_idx"}, names)
+	})
+
+	s.Run("with_nested_json_field_name", func() {
+		collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+		s.mock.EXPECT().DescribeIndex(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, dir *milvuspb.DescribeIndexRequest) (*milvuspb.DescribeIndexResponse, error) {
+			s.Equal(collectionName, dir.GetCollectionName())
+			s.Equal("dyn_b['nested']", dir.GetFieldName())
+			return &milvuspb.DescribeIndexResponse{
+				Status: merr.Success(),
+				IndexDescriptions: []*milvuspb.IndexDescription{
+					{FieldName: "dyn_b", IndexName: "idx_dyn_b_nested"},
+					{FieldName: "vec", IndexName: "idx_vec"},
+				},
+			}, nil
+		}).Once()
+
+		names, err := s.client.ListIndexes(ctx, NewListIndexOption(collectionName).WithFieldName("dyn_b['nested']"))
+		s.NoError(err)
+		s.ElementsMatch([]string{"idx_dyn_b_nested"}, names)
 	})
 
 	s.Run("failure", func() {
@@ -256,6 +503,28 @@ func (s *IndexSuite) TestAlterIndexProperties() {
 		err := s.client.AlterIndexProperties(ctx, NewAlterIndexPropertiesOption(collectionName, indexName).WithProperty(key, val))
 		s.Error(err)
 	})
+
+	s.Run("with_visible", func() {
+		collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+		indexName := fmt.Sprintf("idx_%s", s.randString(6))
+
+		for _, visible := range []bool{false, true} {
+			expected := "false"
+			if visible {
+				expected = "true"
+			}
+			s.mock.EXPECT().AlterIndex(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, air *milvuspb.AlterIndexRequest) (*commonpb.Status, error) {
+				s.Equal(collectionName, air.GetCollectionName())
+				s.Equal(indexName, air.GetIndexName())
+				params := entity.KvPairsMap(air.GetExtraParams())
+				s.Equal(expected, params[common.IndexVisibleKey])
+				return merr.Success(), nil
+			}).Once()
+
+			err := s.client.AlterIndexProperties(ctx, NewAlterIndexPropertiesOption(collectionName, indexName).WithVisible(visible))
+			s.Require().NoError(err)
+		}
+	})
 }
 
 func (s *IndexSuite) TestDropIndexProperties() {
@@ -288,6 +557,21 @@ func (s *IndexSuite) TestDropIndexProperties() {
 
 		err := s.client.DropIndexProperties(ctx, NewDropIndexPropertiesOption(collectionName, indexName, key))
 		s.Error(err)
+	})
+
+	s.Run("drop_visible", func() {
+		collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+		indexName := fmt.Sprintf("idx_%s", s.randString(6))
+
+		s.mock.EXPECT().AlterIndex(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, air *milvuspb.AlterIndexRequest) (*commonpb.Status, error) {
+			s.Equal(collectionName, air.GetCollectionName())
+			s.Equal(indexName, air.GetIndexName())
+			s.Equal([]string{common.IndexVisibleKey}, air.GetDeleteKeys())
+			return merr.Success(), nil
+		}).Once()
+
+		err := s.client.DropIndexProperties(ctx, NewDropIndexPropertiesOption(collectionName, indexName, common.IndexVisibleKey))
+		s.Require().NoError(err)
 	})
 }
 

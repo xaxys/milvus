@@ -51,7 +51,47 @@ const (
 	spOrderByFields   = `order_by_fields`
 	spTimezone        = `timezone`
 	spGroupByFields   = `group_by_fields`
+	spIndexHints      = `index_hints`
+	spIndexHintStrict = `index_hint_strict`
+	spExplain         = `explain`
+	spExplainFormat   = `explain_format`
 )
+
+type explainReceiver interface {
+	setExplainResult(*milvuspb.ExplainResult)
+}
+
+func writeExplainResult(dst *ExplainResult, pb *milvuspb.ExplainResult) {
+	if dst == nil {
+		return
+	}
+	if pb == nil {
+		*dst = ExplainResult{}
+		return
+	}
+	*dst = ExplainResult{
+		Format: ExplainFormat(pb.GetFormat()),
+		Text:   pb.GetText(),
+	}
+}
+
+func upsertKvPair(kvs []*commonpb.KeyValuePair, key, val string) []*commonpb.KeyValuePair {
+	for _, kv := range kvs {
+		if kv.GetKey() == key {
+			kv.Value = val
+			return kvs
+		}
+	}
+	return append(kvs, &commonpb.KeyValuePair{Key: key, Value: val})
+}
+
+func encodeIndexHints(indexNames []string) string {
+	if indexNames == nil {
+		indexNames = []string{}
+	}
+	bs, _ := json.Marshal(indexNames)
+	return string(bs)
+}
 
 type SearchOption interface {
 	Request() (*milvuspb.SearchRequest, error)
@@ -81,7 +121,12 @@ type searchOption struct {
 	// orderByFields sorts search hits by the given scalar fields, each spec
 	// "fieldName" or "fieldName:asc" / "fieldName:desc" (default asc).
 	// Standalone search only: order_by is not supported for hybrid search.
-	orderByFields []string
+	orderByFields    []string
+	explainLevel     ExplainLevel
+	hasExplain       bool
+	explainFormat    ExplainFormat
+	hasExplainFormat bool
+	explainOut       *ExplainResult
 }
 
 type AnnRequest struct {
@@ -100,6 +145,10 @@ type AnnRequest struct {
 	topK            int
 	offset          int
 	templateParams  map[string]any
+	indexHints      []string
+	hasIndexHints   bool
+	indexHintStrict bool
+	hasHintStrict   bool
 
 	// roundDecimal is the number of decimal places scores are rounded to.
 	// -1 (the default) disables rounding. Unlike timezone and order_by_fields,
@@ -181,6 +230,12 @@ func (r *AnnRequest) searchRequest() (*milvuspb.SearchRequest, error) {
 	}
 	if r.strictGroupSize {
 		params[spStrictGroupSize] = "true"
+	}
+	if r.hasIndexHints {
+		params[spIndexHints] = encodeIndexHints(r.indexHints)
+	}
+	if r.hasHintStrict {
+		params[spIndexHintStrict] = strconv.FormatBool(r.indexHintStrict)
 	}
 	// ann param
 	if r.annParam != nil {
@@ -420,6 +475,20 @@ func (r *AnnRequest) WithRoundDecimal(roundDecimal int) *AnnRequest {
 	return r
 }
 
+func (r *AnnRequest) WithIndexHints(indexNames ...string) *AnnRequest {
+	copied := make([]string, len(indexNames))
+	copy(copied, indexNames)
+	r.indexHints = copied
+	r.hasIndexHints = true
+	return r
+}
+
+func (r *AnnRequest) WithIndexHintStrict(strict bool) *AnnRequest {
+	r.indexHintStrict = strict
+	r.hasHintStrict = true
+	return r
+}
+
 // WithFunctionReranker adds a scoring Function to the request. On a hybrid
 // search the score is attached to this sub-request and applied to this leg on
 // the server (server support for per-sub-request FunctionScore is in flight,
@@ -498,6 +567,16 @@ func (opt *searchOption) Request() (*milvuspb.SearchRequest, error) {
 			return nil, err
 		}
 		request.SearchAggregation = searchAggregation
+	}
+	if opt.hasExplain {
+		if _, custom := opt.annRequest.searchParam[spExplain]; !custom {
+			request.SearchParams = upsertKvPair(request.SearchParams, spExplain, string(opt.explainLevel))
+		}
+	}
+	if opt.hasExplainFormat {
+		if _, custom := opt.annRequest.searchParam[spExplainFormat]; !custom {
+			request.SearchParams = upsertKvPair(request.SearchParams, spExplainFormat, string(opt.explainFormat))
+		}
 	}
 
 	return request, nil
@@ -627,6 +706,33 @@ func (opt *searchOption) WithSearchParam(key, value string) *searchOption {
 	return opt
 }
 
+func (opt *searchOption) WithIndexHints(indexNames ...string) *searchOption {
+	opt.annRequest.WithIndexHints(indexNames...)
+	return opt
+}
+
+func (opt *searchOption) WithIndexHintStrict(strict bool) *searchOption {
+	opt.annRequest.WithIndexHintStrict(strict)
+	return opt
+}
+
+func (opt *searchOption) WithExplain(level ExplainLevel, out *ExplainResult) *searchOption {
+	opt.explainLevel = level
+	opt.hasExplain = true
+	opt.explainOut = out
+	return opt
+}
+
+func (opt *searchOption) WithExplainFormat(format ExplainFormat) *searchOption {
+	opt.explainFormat = format
+	opt.hasExplainFormat = true
+	return opt
+}
+
+func (opt *searchOption) setExplainResult(pb *milvuspb.ExplainResult) {
+	writeExplainResult(opt.explainOut, pb)
+}
+
 func (opt *searchOption) WithSearchAggregation(agg *SearchAggregation) *searchOption {
 	opt.searchAggregation = agg
 	return opt
@@ -739,11 +845,20 @@ type hybridSearchOption struct {
 	useDefaultConsistency bool
 	consistencyLevel      entity.ConsistencyLevel
 
-	limit          int
-	offset         int
-	reranker       Reranker
-	functionScore  *entity.FunctionScore
-	functionChains []*functionchain.FunctionChain
+	limit            int
+	offset           int
+	reranker         Reranker
+	indexHints       []string
+	hasIndexHints    bool
+	indexHintStrict  bool
+	hasHintStrict    bool
+	explainLevel     ExplainLevel
+	hasExplain       bool
+	explainFormat    ExplainFormat
+	hasExplainFormat bool
+	explainOut       *ExplainResult
+	functionScore    *entity.FunctionScore
+	functionChains   []*functionchain.FunctionChain
 }
 
 func (opt *hybridSearchOption) WithConsistencyLevel(cl entity.ConsistencyLevel) *hybridSearchOption {
@@ -820,6 +935,37 @@ func (opt *hybridSearchOption) WithOffset(offset int) *hybridSearchOption {
 	return opt
 }
 
+func (opt *hybridSearchOption) WithIndexHints(indexNames ...string) *hybridSearchOption {
+	copied := make([]string, len(indexNames))
+	copy(copied, indexNames)
+	opt.indexHints = copied
+	opt.hasIndexHints = true
+	return opt
+}
+
+func (opt *hybridSearchOption) WithIndexHintStrict(strict bool) *hybridSearchOption {
+	opt.indexHintStrict = strict
+	opt.hasHintStrict = true
+	return opt
+}
+
+func (opt *hybridSearchOption) WithExplain(level ExplainLevel, out *ExplainResult) *hybridSearchOption {
+	opt.explainLevel = level
+	opt.hasExplain = true
+	opt.explainOut = out
+	return opt
+}
+
+func (opt *hybridSearchOption) WithExplainFormat(format ExplainFormat) *hybridSearchOption {
+	opt.explainFormat = format
+	opt.hasExplainFormat = true
+	return opt
+}
+
+func (opt *hybridSearchOption) setExplainResult(pb *milvuspb.ExplainResult) {
+	writeExplainResult(opt.explainOut, pb)
+}
+
 func (opt *hybridSearchOption) HybridRequest() (*milvuspb.HybridSearchRequest, error) {
 	chains, err := buildFunctionChains(opt.functionChains, "hybrid", opt.reranker != nil || opt.functionScore != nil)
 	if err != nil {
@@ -854,6 +1000,18 @@ func (opt *hybridSearchOption) HybridRequest() (*milvuspb.HybridSearchRequest, e
 	params = append(params, &commonpb.KeyValuePair{Key: spLimit, Value: strconv.FormatInt(int64(opt.limit), 10)})
 	if opt.offset > 0 {
 		params = append(params, &commonpb.KeyValuePair{Key: spOffset, Value: strconv.FormatInt(int64(opt.offset), 10)})
+	}
+	if opt.hasIndexHints {
+		params = append(params, &commonpb.KeyValuePair{Key: spIndexHints, Value: encodeIndexHints(opt.indexHints)})
+	}
+	if opt.hasHintStrict {
+		params = append(params, &commonpb.KeyValuePair{Key: spIndexHintStrict, Value: strconv.FormatBool(opt.indexHintStrict)})
+	}
+	if opt.hasExplain {
+		params = upsertKvPair(params, spExplain, string(opt.explainLevel))
+	}
+	if opt.hasExplainFormat {
+		params = upsertKvPair(params, spExplainFormat, string(opt.explainFormat))
 	}
 
 	r := &milvuspb.HybridSearchRequest{
@@ -910,6 +1068,7 @@ type queryOption struct {
 	ignoreGrowing              bool
 	ignoreGrowingSet           bool
 	groupByFields              []string
+	explainOut                 *ExplainResult
 }
 
 // The returned request is NOT a snapshot of slice-valued template parameters:
@@ -1010,6 +1169,43 @@ func (opt *queryOption) WithOrderByFields(fields ...string) *queryOption {
 	}
 	opt.queryParams[spOrderByFields] = strings.Join(fields, ",")
 	return opt
+}
+
+func (opt *queryOption) WithIndexHints(indexNames ...string) *queryOption {
+	if opt.queryParams == nil {
+		opt.queryParams = make(map[string]string)
+	}
+	opt.queryParams[spIndexHints] = encodeIndexHints(indexNames)
+	return opt
+}
+
+func (opt *queryOption) WithIndexHintStrict(strict bool) *queryOption {
+	if opt.queryParams == nil {
+		opt.queryParams = make(map[string]string)
+	}
+	opt.queryParams[spIndexHintStrict] = strconv.FormatBool(strict)
+	return opt
+}
+
+func (opt *queryOption) WithExplain(level ExplainLevel, out *ExplainResult) *queryOption {
+	if opt.queryParams == nil {
+		opt.queryParams = make(map[string]string)
+	}
+	opt.queryParams[spExplain] = string(level)
+	opt.explainOut = out
+	return opt
+}
+
+func (opt *queryOption) WithExplainFormat(format ExplainFormat) *queryOption {
+	if opt.queryParams == nil {
+		opt.queryParams = make(map[string]string)
+	}
+	opt.queryParams[spExplainFormat] = string(format)
+	return opt
+}
+
+func (opt *queryOption) setExplainResult(pb *milvuspb.ExplainResult) {
+	writeExplainResult(opt.explainOut, pb)
 }
 
 func (opt *queryOption) WithOutputFields(fieldNames ...string) *queryOption {

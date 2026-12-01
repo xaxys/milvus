@@ -18,8 +18,11 @@ package milvusclient
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/client/v3/common"
 	"github.com/milvus-io/milvus/client/v3/entity"
 	"github.com/milvus-io/milvus/client/v3/index"
 )
@@ -61,6 +64,14 @@ func (opt *createIndexOption) WithIndexName(indexName string) *createIndexOption
 	return opt
 }
 
+func (opt *createIndexOption) WithVisible(visible bool) *createIndexOption {
+	if opt.extraParams == nil {
+		opt.extraParams = make(map[string]any)
+	}
+	opt.extraParams[common.IndexVisibleKey] = strconv.FormatBool(visible)
+	return opt
+}
+
 func NewCreateIndexOption(collectionName string, fieldName string, index index.Index) *createIndexOption {
 	return &createIndexOption{
 		collectionName: collectionName,
@@ -87,8 +98,21 @@ func (opt *listIndexOption) WithFieldName(fieldName string) *listIndexOption {
 	return opt
 }
 
+func matchesIndexFieldName(filterField, descField string) bool {
+	if filterField == "" || descField == filterField {
+		return true
+	}
+	// For nested JSON/dynamic paths (e.g. "dyn_b['nested']" or "meta['a']['b']"),
+	// DescribeIndex reports only the top-level field or dynamic key in FieldName;
+	// match that base name so server-filtered JSON path indexes are not discarded.
+	if baseField, _, ok := strings.Cut(filterField, "["); ok && baseField != "" {
+		return descField == baseField
+	}
+	return false
+}
+
 func (opt *listIndexOption) Matches(idxDef *milvuspb.IndexDescription) bool {
-	return opt.fieldName == "" || idxDef.GetFieldName() == opt.fieldName
+	return matchesIndexFieldName(opt.fieldName, idxDef.GetFieldName())
 }
 
 func (opt *listIndexOption) Request() *milvuspb.DescribeIndexRequest {
@@ -171,6 +195,14 @@ func (opt *alterIndexPropertiesOption) Request() *milvuspb.AlterIndexRequest {
 
 func (opt *alterIndexPropertiesOption) WithProperty(key string, value any) *alterIndexPropertiesOption {
 	opt.properties[key] = fmt.Sprintf("%v", value)
+	return opt
+}
+
+func (opt *alterIndexPropertiesOption) WithVisible(visible bool) *alterIndexPropertiesOption {
+	if opt.properties == nil {
+		opt.properties = make(map[string]string)
+	}
+	opt.properties[common.IndexVisibleKey] = strconv.FormatBool(visible)
 	return opt
 }
 
