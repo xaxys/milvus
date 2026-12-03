@@ -18,6 +18,7 @@
 #include <utility>
 
 #include "Executor.h"
+#include "common/SigprofGuard.h"
 #include "folly/executors/CPUThreadPoolExecutor.h"
 #include "folly/executors/FunctionScheduler.h"
 #include "folly/executors/thread_factory/NamedThreadFactory.h"
@@ -73,7 +74,7 @@ getSearchFanoutCPUExecutor() {
                         decltype(drain_and_delete)>
             executor(new folly::CPUThreadPoolExecutor(
                          std::pair<size_t, size_t>{threads, 1},
-                         std::make_shared<folly::NamedThreadFactory>(
+                         milvus::MakeSigprofBlockedThreadFactory(
                              "SRCH_FAN_POOL")),
                      drain_and_delete);
         executor->setThreadDeathTimeout(std::chrono::seconds(2));
@@ -126,7 +127,7 @@ getSearchCPUExecutor() {
     static folly::CPUThreadPoolExecutor executor(
         thread_num,
         folly::CPUThreadPoolExecutor::makeDefaultPriorityQueue(kNumPriority),
-        std::make_shared<folly::NamedThreadFactory>("MILVUS_SEARCH_"));
+        milvus::MakeSigprofBlockedThreadFactory("MILVUS_SEARCH_"));
     return &executor;
 }
 
@@ -136,7 +137,7 @@ getLoadCPUExecutor() {
     static folly::CPUThreadPoolExecutor executor(
         thread_num,
         folly::CPUThreadPoolExecutor::makeDefaultPriorityQueue(kNumPriority),
-        std::make_shared<folly::NamedThreadFactory>("MILVUS_LOAD_"));
+        milvus::MakeSigprofBlockedThreadFactory("MILVUS_LOAD_"));
     return &executor;
 }
 
@@ -147,7 +148,7 @@ getJsonStatsBuildExecutor() {
         std::pair<size_t, size_t>{max_thread_num, kJsonStatsBuildMinThreads},
         folly::CPUThreadPoolExecutor::makeDefaultPriorityQueue(
             kJsonStatsBuildNumPriority),
-        std::make_shared<folly::NamedThreadFactory>(
+        milvus::MakeSigprofBlockedThreadFactory(
             "MILVUS_JSON_STATS_BUILD_"));
     return &executor;
 }

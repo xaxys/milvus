@@ -23,6 +23,7 @@
 
 #include "PluginInterface.h"
 #include "common/EasyAssert.h"
+#include "common/SigprofGuard.h"
 #include "common/init_c.h"
 #include "monitor/scope_metric.h"
 #include "storage/FileWriter.h"
@@ -74,6 +75,9 @@ InitLocalChunkManagerSingleton(const char* c_path) {
 CStatus
 InitRemoteChunkManagerSingleton(CStorageConfig c_storage_config) {
     try {
+        // The chunk manager builds its S3 client, and with it the SDK worker
+        // threads, on this thread. Keep Go's profiling signal off them.
+        milvus::ScopedSigprofBlock sigprof_block;
         // Preserve the ChunkManager filesystem's custom multipart setting.
         c_storage_config.use_custom_part_upload = true;
         milvus::storage::RemoteChunkManagerSingleton::GetInstance().Init(
@@ -87,6 +91,7 @@ InitRemoteChunkManagerSingleton(CStorageConfig c_storage_config) {
 CStatus
 InitS3CrtQueueSizes(uint32_t crt_queue_sizes) {
     try {
+        milvus::ScopedSigprofBlock sigprof_block;
         milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
             .SetS3CrtQueueSizes(crt_queue_sizes);
         return milvus::SuccessCStatus();
@@ -180,6 +185,11 @@ InitStorageRuntime(const int cpu_threads, const int io_threads) {
                 milvus::ConfigInvalid,
                 "storage runtime thread counts must be positive");
         }
+        // Arrow's global CPU/IO pools and the storage runtime workers are
+        // created here and inherit this thread's signal mask. Building them with
+        // SIGPROF blocked keeps Go's CPU profiler off native threads, whose
+        // stacks the Go runtime cannot always unwind (common/SigprofGuard.h).
+        milvus::ScopedSigprofBlock sigprof_block;
         const auto status = milvus_storage::ConfigureStorageRuntime(
             static_cast<uint32_t>(cpu_threads),
             static_cast<uint32_t>(io_threads));
@@ -257,6 +267,9 @@ InitLoonReaderThreadPool(int32_t num_threads) {
         if (num_threads == 0) {
             return milvus::SuccessCStatus();
         }
+        // The loon reader pool serves column group reads on native threads.
+        // Build it with SIGPROF blocked so those workers are never sampled.
+        milvus::ScopedSigprofBlock sigprof_block;
         milvus_storage::ThreadPoolHolder::WithSingleton(num_threads);
         return milvus::SuccessCStatus();
     } catch (std::exception& e) {

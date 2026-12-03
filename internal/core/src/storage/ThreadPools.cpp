@@ -24,6 +24,7 @@
 #include <mutex>
 #include <utility>
 
+#include "common/SigprofGuard.h"
 #include "glog/logging.h"
 #include "log/Log.h"
 #include "monitor/Monitor.h"
@@ -238,7 +239,7 @@ ThreadPools::GetExecutor(milvus::ThreadPoolPriority priority) {
         << " and max worker num:" << max_threads;
     const auto threads =
         std::pair<size_t, size_t>{static_cast<size_t>(max_threads), 1};
-    auto factory = std::make_shared<folly::NamedThreadFactory>(name);
+    auto factory = MakeSigprofBlockedThreadFactory(name);
     ExecutorPtr pool(
         priority == MIDDLE
             ? storage::MakeLoadPriorityExecutor(threads, factory, 1).release()

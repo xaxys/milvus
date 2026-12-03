@@ -17,6 +17,8 @@
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/executors/thread_factory/NamedThreadFactory.h>
 
+#include "common/SigprofGuard.h"
+
 namespace milvus {
 namespace detail {
 
@@ -26,7 +28,7 @@ PrefetchThreadPool() {
         std::make_shared<folly::CPUThreadPoolExecutor>(
             1,
             folly::CPUThreadPoolExecutor::makeDefaultPriorityQueue(1),
-            std::make_shared<folly::NamedThreadFactory>("MILVUS_PREFETCH_"));
+            MakeSigprofBlockedThreadFactory("MILVUS_PREFETCH_"));
     return pool;
 }
 
