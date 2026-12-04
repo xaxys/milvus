@@ -49,7 +49,17 @@ const (
 	spGroupSize       = `group_size`
 	spStrictGroupSize = `strict_group_size`
 	spOrderByFields   = `order_by_fields`
+	spIndexHints      = `index_hints`
+	spIndexHintStrict = `index_hint_strict`
 )
+
+func encodeIndexHints(indexNames []string) string {
+	if indexNames == nil {
+		indexNames = []string{}
+	}
+	bs, _ := json.Marshal(indexNames)
+	return string(bs)
+}
 
 type SearchOption interface {
 	Request() (*milvuspb.SearchRequest, error)
@@ -86,6 +96,10 @@ type AnnRequest struct {
 	topK            int
 	offset          int
 	templateParams  map[string]any
+	indexHints      []string
+	hasIndexHints   bool
+	indexHintStrict bool
+	hasHintStrict   bool
 
 	functionScore  *entity.FunctionScore
 	functionChains []*functionchain.FunctionChain
@@ -159,6 +173,12 @@ func (r *AnnRequest) searchRequest() (*milvuspb.SearchRequest, error) {
 	}
 	if r.strictGroupSize {
 		params[spStrictGroupSize] = "true"
+	}
+	if r.hasIndexHints {
+		params[spIndexHints] = encodeIndexHints(r.indexHints)
+	}
+	if r.hasHintStrict {
+		params[spIndexHintStrict] = strconv.FormatBool(r.indexHintStrict)
 	}
 	// ann param
 	if r.annParam != nil {
@@ -380,6 +400,20 @@ func (r *AnnRequest) WithIgnoreGrowing(ignoreGrowing bool) *AnnRequest {
 	return r
 }
 
+func (r *AnnRequest) WithIndexHints(indexNames ...string) *AnnRequest {
+	copied := make([]string, len(indexNames))
+	copy(copied, indexNames)
+	r.indexHints = copied
+	r.hasIndexHints = true
+	return r
+}
+
+func (r *AnnRequest) WithIndexHintStrict(strict bool) *AnnRequest {
+	r.indexHintStrict = strict
+	r.hasHintStrict = true
+	return r
+}
+
 // WithFunctionReranker adds a scoring Function to the request. On a hybrid
 // search the score is attached to this sub-request and applied to this leg on
 // the server (server support for per-sub-request FunctionScore is in flight,
@@ -541,6 +575,16 @@ func (opt *searchOption) WithSearchParam(key, value string) *searchOption {
 	return opt
 }
 
+func (opt *searchOption) WithIndexHints(indexNames ...string) *searchOption {
+	opt.annRequest.WithIndexHints(indexNames...)
+	return opt
+}
+
+func (opt *searchOption) WithIndexHintStrict(strict bool) *searchOption {
+	opt.annRequest.WithIndexHintStrict(strict)
+	return opt
+}
+
 func (opt *searchOption) WithSearchAggregation(agg *SearchAggregation) *searchOption {
 	opt.searchAggregation = agg
 	return opt
@@ -653,11 +697,15 @@ type hybridSearchOption struct {
 	useDefaultConsistency bool
 	consistencyLevel      entity.ConsistencyLevel
 
-	limit          int
-	offset         int
-	reranker       Reranker
-	functionScore  *entity.FunctionScore
-	functionChains []*functionchain.FunctionChain
+	limit           int
+	offset          int
+	reranker        Reranker
+	indexHints      []string
+	hasIndexHints   bool
+	indexHintStrict bool
+	hasHintStrict   bool
+	functionScore   *entity.FunctionScore
+	functionChains  []*functionchain.FunctionChain
 }
 
 func (opt *hybridSearchOption) WithConsistencyLevel(cl entity.ConsistencyLevel) *hybridSearchOption {
@@ -731,6 +779,20 @@ func (opt *hybridSearchOption) WithOffset(offset int) *hybridSearchOption {
 	return opt
 }
 
+func (opt *hybridSearchOption) WithIndexHints(indexNames ...string) *hybridSearchOption {
+	copied := make([]string, len(indexNames))
+	copy(copied, indexNames)
+	opt.indexHints = copied
+	opt.hasIndexHints = true
+	return opt
+}
+
+func (opt *hybridSearchOption) WithIndexHintStrict(strict bool) *hybridSearchOption {
+	opt.indexHintStrict = strict
+	opt.hasHintStrict = true
+	return opt
+}
+
 func (opt *hybridSearchOption) HybridRequest() (*milvuspb.HybridSearchRequest, error) {
 	chains, err := buildFunctionChains(opt.functionChains, "hybrid", opt.reranker != nil || opt.functionScore != nil)
 	if err != nil {
@@ -765,6 +827,12 @@ func (opt *hybridSearchOption) HybridRequest() (*milvuspb.HybridSearchRequest, e
 	params = append(params, &commonpb.KeyValuePair{Key: spLimit, Value: strconv.FormatInt(int64(opt.limit), 10)})
 	if opt.offset > 0 {
 		params = append(params, &commonpb.KeyValuePair{Key: spOffset, Value: strconv.FormatInt(int64(opt.offset), 10)})
+	}
+	if opt.hasIndexHints {
+		params = append(params, &commonpb.KeyValuePair{Key: spIndexHints, Value: encodeIndexHints(opt.indexHints)})
+	}
+	if opt.hasHintStrict {
+		params = append(params, &commonpb.KeyValuePair{Key: spIndexHintStrict, Value: strconv.FormatBool(opt.indexHintStrict)})
 	}
 
 	r := &milvuspb.HybridSearchRequest{
@@ -898,6 +966,22 @@ func (opt *queryOption) WithOrderByFields(fields ...string) *queryOption {
 		opt.queryParams = make(map[string]string)
 	}
 	opt.queryParams[spOrderByFields] = strings.Join(fields, ",")
+	return opt
+}
+
+func (opt *queryOption) WithIndexHints(indexNames ...string) *queryOption {
+	if opt.queryParams == nil {
+		opt.queryParams = make(map[string]string)
+	}
+	opt.queryParams[spIndexHints] = encodeIndexHints(indexNames)
+	return opt
+}
+
+func (opt *queryOption) WithIndexHintStrict(strict bool) *queryOption {
+	if opt.queryParams == nil {
+		opt.queryParams = make(map[string]string)
+	}
+	opt.queryParams[spIndexHintStrict] = strconv.FormatBool(strict)
 	return opt
 }
 

@@ -56,17 +56,21 @@ func (t *CreateIndexTask) Await(ctx context.Context) error {
 					return err
 				}
 
+				matched := 0
+				allFinished := true
 				for _, info := range resp.GetIndexDescriptions() {
-					if (t.indexName == "" && info.GetFieldName() == t.fieldName) || t.indexName == info.GetIndexName() {
+					if (t.indexName == "" && info.GetFieldName() == t.fieldName) || (t.indexName != "" && t.indexName == info.GetIndexName()) {
+						matched++
 						switch info.GetState() {
-						case commonpb.IndexState_Finished:
-							finished = true
-							return nil
 						case commonpb.IndexState_Failed:
 							return fmt.Errorf("create index failed, reason: %s", info.GetIndexStateFailReason())
+						case commonpb.IndexState_Finished:
+						default:
+							allFinished = false
 						}
 					}
 				}
+				finished = matched > 0 && allFinished
 				return nil
 			})
 			if err != nil {
