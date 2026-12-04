@@ -128,14 +128,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplArrayForIndex<proto::plan::Array>(
 
 void
 PhyUnaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
-    auto input = context.get_offset_input();
-    // Lazy offset readers must bind their mode before selecting an index.
-    // A prefetch worker may read this plain bool, so join it before writing.
-    if (input != nullptr && !prefetch_future_.has_value()) {
-        SetHasOffsetInput(true);
-    }
-    WaitPrefetch();
-    SetHasOffsetInput(input != nullptr);
+    auto eval_guard = PrepareLeafEval(context);
     tracer::AutoSpan span(
         "PhyUnaryRangeFilterExpr::Eval", tracer::GetRootSpan(), true);
     span.SetAttribute("data_type", static_cast<int>(expr_->column_.data_type_));
@@ -735,6 +728,7 @@ PhyUnaryRangeFilterExpr::ExecArrayEqualForIndex(EvalCtx& context,
         if (candidate_rows.count() == 0) {
             return res;
         }
+        RecordRawScan(static_cast<int64_t>(candidate_rows.count()));
         // Candidate order is immaterial to the result bitmap. Visiting
         // rows in order lets Raw Take reuse one pin per touched Cell.
         std::vector<int64_t> offsets;
@@ -1158,6 +1152,8 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
         TargetBitmapView valid_res_view(*cached_index_chunk_valid_res_);
 
         // process shredding data
+        int64_t shredded_scanned = 0;
+        int64_t shared_scanned = 0;
         const auto& numeric_bound = expr_->val_;
         auto try_execute = [&](milvus::index::JSONType json_type,
                                auto GetType,
@@ -1194,22 +1190,27 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
                                      JsonNumberMatchesOp(*comparison, op_type);
                         }
                     };
-                    index->ExecutorForShreddingData<ColType>(op_ctx_,
-                                                             target_field,
-                                                             executor,
-                                                             nullptr,
-                                                             target_res_view,
-                                                             target_valid_view);
+                    const auto scanned =
+                        index->ExecutorForShreddingData<ColType>(
+                            op_ctx_,
+                            target_field,
+                            executor,
+                            nullptr,
+                            target_res_view,
+                            target_valid_view);
+                    shredded_scanned = std::max(shredded_scanned, scanned);
                 } else {
                     ShreddingExecutor<ColType, ValType> executor(
                         op_type, pointer, val);
-                    index->ExecutorForShreddingData<ColType>(
-                        op_ctx_,
-                        target_field,
-                        std::move(executor),
-                        nullptr,
-                        target_res_view,
-                        target_valid_view);
+                    const auto scanned =
+                        index->ExecutorForShreddingData<ColType>(
+                            op_ctx_,
+                            target_field,
+                            std::move(executor),
+                            nullptr,
+                            target_res_view,
+                            target_valid_view);
+                    shredded_scanned = std::max(shredded_scanned, scanned);
                 }
                 res_view.inplace_or_with_count(target_res_view, active_count_);
                 valid_res_view.inplace_or_with_count(target_valid_view,
@@ -1259,13 +1260,15 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
                     TargetBitmap target_valid(active_count_, true);
                     TargetBitmapView target_valid_view(target_valid);
                     ShreddingArrayBsonExecutor executor(op_type, pointer, val);
-                    index->ExecutorForShreddingData<std::string_view>(
-                        op_ctx_,
-                        target_field,
-                        executor,
-                        nullptr,
-                        target_res_view,
-                        target_valid_view);
+                    const auto scanned =
+                        index->ExecutorForShreddingData<std::string_view>(
+                            op_ctx_,
+                            target_field,
+                            executor,
+                            nullptr,
+                            target_res_view,
+                            target_valid_view);
+                    shredded_scanned = std::max(shredded_scanned, scanned);
                     res_view.inplace_or_with_count(target_res_view,
                                                    active_count_);
                     valid_res_view.inplace_or_with_count(target_valid_view,
@@ -1423,7 +1426,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
                 "unary_json_stats_shared_data",
                 [this](double us) { json_stats_shared_latency_us_ += us; });
 
-            index->ExecuteForSharedData(
+            shared_scanned = index->ExecuteForSharedData(
                 op_ctx_, bson_index_, pointer, shared_executor);
         }
 
@@ -1432,6 +1435,8 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
             cached_index_chunk_res_->flip();
         }
         res_view.inplace_and(valid_res_view, active_count_);
+        RecordRawScan(std::min<int64_t>(active_count_,
+                                        shredded_scanned + shared_scanned));
         cached_index_chunk_id_ = 0;
         CachePut(CacheElapsedUs(cache_compute_start));
     }
@@ -1646,6 +1651,12 @@ PhyUnaryRangeFilterExpr::PreCheckOverflow(int64_t batch_size,
         if (milvus::query::out_of_range<T>(val)) {
             auto make_overflow_result =
                 [this, input, batch_size](bool match_value) -> ColumnVectorPtr {
+                const bool col_nullable = expr_->column_.element_level_
+                                              ? is_element_nullable_
+                                              : is_nullable_;
+                if (!col_nullable) {
+                    SetConstantOutcome(match_value);
+                }
                 TargetBitmap valid;
                 if (expr_->column_.element_level_) {
                     // A null row has no elements; a null element stays
@@ -2105,6 +2116,34 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
     // shredded-column scan.
     auto req = GetIndexRequirement();
     if (!req.has_value()) {
+        auto data_type = expr_->column_.data_type_;
+        if (expr_->column_.element_level_) {
+            data_type = expr_->column_.element_type_;
+        }
+        if (data_type == DataType::JSON &&
+            expr_->val_.val_case() ==
+                proto::plan::GenericValue::ValCase::kInt64Val &&
+            !IsInt64SafeForJsonDoubleIndex(expr_->val_.int64_val())) {
+            if (HasIndexForThisPath()) {
+                decline_reason_ = DeclineReason::kFlatJsonRequired;
+            }
+        } else if (data_type == DataType::ARRAY) {
+            if (is_native_list_array_ || !has_data_rows_at_init_) {
+                decline_reason_ = DeclineReason::kIndexUnusable;
+            } else if (expr_->op_type_ != proto::plan::OpType::Equal &&
+                       expr_->op_type_ != proto::plan::OpType::NotEqual) {
+                decline_reason_ = DeclineReason::kCapabilityMismatch;
+            } else if (expr_->val_.val_case() !=
+                       proto::plan::GenericValue::ValCase::kArrayVal) {
+                decline_reason_ = DeclineReason::kValueTypeMismatch;
+            } else if (expr_->val_.array_val().array_size() == 0) {
+                decline_reason_ = DeclineReason::kLiteralNotSupported;
+            } else {
+                decline_reason_ = DeclineReason::kValueTypeMismatch;
+            }
+        } else {
+            decline_reason_ = DeclineReason::kLiteralNotSupported;
+        }
         exec_path_ =
             use_pk_fallback ? ExprExecPath::PkIndex : ExprExecPath::RawData;
         return;
@@ -2117,15 +2156,27 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
 
     SelectAndCreateIndexReader(*req, [&]() {
         if (ngram_reader_ != nullptr) {
-            return (!selected_index_entry_.has_value() ||
-                    selected_index_entry_->params.ngram.min_gram == 0)
-                       ? ngram_reader_->CanHandle(req->pattern, req->pattern_op)
-                       : true;
+            const bool can =
+                (!selected_index_entry_.has_value() ||
+                 selected_index_entry_->params.ngram.min_gram == 0)
+                    ? ngram_reader_->CanHandle(req->pattern, req->pattern_op)
+                    : true;
+            if (!can) {
+                decline_reason_ = DeclineReason::kLiteralNotSupported;
+            }
+            return can;
         }
         if (req->has_pattern) {
-            return pattern_reader_ != nullptr &&
-                   pattern_reader_->ShouldUseForOp(req->pattern_op,
-                                                   req->pattern);
+            if (pattern_reader_ == nullptr) {
+                decline_reason_ = DeclineReason::kCapabilityMismatch;
+                return false;
+            }
+            const bool can =
+                pattern_reader_->ShouldUseForOp(req->pattern_op, req->pattern);
+            if (!can) {
+                decline_reason_ = DeclineReason::kLiteralNotSupported;
+            }
+            return can;
         }
         return true;
     });
@@ -2250,6 +2301,9 @@ PhyUnaryRangeFilterExpr::ExecTextMatch() {
             &flight_options);
         cached_match_res_ = cached.result;
         cached_index_chunk_valid_res_ = cached.valid;
+        if (cached.from_cache) {
+            served_from_cache_ = true;
+        }
     }
 
     // GetOrCompute returns a private pair. A hit's two aliasing pointers share

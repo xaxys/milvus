@@ -222,7 +222,7 @@ class PhyMembershipFilterExpr : public SegmentExpr {
         if (SelectAndCreateIndexReader(req)) {
             return;
         }
-        ClearSelectedIndex();
+        ClearSelectedIndex(DeclineReason::kCapabilityMismatch);
         // No usable index: keep RawData (either raw field data is present, or
         // ExecVisitorImpl detects missing raw data and throws a clear
         // SegcoreError instead of asserting).

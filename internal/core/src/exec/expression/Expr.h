@@ -39,6 +39,7 @@
 #include "common/OpContext.h"
 #include "common/Types.h"
 #include "exec/expression/EvalCtx.h"
+#include "exec/ExecutionExplainRecorder.h"
 #include "exec/expression/IndexPathSelection.h"
 #include "exec/expression/ValueLookupSource.h"
 #include "exec/expression/ExprCacheHelper.h"
@@ -383,6 +384,31 @@ ApplyValidMaskForCandidates(ValidityView validity,
     }
 }
 
+inline int64_t
+CountExplainBitmapMatches(ColumnVector* col, const TargetBitmapView& mask) {
+    if (col == nullptr || col->size() == 0) {
+        return 0;
+    }
+    const auto size = col->size();
+    TargetBitmapView raw_view(col->GetRawData(), size);
+    const bool has_valid = col->GetValidRawData() != nullptr;
+    TargetBitmapView valid_view(col->GetValidRawData(), has_valid ? size : 0);
+    const bool need_valid = has_valid && !valid_view.all();
+    if (mask.empty() && !need_valid) {
+        return static_cast<int64_t>(raw_view.count());
+    }
+    TargetBitmap tmp;
+    tmp.append(raw_view, 0, size);
+    if (need_valid) {
+        tmp.inplace_and(valid_view, size);
+    }
+    if (!mask.empty()) {
+        const auto common = std::min(tmp.size(), mask.size());
+        return static_cast<int64_t>(tmp.inplace_and_with_count(mask, common));
+    }
+    return static_cast<int64_t>(tmp.count());
+}
+
 class Expr : public std::enable_shared_from_this<Expr> {
  public:
     Expr(DataType type,
@@ -400,6 +426,29 @@ class Expr : public std::enable_shared_from_this<Expr> {
     const DataType&
     type() const {
         return type_;
+    }
+
+    // Request-unique id of the logical expression node this was compiled from;
+    // zero for nodes the proxy did not tag. Read by the explain recorder.
+    int64_t
+    expr_id() const {
+        return expr_id_;
+    }
+
+    void
+    SetExprId(int64_t expr_id) {
+        expr_id_ = expr_id;
+        RefreshExplainSlot();
+    }
+
+    ExecutionExplainRecorder*
+    explain_recorder() const {
+        return explain_;
+    }
+
+    ExecutionExplainRecorder::LeafSlot*
+    explain_slot() const {
+        return explain_slot_;
     }
 
     std::string
@@ -492,6 +541,20 @@ class Expr : public std::enable_shared_from_this<Expr> {
     // mark and propagate it to their inputs; everywhere else (in particular
     // NOT, where FALSE and UNKNOWN produce different results) the default
     // no-op stops the propagation.
+    // Optional execution-explain sink, set once after construction for the leaves
+    // that can record decisions.
+    virtual void
+    SetExplainRecorder(ExecutionExplainRecorder* explain) {
+        explain_ = explain;
+        RefreshExplainSlot();
+    }
+
+    void
+    SetOperatorExplain(std::weak_ptr<ExecutionExplainRecorder> op_explain) {
+        op_explain_ = std::move(op_explain);
+        RefreshExplainSlot();
+    }
+
     virtual void
     MarkNullRejecting() {
     }
@@ -601,11 +664,22 @@ class Expr : public std::enable_shared_from_this<Expr> {
     void
     JoinPrefetch(std::optional<folly::Future<folly::Unit>>& pending);
 
+    void
+    RefreshExplainSlot() {
+        explain_slot_ = (expr_id_ != 0 && explain_ != nullptr)
+                            ? explain_->EnsureLeafSlot(expr_id_)
+                            : nullptr;
+    }
+
     mutable double prefetch_wait_us_{0};
     DataType type_;
     std::vector<std::shared_ptr<Expr>> inputs_;
     std::string name_;
     milvus::OpContext* op_ctx_;
+    int64_t expr_id_{0};
+    ExecutionExplainRecorder* explain_{nullptr};
+    ExecutionExplainRecorder::LeafSlot* explain_slot_{nullptr};
+    std::weak_ptr<ExecutionExplainRecorder> op_explain_;
 
     // whether we have offset input and do expr filtering on these data
     // default is false which means we will do expr filtering on the total segment data
@@ -635,7 +709,8 @@ class SegmentExpr : public Expr {
                 int32_t consistency_level,
                 bool allow_any_json_cast_type = false,
                 bool is_json_contains = false,
-                const query::PlanOptions& plan_options = {})
+                const query::PlanOptions& plan_options = {},
+                ExecutionExplainRecorder* explain = nullptr)
         : Expr(DataType::BOOL, std::move(input), name, op_ctx),
           segment_(const_cast<segcore::SegmentInternalInterface*>(segment)),
           field_id_(field_id),
@@ -647,6 +722,8 @@ class SegmentExpr : public Expr {
           consistency_level_(consistency_level),
           is_json_contains_(is_json_contains),
           expr_use_json_stats_(plan_options.expr_use_json_stats) {
+        explain_ = explain;
+        RefreshExplainSlot();
         AssertInfo(
             batch_size_ > 0,
             fmt::format("expr batch size should greater than zero, but now: {}",
@@ -740,6 +817,11 @@ class SegmentExpr : public Expr {
         return feature_recorder_;
     }
 
+    FieldId
+    field_id() const {
+        return field_id_;
+    }
+
     // The TTL filter the compiler adds on its own and the namespace
     // predicate the plan parser merges in (MergeExprWithNamespace) are not
     // user filters, so an expression on either field records nothing.
@@ -750,13 +832,12 @@ class SegmentExpr : public Expr {
             feature_recorder_ = nullptr;
             return;
         }
-        auto ttl_field = schema.get_ttl_field_id();
-        auto namespace_field = schema.get_namespace_field_id();
-        const bool internal =
-            (ttl_field.has_value() && ttl_field.value() == field_id_) ||
-            (namespace_field.has_value() &&
-             namespace_field.value() == field_id_);
-        feature_recorder_ = internal ? nullptr : recorder;
+        const bool internal_field =
+            (schema.get_ttl_field_id().has_value() &&
+             *schema.get_ttl_field_id() == field_id_) ||
+            (schema.get_namespace_field_id().has_value() &&
+             *schema.get_namespace_field_id() == field_id_);
+        feature_recorder_ = internal_field ? nullptr : recorder;
     }
 
     void
@@ -1064,6 +1145,7 @@ class SegmentExpr : public Expr {
         if (!cached.result) {
             return false;
         }
+        served_from_cache_ = true;
         cached_index_chunk_res_ = std::move(cached.result);
         cached_index_chunk_valid_res_ = std::move(cached.valid);
         cached_index_chunk_id_ = 0;
@@ -1601,6 +1683,7 @@ class SegmentExpr : public Expr {
                 res,
                 valid_res,
                 values...);
+            RecordRawScan(owned.size);
             return owned.size;
         }
 
@@ -1610,6 +1693,7 @@ class SegmentExpr : public Expr {
                    items.Size(),
                    input_view.size);
         const T invalid_value{};
+        int64_t read_rows = 0;
         for (int64_t logical_pos = 0;
              logical_pos < static_cast<int64_t>(input->size());
              ++logical_pos) {
@@ -1646,6 +1730,7 @@ class SegmentExpr : public Expr {
                     values...);
                 continue;
             }
+            ++read_rows;
             if (!valid) {
                 const auto validity = ValidityView::FromExpanded(&valid);
                 // Match the regular Scan/Chunk path: the evaluator sees an
@@ -1676,6 +1761,7 @@ class SegmentExpr : public Expr {
                 valid_res + logical_pos,
                 values...);
         }
+        RecordRawScan(read_rows);
         return input->size();
     }
 
@@ -1824,6 +1910,7 @@ class SegmentExpr : public Expr {
 
         const auto expected_rows = GetNextBatchSize();
         int64_t processed_elems = 0;
+        int64_t read_elems = 0;
         ElementValueBuffer<ElementType> value_buffer;
         FixedVector<bool> valid_buffer;
         const bool use_skip = CanSkipElements(skip_func);
@@ -1916,9 +2003,11 @@ class SegmentExpr : public Expr {
                 if (batch.data_skipped) {
                     skip_to(position);
                 } else {
+                    const auto before = processed_elems;
                     emit_rows(batch.values.template data_as<Row>(),
                               batch.validity,
                               batch.size);
+                    read_elems += processed_elems - before;
                     check_progress(position);
                 }
             }
@@ -1938,6 +2027,7 @@ class SegmentExpr : public Expr {
             consume.template operator()<ArrayView>();
         }
         AdvanceDataCursor(expected_rows);
+        RecordRawScan(read_elems);
         return processed_elems;
     }
 
@@ -2085,6 +2175,7 @@ class SegmentExpr : public Expr {
         // that is not the expected consecutive one simply starts a fresh
         // run), so correctness never depends on the input being sorted.
         size_t processed_size = 0;
+        int64_t read_elems = 0;
         size_t i = 0;
 
         // Reuse these buffers to avoid repeated heap allocations. The first
@@ -2143,6 +2234,7 @@ class SegmentExpr : public Expr {
                         valid_res + processed_size,
                         values...);
                     processed_size += static_cast<size_t>(size);
+                    read_elems += size;
                 });
         };
         // Logical element runs stay in input order. Column owns physical
@@ -2220,6 +2312,7 @@ class SegmentExpr : public Expr {
         } else {
             consume.template operator()<ArrayView>();
         }
+        RecordRawScan(read_elems);
         return processed_size;
     }
 
@@ -2303,6 +2396,10 @@ class SegmentExpr : public Expr {
             }
         };
 
+        // Rows this call actually read from the column; skip-index batches are
+        // advanced without data and are not part of it.
+        int64_t read_rows = 0;
+
         const auto advance_without_data = [&](int64_t row, int64_t size) {
             AssertInfo(size > 0,
                        "invalid data-free scan batch at row {} with size {}",
@@ -2349,6 +2446,7 @@ class SegmentExpr : public Expr {
                            "data scan batch [{}, {}) has no values",
                            batch.row_id_start,
                            batch.row_id_start + batch.size);
+                read_rows += batch.size;
                 evaluate_batch(batch.values.data_as<T>(),
                                batch.validity,
                                batch.row_id_start,
@@ -2358,6 +2456,7 @@ class SegmentExpr : public Expr {
         }
 
         AdvanceDataCursor(real_batch_size);
+        RecordRawScan(read_rows);
         return real_batch_size;
     }
 
@@ -2396,6 +2495,13 @@ class SegmentExpr : public Expr {
             func, skip_func, res, valid_res, &candidate_mask, values...);
     }
 
+    // Records rows this leaf read from the raw column, after the fact: a leaf
+    // that a conjunction skipped never reaches here, and a chunk whose data was
+    // skipped by the SkipIndex is not counted as read.
+    void
+    RecordRawScan(int64_t rows) {
+        ExecutionExplainRecorder::AddSlotRawScan(explain_slot_, rows);
+    }
     // Specialized method for ngram post-filter: processes data in a specific range
     // - Starts from segment_offset (global offset across all chunks)
     // - Processes exactly 'size' rows
@@ -2416,6 +2522,13 @@ class SegmentExpr : public Expr {
                    "ProcessDataRange requires sealed segment");
         if (size == 0) {
             return 0;
+        }
+        // Record candidate count in res before func clears non-matching bits.
+        int64_t scanned_candidates = 0;
+        if (explain_ != nullptr) {
+            scanned_candidates = static_cast<int64_t>(
+                res.view(0, std::min(res.size(), static_cast<size_t>(size)))
+                    .count());
         }
         const auto resources = CaptureDataScanResources();
         AssertInfo(resources.first != nullptr,
@@ -2445,6 +2558,7 @@ class SegmentExpr : public Expr {
                  res + processed_size);
             processed_size += batch.size;
         }
+        RecordRawScan(scanned_candidates);
         return processed_size;
     }
 
@@ -2559,6 +2673,9 @@ class SegmentExpr : public Expr {
                 flight_eligible ? &flight_options : nullptr);
             cached_index_chunk_res_ = cached.result;
             cached_index_chunk_valid_res_ = cached.valid;
+            if (cached.from_cache) {
+                served_from_cache_ = true;
+            }
             cached_index_chunk_id_ = 0;
         }
 
@@ -2566,7 +2683,26 @@ class SegmentExpr : public Expr {
         const bool need_element_slicing =
             cached_is_nested_index_ && !func_returns_row_level;
 
-        return SliceCachedIndexResult(need_element_slicing);
+        auto sliced = SliceCachedIndexResult(need_element_slicing);
+        // Row-level hits are counted where the leaf's output is consumed (the
+        // filter or conjunction that owns it). A nested index sliced at element
+        // level is the exception: those hits live in the element domain and the
+        // caller folds them to rows afterwards, so they stay a separate counter.
+        if (explain_ != nullptr && need_element_slicing &&
+            !served_from_cache_ && selected_index_entry_.has_value()) {
+            if (auto id = selected_index_entry_->key.identity.pre_built_id();
+                id.has_value()) {
+                int64_t matched = 0;
+                if (auto col = std::dynamic_pointer_cast<ColumnVector>(sliced);
+                    col != nullptr && col->IsBitmap()) {
+                    matched = CountExplainBitmapMatches(col.get(),
+                                                        current_bitmap_input_);
+                }
+                EnsureExplainDecisionRecorded();
+                explain_->AddElementHits(field_id_, *id, expr_id(), matched);
+            }
+        }
+        return sliced;
     }
 
     template <typename T>
@@ -2614,6 +2750,7 @@ class SegmentExpr : public Expr {
                     valid_result[i] = false;
                 }
             }
+            RecordRawScan(static_cast<int64_t>(batch_size));
         };
 
         if constexpr (std::is_same_v<T, VectorArray>) {
@@ -2634,7 +2771,7 @@ class SegmentExpr : public Expr {
     }
 
     TargetBitmap
-    ScanValidity() {
+    ScanValidity(bool record_raw_scan = true) {
         const auto batch_size = GetNextBatchSize();
         TargetBitmap valid_result(batch_size);
         valid_result.set();
@@ -2676,6 +2813,9 @@ class SegmentExpr : public Expr {
                    "validity scan processed {} rows, expected {}",
                    processed_size,
                    batch_size);
+        if (record_raw_scan) {
+            RecordRawScan(processed_size);
+        }
         AdvanceDataCursor(processed_size);
         return valid_result;
     }
@@ -2685,6 +2825,13 @@ class SegmentExpr : public Expr {
         AssertInfo(num_index_chunk_ == 1,
                    "scalar index should have exactly 1 chunk, got {}",
                    num_index_chunk_);
+
+        auto data_pos = current_index_chunk_pos_;
+        auto size = std::min(active_count_ - data_pos, batch_size_);
+        if (!is_nullable_ && !SelectedIndexIsNested()) {
+            current_index_chunk_pos_ = data_pos + size;
+            return TargetBitmap(size, true);
+        }
 
         // Cache valid result (execute only once)
         if (cached_index_chunk_id_ != 0) {
@@ -2709,8 +2856,6 @@ class SegmentExpr : public Expr {
         TargetBitmap valid_result;
         valid_result.set();
 
-        auto data_pos = current_index_chunk_pos_;
-        auto size = std::min(active_count_ - data_pos, batch_size_);
         AssertInfo(
             int64_t(cached_index_chunk_valid_res_->size()) >= data_pos + size,
             "index valid bitmap covers {} rows, batch needs rows [{}, {})",
@@ -2844,7 +2989,10 @@ class SegmentExpr : public Expr {
     }
 
     void
-    ClearSelectedIndex() {
+    ClearSelectedIndex(DeclineReason reason = DeclineReason::kNone) {
+        if (reason != DeclineReason::kNone) {
+            decline_reason_ = reason;
+        }
         selected_json_view_ = {};
         selected_reader_ = nullptr;
         json_reader_ = nullptr;
@@ -2868,8 +3016,8 @@ class SegmentExpr : public Expr {
         const ExprIndexRequirement& req,
         const segcore::FieldIndexCapability& capabilities,
         const segcore::IndexKey& key) {
-        auto fail = [&]() {
-            ClearSelectedIndex();
+        auto fail = [&](DeclineReason reason = DeclineReason::kNone) {
+            ClearSelectedIndex(reason);
             exec_path_ = ExprExecPath::RawData;
             return false;
         };
@@ -2880,7 +3028,7 @@ class SegmentExpr : public Expr {
         if (segment_->type() == SegmentType::Growing) {
             growing_index_pin_ = segment_->PinGrowingIndex(op_ctx_, field_id_);
             if (!growing_index_pin_) {
-                return fail();
+                return fail(DeclineReason::kIndexUnusable);
             }
             selected_reader_ = &growing_index_pin_.Reader();
             selected_covered_row_end_ =
@@ -2890,7 +3038,7 @@ class SegmentExpr : public Expr {
         } else {
             selected_index_reader_ = segment_->CreateIndexReader(op_ctx_, key);
             if (!selected_index_reader_) {
-                return fail();
+                return fail(DeclineReason::kIndexUnusable);
             }
             selected_reader_ = selected_index_reader_.get();
             selected_covered_row_end_ = active_count_;
@@ -2904,17 +3052,21 @@ class SegmentExpr : public Expr {
             json_reader_ =
                 dynamic_cast<const index::IJsonIndexReader*>(selected_reader_);
             if (json_reader_ == nullptr) {
-                return fail();
+                return fail(DeclineReason::kIndexUnusable);
             }
             if (req.reader != RequiredReader::JsonPath && req.is_json_field) {
                 const auto cast = JsonCastForRequirement(req);
                 if (!cast.has_value()) {
-                    return fail();
+                    return fail(DeclineReason::kValueTypeMismatch);
                 }
                 selected_json_view_ =
                     json_reader_->Resolve(req.json_path, *cast);
                 if (!selected_json_view_) {
-                    return fail();
+                    const bool path_exists =
+                        !json_reader_->CastTypesOf(req.json_path).empty();
+                    return fail(path_exists
+                                    ? DeclineReason::kValueTypeMismatch
+                                    : DeclineReason::kJsonPathNotCovered);
                 }
                 selected_reader_ = selected_json_view_.get();
             }
@@ -2933,7 +3085,7 @@ class SegmentExpr : public Expr {
             return fail();
         }
         if (needs_refine && !req.accepts_candidates) {
-            return fail();
+            return fail(DeclineReason::kCandidatesNeedRefine);
         }
         bool predicate_available = false;
         bool value_available = false;
@@ -3003,7 +3155,7 @@ class SegmentExpr : public Expr {
                                 req.reader != RequiredReader::JsonPath;
         if (!interface_available || (needs_null && null_reader_ == nullptr)) {
             if (has_json_paths) {
-                return fail();
+                return fail(DeclineReason::kCapabilityMismatch);
             }
             AssertInfo(
                 interface_available,
@@ -3034,12 +3186,20 @@ class SegmentExpr : public Expr {
         const auto decision = exec::DetermineExecPath(base_req, capabilities);
         saw_hinted_entry_ = decision.saw_hinted_entry;
         hint_reject_reason_ = decision.hint_reject_reason;
+        decline_reason_ = decision.fallback_reason;
         if (decision.candidates.empty()) {
+            if (decline_reason_ == DeclineReason::kNoIndexOnField &&
+                base_req.is_json_field &&
+                !segment_->IndexRegistrations(field_id_).empty()) {
+                decline_reason_ = DeclineReason::kJsonPathNotCovered;
+            }
             exec_path_ = decision.path;
             return exec_path_ != ExprExecPath::RawData;
         }
+        DeclineReason best_decline = decision.fallback_reason;
         for (const auto& candidate_key : decision.candidates) {
             exec_path_ = decision.path;
+            decline_reason_ = DeclineReason::kNone;
             const auto* candidate_entry = capabilities.Find(candidate_key);
             const bool candidate_is_hinted =
                 has_field_hint && candidate_entry != nullptr &&
@@ -3065,18 +3225,25 @@ class SegmentExpr : public Expr {
                     static_cast<int>(base_req.reader));
                 return true;
             }
-            if (candidate_is_hinted) {
-                const DeclineReason post_pin_reason =
-                    base_req.has_pattern ? DeclineReason::kLiteralNotSupported
-                                         : DeclineReason::kCapabilityMismatch;
-                if (index_path_detail::DeclineSpecificity(post_pin_reason) >
+            const DeclineReason candidate_decline =
+                decline_reason_ != DeclineReason::kNone
+                    ? decline_reason_
+                    : (base_req.has_pattern
+                           ? DeclineReason::kLiteralNotSupported
+                           : DeclineReason::kCapabilityMismatch);
+            if (index_path_detail::DeclineSpecificity(candidate_decline) >
+                index_path_detail::DeclineSpecificity(best_decline)) {
+                best_decline = candidate_decline;
+            }
+            if (candidate_is_hinted &&
+                index_path_detail::DeclineSpecificity(candidate_decline) >
                     index_path_detail::DeclineSpecificity(
                         hint_reject_reason_)) {
-                    hint_reject_reason_ = post_pin_reason;
-                }
+                hint_reject_reason_ = candidate_decline;
             }
             ClearSelectedIndex();
         }
+        decline_reason_ = best_decline;
         if (saw_hinted_entry_ && hint_reject_reason_ == DeclineReason::kNone) {
             hint_reject_reason_ = DeclineReason::kHintedIndexNotSelected;
         }
@@ -3252,6 +3419,17 @@ class SegmentExpr : public Expr {
         return !selected_hinted_entry_ || is_constant_folded_;
     }
 
+    virtual bool
+    UsesIndexWithOffsetInput() const {
+        return true;
+    }
+
+    bool
+    IndexOnlyScalarWithOffsets(bool element_level) const {
+        return exec_path_ == ExprExecPath::ScalarIndex &&
+               num_data_chunk_ == 0 && !element_level;
+    }
+
     void
     CollectIndexAccesses(bool has_offset_input,
                          std::vector<IndexAccess>& out) const override {
@@ -3339,6 +3517,206 @@ class SegmentExpr : public Expr {
     // leaf cache hit or a conjunction that runs out of rows can skip
     // the evaluation. The report counts feature use, so that only affects
     // how often, never whether.
+    // Record the leaf's explain decision once on the evaluation thread after
+    // prefetch/capability probes have settled, has_offset_input_ reflects the
+    // actual Eval() mode, and batch-0 cache/overflow/short-circuit checks have
+    // completed.
+    struct LeafEvalGuard {
+        SegmentExpr* self{nullptr};
+        ~LeafEvalGuard() noexcept {
+            if (self != nullptr) {
+                self->current_bitmap_input_ = TargetBitmapView{};
+                if (!self->explain_decision_recorded_ &&
+                    std::uncaught_exceptions() == 0) {
+                    self->EnsureExplainDecisionRecorded();
+                }
+            }
+        }
+    };
+
+    LeafEvalGuard
+    PrepareLeafEval(EvalCtx& context, bool bind_offset_before_wait = true) {
+        auto* input = context.get_offset_input();
+        if (bind_offset_before_wait && input != nullptr &&
+            !prefetch_future_.has_value()) {
+            SetHasOffsetInput(true);
+        }
+        WaitPrefetch();
+        SetHasOffsetInput(input != nullptr);
+        EnsureExecPathDetermined();
+        if (explain_ != nullptr) {
+            current_bitmap_input_ = context.get_bitmap_input();
+        }
+        return LeafEvalGuard{explain_ != nullptr ? this : nullptr};
+    }
+
+    void
+    SetConstantOutcome(bool match_value) {
+        is_constant_folded_ = true;
+        constant_outcome_ =
+            match_value ? ConstantOutcome::kTrue : ConstantOutcome::kFalse;
+    }
+
+    void
+    SetSchemaNotNullable() {
+        is_constant_folded_ = true;
+        schema_not_nullable_ = true;
+    }
+
+    void
+    RecordCachedExplainDecision() {
+        if (explain_ == nullptr || explain_decision_recorded_) {
+            return;
+        }
+        explain_decision_recorded_ = true;
+        explain_->RecordDecision(field_id_,
+                                 expr_id_,
+                                 /*used_index=*/false,
+                                 /*index_id=*/0,
+                                 /*family=*/"",
+                                 /*nested=*/false,
+                                 /*path=*/"",
+                                 DeclineReason::kCached);
+    }
+
+    void
+    EnsureExplainDecisionRecorded() {
+        if (explain_ == nullptr || explain_decision_recorded_) {
+            return;
+        }
+        EnsureExecPathDetermined();
+        explain_decision_recorded_ = true;
+        RecordExplainDecision();
+    }
+
+    virtual void
+    RecordExplainDecision() {
+        auto* explain = explain_;
+        if (explain == nullptr) {
+            return;
+        }
+        if (schema_not_nullable_) {
+            explain->RecordDecision(field_id_,
+                                    expr_id_,
+                                    /*used_index=*/false,
+                                    /*index_id=*/0,
+                                    /*family=*/"",
+                                    /*nested=*/false,
+                                    /*path=*/"",
+                                    DeclineReason::kSchemaNotNullable);
+            return;
+        }
+        if (constant_outcome_ != ConstantOutcome::kNone) {
+            explain->RecordDecision(field_id_,
+                                    expr_id_,
+                                    /*used_index=*/false,
+                                    /*index_id=*/0,
+                                    /*family=*/"",
+                                    /*nested=*/false,
+                                    /*path=*/"",
+                                    DeclineReason::kConstantFolded);
+            return;
+        }
+        const bool path_is_index = exec_path_ == ExprExecPath::ScalarIndex ||
+                                   exec_path_ == ExprExecPath::TextIndex ||
+                                   exec_path_ == ExprExecPath::PkIndex;
+        const bool offset_bypassed =
+            path_is_index && has_offset_input_ && !UsesIndexWithOffsetInput();
+        const bool used_index =
+            path_is_index && !offset_bypassed && !served_from_cache_;
+        int64_t index_id = 0;
+        std::string family;
+        std::string path;
+        bool nested = false;
+        if (used_index) {
+            if (exec_path_ == ExprExecPath::PkIndex) {
+                // The primary-key index has no entry in the scalar index inventory.
+                family = "pk";
+            }
+            if (selected_index_entry_.has_value()) {
+                if (auto id =
+                        selected_index_entry_->key.identity.pre_built_id();
+                    id.has_value()) {
+                    index_id = *id;
+                }
+                family = selected_index_entry_->family;
+                path = selected_index_entry_->json_path;
+                nested = selected_index_entry_->caps.nested;
+            }
+        }
+        DeclineReason reason = DeclineReason::kNone;
+        if (!used_index) {
+            reason = ResolveExplainDeclineReason(offset_bypassed,
+                                                 served_from_cache_);
+        }
+        explain->RecordDecision(field_id_,
+                                expr_id_,
+                                used_index,
+                                index_id,
+                                family,
+                                nested,
+                                path,
+                                reason);
+    }
+
+    DeclineReason
+    ResolveExplainDeclineReason(bool offset_bypassed,
+                                bool served_from_cache) const {
+        if (served_from_cache) {
+            return DeclineReason::kCached;
+        }
+        if (offset_bypassed) {
+            return DeclineReason::kIndexUnusable;
+        }
+        if (!FieldHasAnyIndex()) {
+            return DeclineReason::kNoIndexOnField;
+        }
+        if (!ReportsIndexDecline()) {
+            return DeclineReason::kCapabilityMismatch;
+        }
+        if (field_type_ == DataType::JSON && !JsonPathHasAnyIndex()) {
+            return DeclineReason::kJsonPathNotCovered;
+        }
+        if (decline_reason_ != DeclineReason::kNone &&
+            decline_reason_ != DeclineReason::kNoIndexOnField) {
+            return decline_reason_;
+        }
+        return DeclineReason::kIndexUnusable;
+    }
+
+    bool
+    FieldHasAnyIndex() const {
+        if (segment_->HasIndex(field_id_)) {
+            return true;
+        }
+        for (const auto& registration :
+             segment_->IndexRegistrations(field_id_)) {
+            if (registration.kind == segcore::IndexKind::Scalar ||
+                registration.kind == segcore::IndexKind::Ngram ||
+                registration.kind == segcore::IndexKind::Text) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool
+    JsonPathHasAnyIndex() const {
+        const auto path = milvus::Json::pointer(nested_path_);
+        for (const auto& registration :
+             segment_->IndexRegistrations(field_id_)) {
+            if (registration.kind != segcore::IndexKind::Scalar &&
+                registration.kind != segcore::IndexKind::Ngram &&
+                registration.kind != segcore::IndexKind::Text) {
+                continue;
+            }
+            if (registration.json_path == path) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void
     RecordExecPath() {
         auto* recorder = feature_recorder_;
@@ -3654,11 +4032,22 @@ class SegmentExpr : public Expr {
                selected_element_level_result_;
     }
 
+    enum class ConstantOutcome : uint8_t {
+        kNone = 0,
+        kTrue,
+        kFalse,
+    };
+
     const segcore::SegmentInternalInterface* segment_;
     // Request-scoped sealed read snapshot, borrowed from the owning
     // QueryContext. Null for growing segments and non-pinned paths.
     const segcore::SegmentReadSnapshot* snapshot_{nullptr};
     const FieldId field_id_;
+    bool explain_decision_recorded_{false};
+    bool served_from_cache_{false};
+    bool schema_not_nullable_{false};
+    ConstantOutcome constant_outcome_{ConstantOutcome::kNone};
+    DeclineReason decline_reason_{DeclineReason::kNone};
     bool is_pk_field_{false};
     // A skipped non-nullable row needs neither payload nor validity from storage.
     bool is_nullable_{false};
@@ -3698,6 +4087,7 @@ class SegmentExpr : public Expr {
     std::optional<int64_t> selected_prebuilt_id_;
     DeclineReason hint_reject_reason_{DeclineReason::kNone};
     bool is_constant_folded_{false};
+    TargetBitmapView current_bitmap_input_;
     mutable std::once_flag determine_exec_path_once_;
     mutable std::atomic<bool> exec_path_ready_{false};
     // Written by the once callback and read after std::call_once returns.
@@ -3893,6 +4283,35 @@ IsLikeExpr(std::shared_ptr<Expr> expr);
 void
 OptimizeCompiledExprs(ExecContext* context, const std::vector<ExprPtr>& exprs);
 
+void
+AssignExplainEvalOrders(const std::vector<ExprPtr>& exprs,
+                        ExecutionExplainRecorder* explain,
+                        int32_t& next_order);
+
+void
+MarkExplainEvalEntered(const std::vector<ExprPtr>& exprs,
+                       ExecutionExplainRecorder* explain);
+
+void
+RecordWholeFilterCacheHitExplain(const std::vector<ExprPtr>& exprs,
+                                 ExecutionExplainRecorder* explain,
+                                 int64_t rows_in,
+                                 int64_t rows_out);
+
+void
+MarkExplainDomainEmpty(const ExprPtr& expr, ExecutionExplainRecorder* explain);
+
+void
+MarkExplainDomainNonEmpty(const ExprPtr& expr,
+                          ExecutionExplainRecorder* explain);
+
+void
+BindExplainExprsToOperator(
+    const std::vector<ExprPtr>& exprs,
+    const std::shared_ptr<ExecutionExplainRecorder>& explain_shared,
+    ExecutionExplainRecorder* explain,
+    int32_t operator_step);
+
 std::vector<ExprPtr>
 CompileExpressions(const std::vector<expr::TypedExprPtr>& logical_exprs,
                    ExecContext* context,
@@ -3905,14 +4324,16 @@ std::vector<ExprPtr>
 CompileInputs(const expr::TypedExprPtr& expr,
               QueryContext* config,
               const std::unordered_set<std::string>& flatten_cadidates,
-              bool apply_index_hints = true);
+              bool apply_index_hints = true,
+              ExecutionExplainRecorder* explain = nullptr);
 
 ExprPtr
 CompileExpression(const expr::TypedExprPtr& expr,
                   QueryContext* context,
                   const std::unordered_set<std::string>& flatten_cadidates,
                   bool enable_constant_folding,
-                  bool apply_index_hints = true);
+                  bool apply_index_hints = true,
+                  ExecutionExplainRecorder* explain = nullptr);
 
 class ExprSet {
  public:
@@ -3935,6 +4356,12 @@ class ExprSet {
                                     std::unordered_set<std::string>{},
                                     /*enable_constant_folding=*/false,
                                     apply_index_hints);
+        if (exec_ctx != nullptr && exec_ctx->explain() != nullptr) {
+            BindExplainExprsToOperator(exprs_,
+                                       exec_ctx->explain_shared(),
+                                       exec_ctx->explain(),
+                                       exec_ctx->operator_step());
+        }
         if (null_rejecting) {
             for (auto& compiled_expr : exprs_) {
                 compiled_expr->MarkNullRejecting();
@@ -4023,6 +4450,7 @@ class ExprSet {
     bool enforce_strict_index_hints_{false};
     bool strict_hints_validated_{false};
     std::vector<std::shared_ptr<Expr>> exprs_;
+    bool explain_eval_marked_{false};
 };
 
 // Forward declaration for CreateTTLFieldFilterExpression
