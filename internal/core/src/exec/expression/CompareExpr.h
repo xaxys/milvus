@@ -174,7 +174,8 @@ class PhyCompareFilterExpr : public Expr {
         milvus::OpContext* op_ctx,
         const segcore::SegmentInternalInterface* segment,
         int64_t active_count,
-        int64_t batch_size)
+        int64_t batch_size,
+        const query::PlanOptions& plan_options = {})
         : Expr(DataType::BOOL, std::move(input), name, op_ctx),
           left_field_(expr->left_field_id_),
           right_field_(expr->right_field_id_),
@@ -186,12 +187,14 @@ class PhyCompareFilterExpr : public Expr {
                              op_ctx,
                              left_field_,
                              expr->left_data_type_,
-                             active_count),
+                             active_count,
+                             plan_options),
           right_value_lookup_(segment,
                               op_ctx,
                               right_field_,
                               expr->right_data_type_,
-                              active_count) {
+                              active_count,
+                              plan_options) {
         is_left_indexed_ = left_value_lookup_.HasReader();
         is_right_indexed_ = right_value_lookup_.HasReader();
         AssertInfo(
@@ -202,6 +205,16 @@ class PhyCompareFilterExpr : public Expr {
 
     void
     Eval(EvalCtx& context, VectorPtr& result) override;
+
+    void
+    CollectIndexAccesses(bool has_offset_input,
+                         std::vector<IndexAccess>& out) const override {
+        left_value_lookup_.AppendIndexAccess(
+            left_field_, expr_->left_data_type_ == DataType::JSON, {}, out);
+        right_value_lookup_.AppendIndexAccess(
+            right_field_, expr_->right_data_type_ == DataType::JSON, {}, out);
+        Expr::CollectIndexAccesses(has_offset_input, out);
+    }
 
     void
     SetSnapshot(const segcore::SegmentReadSnapshot* snapshot) override {

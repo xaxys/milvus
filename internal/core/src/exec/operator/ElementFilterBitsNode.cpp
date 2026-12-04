@@ -114,6 +114,10 @@ PhyElementFilterBitsNode::GetOutput() {
     query_context_->set_active_element_count(first_elem);
 
     if (first_elem == 0) {
+        if (element_exprs_->NeedsStrictIndexHintValidation()) {
+            element_exprs_->ValidateStrictIndexHints(
+                /*has_offset_input=*/false);
+        }
         // No active row has struct elements. Keep the output as a doc-level
         // all-filtered bitmap so downstream operators can still consume a
         // non-empty filter and convert it if they need element-level input.
@@ -192,6 +196,23 @@ PhyElementFilterBitsNode::EvaluateElementExpression(
             [](const auto& expr) { return expr->CanUseNestedIndex(); });
     } else {
         offset_mode = false;
+    }
+
+    if (offset_mode) {
+        element_exprs_->WaitPrefetch();
+        offset_mode = std::all_of(
+            element_exprs_->exprs().begin(),
+            element_exprs_->exprs().end(),
+            [](const auto& expr) { return expr->SupportOffsetInput(); });
+    }
+
+    // No doc passed the upstream predicate on this segment: skip Eval
+    // (expressions return nullptr on empty input) and mark all elements
+    // as filtered out.
+    if (count == 0) {
+        TargetBitmap bitset(total_elements, true);
+        TargetBitmap valid_bitset(total_elements, true);
+        return std::make_pair(std::move(bitset), std::move(valid_bitset));
     }
 
     if (offset_mode) {

@@ -1276,6 +1276,14 @@ PhyTermFilterExpr::GetIndexRequirement() const {
 
 void
 PhyTermFilterExpr::DetermineExecPath() {
+    if ((expr_->column_.element_level_ ||
+         (expr_->column_.data_type_ == DataType::JSON &&
+          !expr_->is_in_field_)) &&
+        expr_->vals_.empty()) {
+        is_constant_folded_ = true;
+        exec_path_ = ExprExecPath::RawData;
+        return;
+    }
     // Validate before execution-path selection or asynchronous prefetch can
     // consume values using the type selected from vals_[0].
     if (expr_->column_.data_type_ == DataType::JSON &&
@@ -1294,7 +1302,8 @@ PhyTermFilterExpr::DetermineExecPath() {
     }
 
     // PkIndex
-    if (is_pk_field_) {
+    if (is_pk_field_ &&
+        !index_path_detail::HasHintForField(MakeIndexRequirement())) {
         exec_path_ = ExprExecPath::PkIndex;
         return;
     }
@@ -1304,9 +1313,11 @@ PhyTermFilterExpr::DetermineExecPath() {
     // FallbackToJsonStatsIfEligible().
     auto req = GetIndexRequirement();
     if (!req.has_value()) {
-        exec_path_ = ExprExecPath::RawData;
+        exec_path_ =
+            is_pk_field_ ? ExprExecPath::PkIndex : ExprExecPath::RawData;
         return;
     }
+    req->is_pk_compare = is_pk_field_;
     SelectAndCreateIndexReader(*req);
 }
 

@@ -12,11 +12,13 @@
 #pragma once
 
 #include <stdint.h>
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include "common/ExprCacheSignature.h"
 #include "common/FeatureBits.h"
 #include "common/FieldMeta.h"
 #include "common/QueryInfo.h"
@@ -31,11 +33,38 @@ class PlanNodeVisitor;
 
 struct PlanOptions {
     bool expr_use_json_stats = true;
+    // Ordered (field_id, index_id) hints from the query. Empty means rule-based
+    // selection only.
+    std::vector<IndexHintOption> index_hints;
+    bool index_hint_strict = false;
     // Non-null only when the plan collects execution feature bits. Shared by
     // every copy of the options (query contexts, compiled expressions) so all
     // segments of the request record into one set.
     std::shared_ptr<FeatureRecorder> feature_recorder;
 };
+
+inline ExprCacheSignature
+DeriveIndexHintsForCacheKey(ExprCacheSignature key, const PlanOptions& opts) {
+    if (opts.index_hints.empty()) {
+        return key;
+    }
+    std::vector<IndexHintOption> sorted = opts.index_hints;
+    // Sort across distinct fields while keeping intra-field hint priority order.
+    std::stable_sort(sorted.begin(),
+                     sorted.end(),
+                     [](const IndexHintOption& a, const IndexHintOption& b) {
+                         return a.field_id < b.field_id;
+                     });
+    // Dedicated domain separator so hinted filter-level keys cannot alias
+    // unhinted or TTL-derived keys.
+    constexpr uint64_t kIndexHintsCacheDomain = 0x49445848494E5453ULL;
+    key = key.Derive(kIndexHintsCacheDomain);
+    for (const auto& hint : sorted) {
+        key = key.Derive(static_cast<uint64_t>(hint.field_id))
+                  .Derive(static_cast<uint64_t>(hint.index_id));
+    }
+    return key;
+}
 
 // Base of all Nodes
 struct PlanNode {

@@ -60,6 +60,14 @@ class IndexIdentity {
     bool
     operator<(const IndexIdentity& other) const;
 
+    // The persisted index id when this identity names a pre-built index.
+    std::optional<int64_t>
+    pre_built_id() const;
+
+    // The segment-local registration id when this identity is segment-local.
+    std::optional<uint64_t>
+    segment_local_id() const;
+
     // Renders the identity for logs: the pre-built index id, or "local:<n>"
     // for a segment-local registration.
     std::string

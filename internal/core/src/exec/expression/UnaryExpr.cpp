@@ -2089,9 +2089,12 @@ PhyUnaryRangeFilterExpr::GetIndexRequirement() const {
 
 void
 PhyUnaryRangeFilterExpr::DetermineExecPath() {
-    // PkIndex: use primary key index for compare operations on PK fields.
-    if (!IsTextIndexOpType(expr_->op_type_) && is_pk_field_ &&
-        IsCompareOp(expr_->op_type_)) {
+    // PkIndex: use primary key index for compare operations on PK fields unless
+    // a query hint explicitly asks for a scalar index on this field.
+    const bool use_pk_fallback = !IsTextIndexOpType(expr_->op_type_) &&
+                                 is_pk_field_ && IsCompareOp(expr_->op_type_);
+    if (use_pk_fallback &&
+        !index_path_detail::HasHintForField(MakeIndexRequirement())) {
         exec_path_ = ExprExecPath::PkIndex;
         return;
     }
@@ -2102,13 +2105,15 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
     // shredded-column scan.
     auto req = GetIndexRequirement();
     if (!req.has_value()) {
-        exec_path_ = ExprExecPath::RawData;
+        exec_path_ =
+            use_pk_fallback ? ExprExecPath::PkIndex : ExprExecPath::RawData;
         return;
     }
     if (req->reader == RequiredReader::TextMatch) {
         SelectAndCreateIndexReader(*req);
         return;
     }
+    req->is_pk_compare = use_pk_fallback;
 
     SelectAndCreateIndexReader(*req, [&]() {
         if (ngram_reader_ != nullptr) {
