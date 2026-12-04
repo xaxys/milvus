@@ -27,6 +27,7 @@
 #include "common/Vector.h"
 #include "exec/expression/EvalCtx.h"
 #include "exec/expression/Expr.h"
+#include "exec/operator/Utils.h"
 
 namespace milvus {
 
@@ -44,8 +45,8 @@ ElementFilterIterator::ElementFilterIterator(
 
 bool
 ElementFilterIterator::HasNext() {
-    // If cache is empty and base iterator has more, fetch more
-    while (filtered_buffer_.empty() && base_iterator_->HasNext()) {
+    // If cache is empty and base iterator is not yet exhausted, fetch more
+    while (filtered_buffer_.empty() && !base_exhausted_) {
         FetchAndFilterBatch();
     }
     return !filtered_buffer_.empty();
@@ -72,17 +73,23 @@ ElementFilterIterator::FetchAndFilterBatch() {
     element_ids_buffer_.reserve(kBatchSize);
     distances_buffer_.reserve(kBatchSize);
 
-    while (base_iterator_->HasNext() &&
-           element_ids_buffer_.size() < kBatchSize) {
-        auto pair = base_iterator_->Next();
-        if (pair.has_value()) {
-            element_ids_buffer_.push_back(static_cast<int32_t>(pair->first));
-            distances_buffer_.push_back(pair->second);
+    {
+        exec::CountingVectorIterator::ScopedBatchTimer pull_timer(
+            base_iterator_.get());
+        while (base_iterator_->HasNext() &&
+               element_ids_buffer_.size() < kBatchSize) {
+            auto pair = base_iterator_->Next();
+            if (pair.has_value()) {
+                element_ids_buffer_.push_back(
+                    static_cast<int32_t>(pair->first));
+                distances_buffer_.push_back(pair->second);
+            }
         }
     }
 
     // If no elements fetched, base iterator is exhausted
     if (element_ids_buffer_.empty()) {
+        base_exhausted_ = true;
         return;
     }
 

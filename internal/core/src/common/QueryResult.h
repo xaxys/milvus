@@ -110,6 +110,14 @@ class VectorIterator {
 
     virtual std::optional<std::pair<int64_t, float>>
     Next() = 0;
+
+    bool
+    is_counting() const noexcept {
+        return is_counting_;
+    }
+
+ protected:
+    bool is_counting_{false};
 };
 
 // Multi-way merge iterator for vector search results from multiple chunks
