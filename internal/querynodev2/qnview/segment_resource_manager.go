@@ -84,12 +84,13 @@ type segmentBinding struct {
 }
 
 type preparedSegmentRead struct {
-	schema   int32
-	load     uint64
-	manifest int64
-	snapshot *SegmentLoadInfoSnapshot
-	base     *segmentBase
-	read     segments.ReadState
+	schema        int32
+	load          uint64
+	manifest      int64
+	snapshot      *SegmentLoadInfoSnapshot
+	base          *segmentBase
+	read          segments.ReadState
+	loadedIndexes []int64
 }
 
 type segmentBase struct {
@@ -483,8 +484,9 @@ func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
 		if b.prepared != nil && !b.reported {
 			b.reported = true
 			cb, partition, id := b.view.req.OnReady, b.partitionID, r.id
+			loaded := slices.Clone(b.prepared.loadedIndexes)
 			if cb != nil {
-				go cb(map[int64][]int64{partition: {id}})
+				go cb(map[int64][]int64{partition: {id}}, map[int64][]int64{id: loaded})
 			}
 		}
 	}
@@ -687,7 +689,28 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 	if err != nil {
 		return nil, err
 	}
-	return &preparedSegmentRead{schema: b.view.req.Meta.GetSchemaVersion(), load: b.view.req.Meta.GetLoadInfoVersion(), manifest: snapshotManifestVersion(snapshot), base: base, read: read}, nil
+	return &preparedSegmentRead{
+		schema:        b.view.req.Meta.GetSchemaVersion(),
+		load:          b.view.req.Meta.GetLoadInfoVersion(),
+		manifest:      snapshotManifestVersion(snapshot),
+		base:          base,
+		read:          read,
+		loadedIndexes: extractPreparedIndexIDs(info),
+	}, nil
+}
+
+func extractPreparedIndexIDs(info *querypb.SegmentLoadInfo) []int64 {
+	if len(info.GetIndexInfos()) == 0 {
+		return nil
+	}
+	ids := make([]int64, 0, len(info.GetIndexInfos()))
+	for _, idx := range info.GetIndexInfos() {
+		if idx != nil {
+			ids = append(ids, idx.GetIndexID())
+		}
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
 }
 
 func (r *segmentResource) catchup(base *segmentBase) {
