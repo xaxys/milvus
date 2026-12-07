@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/EasyAssert.h"
 #include "common/QueryInfo.h"
 #include "common/Types.h"
 #include "exec/expression/IndexDeclineReason.h"
@@ -140,6 +141,8 @@ struct ExprIndexRequirement {
 struct ExecPathDecision {
     ExprExecPath path{ExprExecPath::RawData};
 
+    // Most specific gate rejection across candidates on this field (for explain).
+    DeclineReason fallback_reason{DeclineReason::None};
     // Why a loaded hinted index for this target was declined, if any.
     DeclineReason hint_reject_reason{DeclineReason::None};
     // All eligible inventory entries ordered best-first (preserving lowest
@@ -498,16 +501,21 @@ DetermineExecPath(const ExprIndexRequirement& req,
         segcore::IndexKey key;
     };
     std::vector<RankedCandidate> ranked;
-
+    // Most specific gate reached across candidates on this field, plus the
+    // most specific gate reached among hinted candidates for strict-hint errors.
     DeclineReason best_reject = DeclineReason::None;
     DeclineReason hint_reject = DeclineReason::None;
     bool saw_field_entry = false;
+    bool saw_hinted_entry = false;
     for (const auto& entry : capabilities.entries()) {
         if (entry.key.field_id != req.field_id) {
             continue;
         }
         saw_field_entry = true;
         const int hint_rank = has_field_hint ? HintRank(req, entry) : -1;
+        if (hint_rank >= 0) {
+            saw_hinted_entry = true;
+        }
         const bool needs_refine =
             index_path_detail::NeedsCandidateRefine(req, entry);
         const auto reject = [&](DeclineReason reason) {
@@ -569,7 +577,13 @@ DetermineExecPath(const ExprIndexRequirement& req,
     }
     if (ranked.empty()) {
         const DeclineReason reason =
-            !saw_field_entry ? DeclineReason::NoIndexOnField : best_reject;
+            !saw_field_entry
+                ? DeclineReason::NoIndexOnField
+                : (best_reject == DeclineReason::JsonPathNotCovered
+                       ? DeclineReason::JsonPathNotCovered
+                       : (has_field_hint && !saw_hinted_entry
+                              ? DeclineReason::HintedIndexNotSelected
+                              : best_reject));
         // One line per expression node per segment, at DEBUG: the FeatureBit
         // accounting already counts the fallback, this only explains it.
         LOG_DEBUG("scalar index fallback, fieldID:{}, reader:{}, reason:{}",
@@ -578,6 +592,7 @@ DetermineExecPath(const ExprIndexRequirement& req,
                   ToString(reason));
         return {
             .path = ExprExecPath::RawData,
+            .fallback_reason = reason,
             .hint_reject_reason = hint_reject,
         };
     }
@@ -597,6 +612,7 @@ DetermineExecPath(const ExprIndexRequirement& req,
         .path = req.reader == RequiredReader::TextMatch
                     ? ExprExecPath::TextIndex
                     : ExprExecPath::ScalarIndex,
+        .fallback_reason = best_reject,
         .hint_reject_reason = hint_reject,
         .candidates = std::move(candidates),
     };

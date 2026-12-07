@@ -223,7 +223,11 @@ class PhyMembershipFilterExpr : public SegmentExpr {
         // No raw data and no usable index: SelectAndCreateIndexReader leaves
         // exec_path_ on RawData; ExecVisitorImpl detects this and throws a
         // clear SegcoreError instead of asserting.
-        SelectAndCreateIndexReader(req);
+        if (SelectAndCreateIndexReader(req)) {
+            return;
+        }
+        ClearSelectedIndex(DeclineReason::CapabilityMismatch);
+        exec_path_ = ExprExecPath::RawData;
     }
 
     void

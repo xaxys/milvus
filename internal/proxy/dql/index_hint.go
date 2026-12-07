@@ -59,6 +59,7 @@ type resolvedHintItem struct {
 
 type collectionIndexes struct {
 	ByName map[string]*indexpb.IndexInfo
+	ByID   map[int64]*indexpb.IndexInfo
 }
 
 type hintResolver struct {
@@ -191,6 +192,7 @@ func fetchCollectionIndexes(
 	}
 	infos := resp.GetIndexInfos()
 	byName := make(map[string]*indexpb.IndexInfo, len(infos))
+	byID := make(map[int64]*indexpb.IndexInfo, len(infos))
 	for _, info := range infos {
 		if info == nil {
 			continue
@@ -198,9 +200,13 @@ func fetchCollectionIndexes(
 		if name := info.GetIndexName(); name != "" {
 			byName[name] = info
 		}
+		if id := info.GetIndexID(); id != 0 {
+			byID[id] = info
+		}
 	}
 	return &collectionIndexes{
 		ByName: byName,
+		ByID:   byID,
 	}, nil
 }
 
