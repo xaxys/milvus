@@ -243,7 +243,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
     FieldIndexCapability
     ResolveIndexCapability(milvus::OpContext* op_ctx,
-                           FieldId field_id) const override;
+                           FieldId field_id,
+                           CapabilityResolveOption option = {}) const override;
 
     std::vector<IndexRegistration>
     IndexRegistrations(FieldId field_id) const override;
@@ -1644,11 +1645,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const std::shared_ptr<const RuntimeResourceState>& runtime,
         FieldId field_id);
 
-    static std::vector<std::shared_ptr<IndexInventory::Entry>>
-    EraseJsonIndexesAtPath(RuntimeResourceState& runtime,
-                           FieldId field_id,
-                           std::string_view nested_path);
-
     static void
     SyncJsonIndexState(PublishedSegmentState& state,
                        const RuntimeResourceState& runtime,
@@ -1976,12 +1972,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const std::shared_ptr<const RuntimeResourceState>& runtime = nullptr);
 
     void
-    PublishIndexDroppedLocked(
-        FieldId field_id,
-        const std::shared_ptr<const RuntimeResourceState>& runtime = nullptr,
-        milvus::OpContext* op_ctx = nullptr);
-
-    void
     PublishRuntimeStateLocked(
         const std::shared_ptr<const RuntimeResourceState>& runtime);
 
@@ -2044,12 +2034,13 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     void
     FillDefaultValueFields(const std::vector<FieldId>& field_ids);
 
+    // Removes one (field, indexID), keeping any sibling indexes alive.
     void
-    DropIndex(const FieldId field_id,
+    DropIndex(const IndexKey& key,
               const SealedFieldLayoutPtr& schema_snapshot,
-              RuntimeResourceState* runtime = nullptr,
-              milvus::OpContext* op_ctx = nullptr,
-              StagedStateCommitter* committer = nullptr);
+              RuntimeResourceState& runtime,
+              PublishedSegmentState& staged_state,
+              StagedStateCommitter& committer);
 
     void
     DropFieldData(
