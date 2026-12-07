@@ -410,3 +410,194 @@ func TestTwoStageStage1FilterMergeAndTopologicalOrder(t *testing.T) {
 		assert.Empty(t, summary.Operators[1].Conditions)
 	})
 }
+
+func TestTwoStageExplainTimingAndPrefetchWait(t *testing.T) {
+	stage1 := &internalpb.ExecutionExplain{
+		Version: 1,
+		Group: &internalpb.ExplainSegmentGroup{
+			Operators: []*internalpb.ExplainOperatorStats{{
+				Kind:             internalpb.ExplainOperatorKind_EXPLAIN_OP_STAGE1_FILTER,
+				Segments:         2,
+				RowsIn:           1000,
+				RowsOut:          80,
+				Time:             &internalpb.ExplainTimeAccum{Count: 2, SumUs: 3000, MinUs: 1000, MaxUs: 2000},
+				PrefetchWaitTime: &internalpb.ExplainTimeAccum{Count: 2, SumUs: 1200, MinUs: 400, MaxUs: 800},
+				Conditions: []*internalpb.ExplainConditionStats{{
+					ExprId:       1,
+					FieldId:      101,
+					Segments:     2,
+					RowsIn:       1000,
+					IdxScan:      1000,
+					RowsOut:      80,
+					EvalTime:     &internalpb.ExplainTimeAccum{Count: 2, SumUs: 1600, MinUs: 600, MaxUs: 1000},
+					PrefetchTime: &internalpb.ExplainTimeAccum{Count: 2, SumUs: 5000, MinUs: 2000, MaxUs: 3000},
+					Used: []*internalpb.ExplainIndexUseStats{{
+						IndexId:      5001,
+						Family:       "sort",
+						Segments:     2,
+						RowsIn:       1000,
+						IdxScan:      1000,
+						RowsOut:      80,
+						EvalTime:     &internalpb.ExplainTimeAccum{Count: 2, SumUs: 1600, MinUs: 600, MaxUs: 1000},
+						PrefetchTime: &internalpb.ExplainTimeAccum{Count: 2, SumUs: 5000, MinUs: 2000, MaxUs: 3000},
+					}},
+				}},
+			}},
+		},
+	}
+
+	// Stage 2 ran pre-filter on 2 sealed segments (reused Stage 1 whole-filter cache)
+	// plus 1 cold growing segment merged associatively alongside stage1_filter.
+	stage2SealedPre := &internalpb.ExecutionExplain{
+		Version: 1,
+		Group: &internalpb.ExplainSegmentGroup{
+			Segments:       2,
+			SealedSegments: 2,
+			RowsTotal:      1000,
+			Operators: []*internalpb.ExplainOperatorStats{
+				{
+					Kind:             internalpb.ExplainOperatorKind_EXPLAIN_OP_FILTER,
+					Segments:         2,
+					CachedSegments:   2,
+					RowsIn:           1000,
+					RowsOut:          80,
+					Time:             &internalpb.ExplainTimeAccum{Count: 2, SumUs: 22, MinUs: 10, MaxUs: 12},
+					PrefetchWaitTime: &internalpb.ExplainTimeAccum{Count: 2, SumUs: 0, MinUs: 0, MaxUs: 0},
+				},
+				{
+					Kind:             internalpb.ExplainOperatorKind_EXPLAIN_OP_VECTOR_SEARCH,
+					Segments:         2,
+					RowsIn:           80,
+					RowsOut:          10,
+					Time:             &internalpb.ExplainTimeAccum{Count: 2, SumUs: 3000, MinUs: 1200, MaxUs: 1800},
+					PrefetchWaitTime: &internalpb.ExplainTimeAccum{Count: 2, SumUs: 300, MinUs: 0, MaxUs: 300},
+				},
+			},
+		},
+	}
+	stage2Growing := &internalpb.ExecutionExplain{
+		Version: 1,
+		Group: &internalpb.ExplainSegmentGroup{
+			Segments:        1,
+			GrowingSegments: 1,
+			RowsTotal:       500,
+			Operators: []*internalpb.ExplainOperatorStats{
+				{
+					Kind:             internalpb.ExplainOperatorKind_EXPLAIN_OP_FILTER,
+					Segments:         1,
+					RowsIn:           500,
+					RowsOut:          40,
+					Time:             &internalpb.ExplainTimeAccum{Count: 1, SumUs: 600, MinUs: 600, MaxUs: 600},
+					PrefetchWaitTime: &internalpb.ExplainTimeAccum{Count: 1, SumUs: 0, MinUs: 0, MaxUs: 0},
+					Conditions: []*internalpb.ExplainConditionStats{{
+						ExprId:          1,
+						FieldId:         101,
+						Segments:        1,
+						RawScanSegments: 1,
+						RowsIn:          500,
+						RawScan:         500,
+						RowsOut:         40,
+						EvalTime:        &internalpb.ExplainTimeAccum{Count: 1, SumUs: 500, MinUs: 500, MaxUs: 500},
+						PrefetchTime:    &internalpb.ExplainTimeAccum{Count: 1, SumUs: 0, MinUs: 0, MaxUs: 0},
+						Reasons: []*internalpb.ExplainDeclineStats{{
+							Reason:       "growing",
+							Segments:     1,
+							RowsIn:       500,
+							RawScan:      500,
+							RowsOut:      40,
+							EvalTime:     &internalpb.ExplainTimeAccum{Count: 1, SumUs: 500, MinUs: 500, MaxUs: 500},
+							PrefetchTime: &internalpb.ExplainTimeAccum{Count: 1, SumUs: 0, MinUs: 0, MaxUs: 0},
+						}},
+					}},
+				},
+				{
+					Kind:             internalpb.ExplainOperatorKind_EXPLAIN_OP_VECTOR_SEARCH,
+					Segments:         1,
+					RowsIn:           40,
+					RowsOut:          10,
+					Time:             &internalpb.ExplainTimeAccum{Count: 1, SumUs: 1500, MinUs: 1500, MaxUs: 1500},
+					PrefetchWaitTime: &internalpb.ExplainTimeAccum{Count: 1, SumUs: 0, MinUs: 0, MaxUs: 0},
+				},
+			},
+		},
+	}
+
+	merged := Merge(Merge(stage2SealedPre, stage1), stage2Growing)
+
+	summary := Summarize([]*internalpb.ExecutionExplain{merged}, map[int64]LeafInfo{
+		1: {Condition: "price > 10", Type: "range", FieldID: 101, Field: "price"},
+	})
+	require.Len(t, summary.Operators, 3)
+	s1Op := summary.Operators[0]
+	assert.Equal(t, "stage1_filter", s1Op.Operator)
+	assert.Equal(t, &TimeStats{SumUs: 3000, MinUs: 1000, AvgUs: 1500, MaxUs: 2000}, s1Op.TimeUs)
+	assert.Equal(t, &TimeStats{SumUs: 1200, MinUs: 400, AvgUs: 600, MaxUs: 800}, s1Op.PrefetchWaitTimeUs)
+	require.Len(t, s1Op.Conditions, 1)
+	assert.Equal(t, &TimeStats{SumUs: 1600, MinUs: 600, AvgUs: 800, MaxUs: 1000}, s1Op.Conditions[0].EvalTimeUs)
+	assert.Equal(t, &TimeStats{SumUs: 5000, MinUs: 2000, AvgUs: 2500, MaxUs: 3000}, s1Op.Conditions[0].PrefetchTimeUs)
+
+	fOp := summary.Operators[1]
+	assert.Equal(t, "filter", fOp.Operator)
+	assert.Equal(t, 2, fOp.CachedSegments)
+	assert.Equal(t, &TimeStats{SumUs: 622, MinUs: 10, AvgUs: 207, MaxUs: 600}, fOp.TimeUs)
+	assert.Nil(t, fOp.PrefetchWaitTimeUs)
+	require.Len(t, fOp.Conditions, 1)
+	assert.Equal(t, &TimeStats{SumUs: 500, MinUs: 500, AvgUs: 500, MaxUs: 500}, fOp.Conditions[0].EvalTimeUs)
+
+	// Over-counted accumulator (Count > expectedDenom) is suppressed rather than emitted
+	// with a mismatched denominator.
+	assert.Nil(t, primaryTimeStats(&internalpb.ExplainTimeAccum{Count: 3, SumUs: 300, MinUs: 10, MaxUs: 250}, 2))
+
+	// Zero-row sealed segments keep Stage 1 and Stage 2 as distinct operators via Merge.
+	s1WithZeroRow := &internalpb.ExecutionExplain{
+		Group: &internalpb.ExplainSegmentGroup{
+			Operators: []*internalpb.ExplainOperatorStats{
+				{
+					Kind:     internalpb.ExplainOperatorKind_EXPLAIN_OP_STAGE1_FILTER,
+					Segments: 2,
+					RowsIn:   100,
+					RowsOut:  20,
+					Time:     &internalpb.ExplainTimeAccum{Count: 2, SumUs: 502, MinUs: 2, MaxUs: 500},
+					Conditions: []*internalpb.ExplainConditionStats{
+						{
+							ExprId:   1,
+							FieldId:  101,
+							Segments: 1,
+							RowsIn:   100,
+							RowsOut:  20,
+							IdxScan:  100,
+							EvalTime: &internalpb.ExplainTimeAccum{Count: 1, SumUs: 480, MinUs: 480, MaxUs: 480},
+						},
+					},
+				},
+			},
+		},
+	}
+	s2WithZeroRow := &internalpb.ExecutionExplain{
+		Group: &internalpb.ExplainSegmentGroup{
+			Segments:       2,
+			SealedSegments: 2,
+			RowsTotal:      100,
+			Operators: []*internalpb.ExplainOperatorStats{
+				{
+					Kind:           internalpb.ExplainOperatorKind_EXPLAIN_OP_FILTER,
+					Segments:       2,
+					CachedSegments: 1,
+					RowsIn:         100,
+					RowsOut:        20,
+					Time:           &internalpb.ExplainTimeAccum{Count: 2, SumUs: 6, MinUs: 1, MaxUs: 5},
+				},
+			},
+		},
+	}
+	mergedZeroRow := Merge(s2WithZeroRow, s1WithZeroRow)
+	zeroRowSummary := Summarize([]*internalpb.ExecutionExplain{mergedZeroRow}, map[int64]LeafInfo{
+		1: {Condition: "price > 10", Type: "range", FieldID: 101, Field: "price"},
+	})
+	require.Len(t, zeroRowSummary.Operators, 2)
+	assert.Equal(t, "stage1_filter", zeroRowSummary.Operators[0].Operator)
+	assert.Equal(t, &TimeStats{SumUs: 502, MinUs: 2, AvgUs: 251, MaxUs: 500}, zeroRowSummary.Operators[0].TimeUs)
+	assert.Equal(t, "filter", zeroRowSummary.Operators[1].Operator)
+	assert.Empty(t, zeroRowSummary.Operators[1].Conditions)
+	assert.Equal(t, &TimeStats{SumUs: 6, MinUs: 1, AvgUs: 3, MaxUs: 5}, zeroRowSummary.Operators[1].TimeUs)
+}

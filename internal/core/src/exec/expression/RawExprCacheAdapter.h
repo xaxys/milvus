@@ -86,6 +86,9 @@ class RawExprCacheAdapter final : public Expr {
     CollectIndexAccesses(std::vector<IndexAccess>& out) const override;
 
     void
+    JoinPrefetchFuture();
+
+    void
     SetExplainRecorder(ExecutionExplainRecorder* explain) override {
         Expr::SetExplainRecorder(explain);
         input_->SetExplainRecorder(explain);
