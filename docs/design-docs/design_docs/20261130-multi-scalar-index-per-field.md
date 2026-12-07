@@ -1,7 +1,7 @@
 # MEP: Multiple Scalar Indexes per Field
 
 - **Created:** 2026-11-30
-- **Status:** Stage 1 (Creation Policy & DDL Surface), Stage 2 (Load Path & Segment Lifecycle), and Stage 3 (Index Selection & Conjunction Reordering) implemented behind the `dataCoord.index.multiScalarIndex.enable` version gate (`3.1.0`)
+- **Status:** Stage 1 (Creation Policy & DDL Surface), Stage 2 (Load Path & Segment Lifecycle), Stage 3 (Index Selection & Conjunction Reordering), and Stage 4 (Query Hints) implemented behind the `dataCoord.index.multiScalarIndex.enable` version gate (`3.1.0`)
 - **Component:** Proxy, DataCoord, RootCoord, QueryCoord, QueryNode, Segcore, ParamTable
 
 ## Summary
@@ -12,8 +12,9 @@ The full feature is delivered incrementally as a multi-stage PR stack:
 
 1. **Creation Policy & DDL Surface (Stage 1):** Per-field scalar index cap, normalized duplicate detection, per-index `visible` property with hot-reloadable `AlterIndex`, backward-compatible omitted `index_name` resolution, `DescribeIndex` deterministic ordering and field/path filtering, and rolling-upgrade gating across `CreateIndex` and snapshot restore.
 2. **Load Path & Segment Lifecycle (Stage 2):** QueryView/LoadConfig visibility filtering and hot-reload refresh on `AlterIndex`, aligned Go/C++ single-index raw-column skipping policy, `(field_id, index_id)`-keyed sealed segment loading/reopening/dropping, and cold-slot-friendly static capability resolution.
-3. **Index Selection & Conjunction Reordering (Stage 3, this stage):** Pure metadata-only eligibility gating and deterministic family-priority ranking in `DetermineExecPath`, unified `PatternMatch` selection with pre-pin `NGRAM` `min_gram` filtering, ordered post-pin candidate walk across expression and value-lookup consumers, and zero-I/O `GetIndexRequirement`-driven conjunction reordering over `PeekIndexCapabilities`.
-4. **Subsequent stages (to be added to this document in follow-up PRs):** Query-time index hints (`index_hints` / `index_hint_strict`), execution explain (pipeline, timing, per-segment detail), per-index load status reporting, and Go client SDK support.
+3. **Index Selection & Conjunction Reordering (Stage 3):** Pure metadata-only eligibility gating and deterministic family-priority ranking in `DetermineExecPath`, unified `PatternMatch` selection with pre-pin `NGRAM` `min_gram` filtering, ordered post-pin candidate walk across expression and value-lookup consumers, and zero-I/O `GetIndexRequirement`-driven conjunction reordering over `PeekIndexCapabilities`.
+4. **Query Hints (Stage 4, this stage):** Priority-ordered `index_hints` and `index_hint_strict` parameters across gRPC and RESTful v2 Search, HybridSearch, and Query endpoints; on-demand singleflight name resolution and pre-dispatch validation in Proxy; hint-prioritized selection and conjunction promotion in Segcore; per-target strict enforcement on sealed segments; and isolated expression cache keys.
+5. **Subsequent stages (to be added to this document in follow-up PRs):** Execution explain (pipeline, timing, per-segment detail), per-index load status reporting, and Go client SDK support.
 
 ## Motivation
 
@@ -21,7 +22,7 @@ The full feature is delivered incrementally as a multi-stage PR stack:
 - **No safe way to stage or retire an index online:** Without a per-index `visible` switch, creating an additional scalar index on a loaded collection cannot be decoupled from exposing it to query traffic.
 - **Inconsistent `DescribeIndex` and error semantics:** Map-order `DescribeIndex` results, ignored `field_name` filters, and generic `"at most one distinct index is allowed per field"` errors (even for cross-field name collisions) must be normalized before multiple indexes coexist on one field.
 
-## Goals and Non-Goals (Stages 1–3)
+## Goals and Non-Goals (Stages 1–4)
 
 ### Goals
 
@@ -42,11 +43,16 @@ The full feature is delivered incrementally as a multi-stage PR stack:
   - Rank eligible candidates by path specificity, exactness, JSON root prefix length, operator-specific family priority (equality/`IN`, ordered range, prefix, anchored substring/suffix, two-phase LIKE/regex, and cheap value lookup), and ascending `IndexIdentity` tie-break.
   - Walk the ordered candidate list once across post-pin runtime guards (`FMINDEX` count-first cost guard, legacy `NGRAM` `CanHandle`, JSON `CastTypesOf` / path view resolution, and cheap `ValueLookup` consumers) before falling back to `RawData` / `JsonStats`.
   - Align conjunction reordering (`ReorderConjunctExpr`) with `DetermineExecPath` through a shared `GetIndexRequirement()` contract and zero-I/O `PeekIndexCapabilities`, keeping cold lazy slots unpinned while promoting single-phase exact pattern lookups and preserving two-phase LIKE batch fusion.
+- **Stage 4 (Query Hints):**
+  - Let callers steer scalar index selection with priority-ordered `index_hints` (JSON string array of index names) and optional `index_hint_strict` (`false` default for best-effort fallback; `true` for fail-fast enforcement) across gRPC and RESTful v2 Search, HybridSearch, and Query endpoints.
+  - Resolve hinted index names in Proxy on demand via context-isolated singleflight `ListIndexes`, rejecting unknown, invisible, vector, logical flat-JSON, unreferenced, or `iterative_filter`-conflicting targets deterministically under strict mode while passing through unloaded, growing, or small unindexed segments cleanly.
+  - Elevate hinted index candidates ahead of automatic family priority in Segcore without diverting PK fast-path expressions onto unhinted sibling scalar indexes or pulling row-scan `ValueLookup` expressions into hint consumption.
+  - Exclude system-injected predicates (TTL, `$namespace_id`) and rescore expressions (`BoostScoreRunner`) from user hints, and keep expression caches sound without breaking existing unhinted or non-JSON leaf cache sharing.
 
-### Non-Goals (Stages 1–3)
+### Non-Goals (Stages 1–4)
 
 - **Multiple vector indexes per field:** Vector fields retain their single-index, vector-only replacement (`indexes_to_replace`), and `visible=true` invariants.
-- **Query hints, execution explain, per-index load status, and SDK APIs:** Covered by subsequent stages in this stack, which will extend this document.
+- **Execution explain, per-index load status, and Go SDK helpers:** Covered by subsequent stages in this stack, which will extend this document.
 
 ---
 
@@ -240,6 +246,71 @@ Stage 3 is pure read-path query planning and execution inside Segcore (`exec` an
 
 ---
 
+## 4. Query Hints (`index_hints` and `index_hint_strict`)
+
+### 4.1 Request Parameters, RESTful v2 Surface, and HybridSearch Semantics
+
+- **Canonical parameter keys** ([keys.go](../../../internal/proxy/dql/keys.go), [tasks_alias.go](../../../internal/proxy/tasks_alias.go)):
+  - `IndexHintsKey = "index_hints"`: JSON array of scalar index names in priority order (for example, `["idx_ngram", "idx_sort"]`). Blank elements are ignored and duplicate names preserve first-seen order (`parseHintNamesJSON`, `dedupHintNames` in [index_hint.go](../../../internal/proxy/dql/index_hint.go)). Non-array JSON or non-string array elements (such as `null` or numbers) fail with `ErrParameterInvalid`.
+  - `IndexHintStrictKey = "index_hint_strict"`: boolean string (`"true"` / `"false"`, case-insensitive; default `false`). Any other value, including an empty string, fails with `ErrParameterInvalid`.
+- **Single top-level parameter contract:**
+  - On gRPC `Search`, `HybridSearch`, and `Query`, Proxy reads `index_hints` and `index_hint_strict` strictly from the top-level `SearchParams` / `QueryParams` `KeyValuePair` slice (not nested inside the `"params"` JSON blob).
+  - On RESTful v2 ([request_v2.go](../../../internal/distributed/proxy/httpserver/request_v2.go), [handler_v2.go](../../../internal/distributed/proxy/httpserver/handler_v2.go)), `QueryReqV2`, `SearchReqV2`, `HybridSearchReqV2`, and `SubSearchReqV2` expose typed top-level `indexHints` (`[]json.RawMessage`, where each element is strictly verified to be a JSON string so `[null]` is never coerced to `[""]`) and `indexHintStrict` (`*bool`). Passing `index_hints` or `index_hint_strict` inside `searchParams`, `search[].params`, or `rerank.params` is rejected with `ErrParameterInvalid`.
+- **HybridSearch inheritance and override (`mergeIndexHint`, `applyHybridSubSearch`, `validateHybridOuterInherited` in [index_hint.go](../../../internal/proxy/dql/index_hint.go), [task_search.go](../../../internal/proxy/dql/task_search.go)):**
+  - Outer `HybridSearch` `SearchParams` provide default hints and strictness for all sub-requests.
+  - Each sub-request may override `index_hints` (including `"[]"` to opt out of outer hints) and/or `index_hint_strict` independently.
+  - Under `strict=true`, a sub-request's own explicit hints must be referenced by that sub-request's own filter expression, whereas outer hints inherited by strict sub-requests are validated against the union of referenced filter columns across **only** the sub-requests that inherited the outer hints with `strict=true` (non-strict sub-requests do not contribute columns to `outerInheritedCols`).
+- **`iterative_filter` conflict check:** `index_hints` cannot be combined with `iterative_filter` (either `hints="iterative_filter"` or `params.hints="iterative_filter"`), because iterative filter bypasses full-segment scalar index evaluation. `isIterativeFilterSearch` ([search_util.go](../../../internal/proxy/dql/search_util.go)) parses the `"hints"` JSON field via `gjson` rather than doing a substring check on `params`, so scalar index names containing `"iterative_filter"` never misclassify `SearchType`.
+
+### 4.2 Proxy Resolution, Validation, and Singleflight Lookup
+
+- **On-demand resolution with context-isolated singleflight** ([index_hint.go](../../../internal/proxy/dql/index_hint.go), [task_query.go](../../../internal/proxy/dql/task_query.go), [task_search.go](../../../internal/proxy/dql/task_search.go)):
+  - Requests without `index_hints` incur zero metadata lookup overhead.
+  - When `index_hints` is non-empty, `resolveCollectionIndexes` calls `mixCoord.ListIndexes(collectionID)` behind a process-wide `conc.Singleflight[*collectionIndexes]` keyed by `(mixCoord, collectionID)`. The shared RPC runs under an isolated `context.Background()` with `trace.Span` propagation and a bounded `proxy.metaCacheFillTimeout` (`ProxyCfg.MetaCacheFillTimeout`) so one caller's short deadline or cancellation cannot poison concurrent followers, while each caller still honors its own `<-ctx.Done()`.
+  - Within a single `HybridSearch`, one `hintResolver` caches the fetched `collectionIndexes` across all sub-requests.
+  - On `ListIndexes` failure: caller cancellation/deadline (`ctx.Err()`) always propagates; otherwise `strict=true` fails the query with a wrapped error, while `strict=false` emits a rate-limited warning and proceeds with automatic selection.
+- **Target validation (`resolveItems`):**
+  - Unknown index name, vector-field index, `visible=false` index, or logical flat-JSON index (`indexparams.IsJSONFlatIndex` on a `JSON` schema field) fails with `ErrParameterInvalid` when `strict=true`, and logs a rate-limited warning and is skipped when `strict=false`.
+  - JSON vs. non-JSON classification follows the collection schema (`field != nil && field.GetDataType() == DataType_JSON`), and JSON hint paths are read from canonical `IndexParams` (`common.JSONPathKey`).
+- **Referenced-column check (`CollectPlanFilterColumns` in [utils.go](../../../internal/parser/planparserv2/utils.go), [json_util.go](../../../pkg/util/typeutil/json_util.go)):**
+  - RFC 6901 JSON Pointer encoding (`EscapeJSONPointerToken`, `UnescapeJSONPointerToken`, `EncodeJSONPointer`) lives in a single canonical copy in [pkg/util/typeutil/json_util.go](../../../pkg/util/typeutil/json_util.go) shared by `internal/util/typeutil`, `proxy/ddl`, `planparserv2`, and `proxy/dql`.
+  - Under `strict=true`, `CollectPlanFilterColumns` walks the compiled `PlanNode` filter AST (including `UnaryRange`, `BinaryRange`, `Term`, `Null`, `Exists`, `JsonContains`, `Compare`, `BinaryArithOpEvalRange`, `GISFunctionFilter`, `ElementFilter`, `ColumnExpr`, and `ValueExpr` children) and requires every resolved hint target (`field_id`, plus exact `json_path` for JSON fields) to appear in the filter expression; otherwise Proxy fails early before dispatching to QueryNodes.
+
+### 4.3 Wire Protocol, Segcore Hint Priority, PK/ValueLookup Scope, and Conjunction Promotion
+
+- **Proto & `PlanOptions` contract** ([plan.proto](../../../pkg/proto/plan.proto), [QueryInfo.h](../../../internal/core/src/common/QueryInfo.h), [PlanNode.h](../../../internal/core/src/query/PlanNode.h), [PlanProto.cpp](../../../internal/core/src/query/PlanProto.cpp)):
+  - `planpb.PlanOption` gains `repeated IndexHint index_hints = 3` (`message IndexHint { int64 field_id = 1; int64 index_id = 2; }`) and `bool index_hint_strict = 4`, deserialized into `PlanOptions::{index_hints, index_hint_strict}` via `ProtoParser::PlanOptionsFromProto`.
+  - `PlanOptions::index_hints` is passed directly into compiled expressions via `Expr::SetIndexHints(const std::vector<IndexHintOption>*)` ([Expr.h](../../../internal/core/src/exec/expression/Expr.h), [Expr.cpp](../../../internal/core/src/exec/expression/Expr.cpp)).
+- **Hint-first candidate ranking (`DetermineExecPath` in [IndexPathSelection.h](../../../internal/core/src/exec/expression/IndexPathSelection.h), [IndexDeclineReason.h](../../../internal/core/src/exec/expression/IndexDeclineReason.h)):**
+  - `CandidateRank` prepends `(is_hinted, -hint_rank)` ahead of `(path_score, exact_rank, root_length, FamilyPriority)` so any eligible hinted index beats every unhinted index, and earlier entries in `index_hints` beat later entries.
+  - `DeclineReason` ([IndexDeclineReason.h](../../../internal/core/src/exec/expression/IndexDeclineReason.h)) is ordered by gate specificity (`None < NoIndexOnField < JsonPathNotCovered < CapabilityMismatch < ValueTypeMismatch < CandidatesNeedRefine < LiteralNotSupported`) so `DetermineExecPath` and `SelectAndCreateIndexReader` track the most specific pre-pin or post-pin `hint_reject_reason` by direct comparison.
+  - Hinted candidates still pass every eligibility and post-pin safety gate; an incompatible hinted index is declined with its specific `DeclineReason` rather than producing wrong results.
+- **PK fast-path preservation & `ValueLookup` scope:**
+  - PK-accelerated expressions (`PhyUnaryRangeFilterExpr`, `PhyBinaryRangeFilterExpr`, `PhyTermFilterExpr` in [UnaryExpr.cpp](../../../internal/core/src/exec/expression/UnaryExpr.cpp), [BinaryRangeExpr.cpp](../../../internal/core/src/exec/expression/BinaryRangeExpr.cpp), [TermExpr.cpp](../../../internal/core/src/exec/expression/TermExpr.cpp)) only bypass `PkIndex` when a hint targets the PK field, and call `SelectAndCreateIndexReader(*req, ..., /*hinted_only=*/use_pk_fallback)` so that if no hinted index is usable on that leaf, the leaf stays on `PkIndex` instead of opening an unhinted sibling scalar index.
+  - Row-scan `ValueLookup` consumers (`ValueLookupSource`, `PhyColumnExpr`, `PhyCompareFilterExpr`, `PhyMembershipFilterExpr`, `PhyTimestamptzArithCompareExpr`) do not consume index hints (`HasHintForField` returns `false` for `RequiredReader::ValueLookup` and `TextMatch`), because per-row reverse lookup offers no index pruning over resident raw data; those expression classes override `CollectIndexAccesses` to report unindexed field accesses (`selector_checked = false`) so `strict=true` fails cleanly rather than silently passing.
+- **Conjunction reordering & element-filter offset mode:**
+  - `CanPromoteToIndexedExpr` ([Expr.cpp](../../../internal/core/src/exec/expression/Expr.cpp)) passes `expr->GetIndexHints()` into `DetermineExecPath` over zero-I/O `PeekIndexCapabilities` so hinted single-phase indexes promote properly (and hinting `NGRAM` ahead of `FMINDEX` keeps the leaf in the LIKE tier).
+  - `PhyElementFilterBitsNode` ([ElementFilterBitsNode.cpp](../../../internal/core/src/exec/operator/ElementFilterBitsNode.cpp)) checks `!expr->UsesHintedIndex()` alongside `expr->SupportOffsetInput()` before entering offset mode, so a hinted nested scalar index is not bypassed by low-selectivity offset-mode execution; `RawExprCacheAdapter` ([RawExprCacheAdapter.h](../../../internal/core/src/exec/expression/RawExprCacheAdapter.h), [RawExprCacheAdapter.cpp](../../../internal/core/src/exec/expression/RawExprCacheAdapter.cpp)) forwards both `UsesHintedIndex()` and `CollectIndexAccesses(...)`.
+
+### 4.4 Strict Validation, System-Predicate Isolation, and Expression Caching
+
+- **Per-target strict enforcement (`ExprSet::ValidateStrictIndexHints` in [Expr.cpp](../../../internal/core/src/exec/expression/Expr.cpp)):**
+  - Runs once per `ExprSet` evaluation (and up front in `PhyElementFilterBitsNode::GetOutput()` before all early returns for `first_elem == 0`, `count == 0`, and `element_offsets.empty()`). Empty segments (`active_count <= 0`) pass through.
+  - For each `(field_id, index_id)` in `plan_options.index_hints`, checks whether the segment has a matching `IndexIdentity::PreBuiltIndex(index_id)` registration in `segment->IndexRegistrations(field_id)`. Unloaded, growing, or small unindexed segments carry no such registration and pass through with normal selection.
+  - When a sealed segment has loaded the hinted index, collects `IndexAccess` records across the compiled expression tree (skipping constant-folded leaves and companion `PhyGISRefineConjunctExpr` nodes, whose coarse counterpart owns spatial index selection). If at least one access targets that `(field_id, json_path)` and **none** consumed any hinted index for that target, throws `InvalidParameter` with the most specific `DeclineReason` (or `"expression requires raw data scan"` when only unindexed expressions touched the target).
+- **System-predicate and rescore isolation:**
+  - `ITypeExpr::SetIndexHintsAllowed(bool)` / `IsIndexHintsAllowed()` ([ITypeExpr.h](../../../internal/core/src/expr/ITypeExpr.h)) marks system-injected predicates — entity TTL filters (`CreateTTLFieldFilterExpression` in [Expr.cpp](../../../internal/core/src/exec/expression/Expr.cpp)) and `$namespace_id` filters (`MergeExprWithNamespace` in [PlanProto.cpp](../../../internal/core/src/query/PlanProto.cpp)) — so `CompileExpressionImpl` binds `nullptr` hints to those subtrees and `FlattenInput` does not flatten hint-disallowed subtrees across boundaries.
+  - `BoostScoreRunner` ([BoostScoreRunner.cpp](../../../internal/core/src/rescores/BoostScoreRunner.cpp)) constructs its `ExprSet` with `apply_index_hints = false`, isolating rescore boost filters from user query hints and strict validation.
+- **Expression cache soundness (`FilterBitsNode.cpp`, `Expr.h`, `Utils.cpp`, `IndexInventory.cpp`):**
+  - Whole-filter cache keys in `BuildExprCacheKey` ([FilterBitsNode.cpp](../../../internal/core/src/exec/operator/FilterBitsNode.cpp)) derive a dedicated domain separator, the 1-bit `index_hint_strict` flag, and the field-sorted `index_hints` list (preserving intra-field priority order). Because `index_hint_strict` is part of the cache key on an immutable segment generation, a strict cache hit can only reuse a bitmap that already passed strict validation, avoiding pre-cache re-validation on cache hits.
+  - Leaf-level index cache keys (`SegmentExpr::MakeLeafCacheSignature()` in [Expr.h](../../../internal/core/src/exec/expression/Expr.h)) keep the raw `CacheSignature()` for all unhinted queries, non-JSON fields, and plain typed JSON indexes (preserving full leaf-cache and singleflight sharing across `Index` and `JsonStats`), and derive `(domain=4, pre_built_id)` **only** when `selected_index_entry_->has_json_cast_function` is `true` (specifically `DOUBLE` projections with `JSON_CAST_FUNCTION` such as `STRING_TO_DOUBLE`, propagated via `IndexRegistration::has_json_cast_function` in [FieldIndexCapability.h](../../../internal/core/src/segcore/indexing/FieldIndexCapability.h), [Utils.cpp](../../../internal/core/src/segcore/Utils.cpp), and [IndexInventory.cpp](../../../internal/core/src/segcore/indexing/IndexInventory.cpp)), preventing semantic cross-contamination between cast-function and non-cast-function indexes on the same JSON path.
+
+### 4.5 CDC / Replication (Stage 4)
+
+Stage 4 is pure read-path query parsing, planning, and execution (Proxy, RESTful v2, and Segcore). It introduces no DDL, WAL, or persisted metadata changes and requires no replication handling.
+
+---
+
 ## Compatibility, Upgrade, and Rollback
 
 - **Rolling upgrade:** `dataCoord.index.multiScalarIndex.enable` defaults to `auto` (`3.1.0`, 1-minute delay), preventing a second scalar index on any field until all cluster nodes run `3.1.0+` (older QueryNodes assert on a second scalar index per field). Operators can explicitly set `false` to keep multi-scalar creation disabled.
@@ -252,6 +323,7 @@ Stage 3 is pure read-path query planning and execution inside Segcore (`exec` an
   - Single-index fields retain existing raw-column skipping behavior (`!isPrimaryKey && indexCount == 1 && (!isStorageV3 || isVector)`).
 - **Existing callers:** Single-index workflows omitting `index_name` continue to work unchanged. Callers passing `field_name` to `DescribeIndex` now receive only that field's indexes.
 - **Query-time index selection (Stage 3):** Single-index fields retain existing operator eligibility and `RawData`/`JsonStats` fallback behavior; fields with multiple scalar indexes automatically select the highest-priority compatible index per operator and fall through ranked candidates on post-pin declines without requiring query hints.
+- **Query hints (Stage 4):** Queries that do not specify `index_hints` bypass `ListIndexes` resolution, retain identical `PlanOption` / cache keys, and preserve existing behavior. `planpb.PlanOption` adds optional fields (`index_hints`, `index_hint_strict`) that older nodes safely ignore; rolling upgrades only require Proxy and QueryNode to share Stage 4 before relying on `index_hint_strict=true`.
 - **Retired legacy scalar aliases:** `"Asceneding"` and `"marisa-trie"` are rejected across index creation and snapshot restore paths (`"Trie"` remains supported); existing persisted definitions can still be described, altered, and dropped, and the C++ `kSort` fallback remains in place until a follow-up migration cleans up any legacy metadata.
 
 ## Verification Coverage
@@ -272,3 +344,8 @@ Stage 3 is pure read-path query planning and execution inside Segcore (`exec` an
 
 - **Multi-index selection matrix, post-pin candidate walk, E2E family priority, and conjunction reordering:** [ExprMultiScalarIndexTest.cpp](../../../internal/core/src/exec/expression/ExprMultiScalarIndexTest.cpp)
 - **Unit & sealed-segment selection regressions:** [test_determine_use_index.cpp](../../../internal/core/unittest/test_determine_use_index.cpp), [ChunkedSegmentSealedTest.cpp](../../../internal/core/src/segcore/ChunkedSegmentSealedTest.cpp)
+
+### Stage 4 (Query Hints)
+
+- **Proxy hint parsing, singleflight resolution, HybridSearch inheritance, RESTful v2 validation, and JSON Pointer utilities:** [index_hint_test.go](../../../internal/proxy/dql/index_hint_test.go), [handler_v2_test.go](../../../internal/distributed/proxy/httpserver/handler_v2_test.go), [utils_test.go](../../../internal/parser/planparserv2/utils_test.go), [json_util_test.go](../../../pkg/util/typeutil/json_util_test.go)
+- **Segcore hint priority, strict enforcement, PK fallback, `ValueLookup` strict rejection, system-predicate isolation, and `STRING_TO_DOUBLE` leaf cache isolation:** [ExprMultiScalarIndexTest.cpp](../../../internal/core/src/exec/expression/ExprMultiScalarIndexTest.cpp)

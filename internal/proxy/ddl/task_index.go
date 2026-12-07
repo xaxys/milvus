@@ -31,7 +31,6 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
-	typeutil2 "github.com/milvus-io/milvus/internal/util/typeutil"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -998,7 +997,7 @@ func resolveTargetField(helper *typeutil.SchemaHelper, collectionName, fieldName
 			colInfo := identifierExpr.GetColumnExpr().GetInfo()
 			if colInfo != nil && !common.IsSystemField(colInfo.GetFieldId()) {
 				if field, err := helper.GetFieldFromID(colInfo.GetFieldId()); err == nil {
-					nestedPath := typeutil2.EncodeJSONPointer(colInfo.GetNestedPath())
+					nestedPath := typeutil.EncodeJSONPointer(colInfo.GetNestedPath())
 					if nestedPath != "" {
 						if !typeutil.IsJSONType(field.GetDataType()) {
 							return nil, "", merr.WrapErrParameterInvalidMsg(
@@ -1016,7 +1015,7 @@ func resolveTargetField(helper *typeutil.SchemaHelper, collectionName, fieldName
 			"field %s not found in collection %s", fieldName, collectionName)
 	}
 	if field.GetIsDynamic() && fieldName != field.GetName() {
-		return field, "/" + typeutil2.EscapeJSONPointerToken(fieldName), nil
+		return field, "/" + typeutil.EscapeJSONPointerToken(fieldName), nil
 	}
 	return field, "", nil
 }
@@ -1030,7 +1029,7 @@ func dynamicIndexFieldName(defaultName string, indexParams []*commonpb.KeyValueP
 	if slashIndex := strings.Index(trimmedPath, "/"); slashIndex != -1 {
 		trimmedPath = trimmedPath[:slashIndex]
 	}
-	return typeutil2.UnescapeJSONPointerToken(trimmedPath)
+	return typeutil.UnescapeJSONPointerToken(trimmedPath)
 }
 
 type GetIndexStatisticsTask struct {
