@@ -501,6 +501,7 @@ const (
 // common properties
 const (
 	MmapEnabledKey             = "mmap.enabled"
+	IndexVisibleKey            = "visible"
 	LocalFormatKey             = "local_format"
 	LoadPriorityKey            = "load_priority"
 	PartitionKeyIsolationKey   = "partitionkey.isolation"
@@ -521,6 +522,10 @@ const (
 	// it, and DescribeCollection does not return it. See
 	// internal/util/schemautil/struct_subfield_origin.go.
 	StructSubFieldAddedKey = "__struct_sub_field_added__"
+
+	// LegacyRowDomainKey marks StructArray scalar sub-field indexes built
+	// under 2.6 row-domain semantics so 3.0+ skips loading and rebuilds them.
+	LegacyRowDomainKey = "legacy_row_domain"
 
 	// query mode
 	QueryModeKey       = "query_mode"
@@ -580,6 +585,21 @@ func IsMmapIndexEnabled(kvs ...*commonpb.KeyValuePair) (bool, bool) {
 		}
 	}
 	return false, false
+}
+
+// IsIndexVisible returns whether "visible" is true and whether it was
+// explicitly set to a valid boolean. Defaults to (true, false) when unset.
+func IsIndexVisible(kvs ...*commonpb.KeyValuePair) (bool, bool) {
+	for _, kv := range kvs {
+		if kv.GetKey() == IndexVisibleKey {
+			visible, err := strconv.ParseBool(kv.GetValue())
+			if err != nil {
+				return true, false
+			}
+			return visible, true
+		}
+	}
+	return true, false
 }
 
 // GetWarmupPolicy returns the warmup policy value and whether it exists from key-value pairs
