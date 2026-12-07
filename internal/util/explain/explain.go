@@ -270,6 +270,24 @@ func mergeOperatorStats(dst, src *internalpb.ExplainOperatorStats) {
 	})
 }
 
+// AttachSegmentDetail snapshots a single-segment ExecutionExplain's group into
+// its SegmentDetails slice before worker-level Merge folds multiple segments.
+func AttachSegmentDetail(node *internalpb.ExecutionExplain, segmentID int64, isGrowing bool) {
+	if node == nil || node.GetGroup() == nil {
+		return
+	}
+	g := node.GetGroup()
+	single := proto.Clone(g).(*internalpb.ExplainSegmentGroup)
+	single.SegmentRefs = nil
+	single.SegmentDetails = nil
+	single.OmittedSegmentDetails = 0
+	g.SegmentDetails = []*internalpb.ExplainSegmentDetail{{
+		SegmentId: segmentID,
+		IsGrowing: isGrowing,
+		Group:     single,
+	}}
+}
+
 // MergeGroup merges src into dst in place, aligning physical operators by their
 // global topological ExplainOperatorKind enum.
 func MergeGroup(dst, src *internalpb.ExplainSegmentGroup) {
@@ -280,6 +298,7 @@ func MergeGroup(dst, src *internalpb.ExplainSegmentGroup) {
 	dst.SealedSegments += src.GetSealedSegments()
 	dst.GrowingSegments += src.GetGrowingSegments()
 	dst.RowsTotal += src.GetRowsTotal()
+	dst.OmittedSegmentDetails += src.GetOmittedSegmentDetails()
 
 	if len(src.GetSegmentRefs()) > 0 {
 		seen := make(map[int64]struct{}, len(dst.SegmentRefs)+len(src.SegmentRefs))
@@ -296,6 +315,38 @@ func MergeGroup(dst, src *internalpb.ExplainSegmentGroup) {
 			seen[ref.GetSegmentId()] = struct{}{}
 			dst.SegmentRefs = append(dst.SegmentRefs, proto.Clone(ref).(*internalpb.ExplainSegmentRef))
 		}
+	}
+
+	if len(src.GetSegmentDetails()) > 0 {
+		bySeg := make(map[int64]*internalpb.ExplainSegmentDetail, len(dst.SegmentDetails)+len(src.SegmentDetails))
+		for _, existing := range dst.SegmentDetails {
+			if existing != nil && existing.GetSegmentId() != 0 {
+				bySeg[existing.GetSegmentId()] = existing
+			}
+		}
+		for _, detail := range src.GetSegmentDetails() {
+			if detail == nil || detail.GetGroup() == nil {
+				continue
+			}
+			if segID := detail.GetSegmentId(); segID != 0 {
+				if existing := bySeg[segID]; existing != nil {
+					existing.IsGrowing = existing.IsGrowing || detail.GetIsGrowing()
+					if existing.Group == nil {
+						existing.Group = &internalpb.ExplainSegmentGroup{}
+					}
+					MergeGroup(existing.Group, detail.GetGroup())
+					continue
+				}
+				cloned := proto.Clone(detail).(*internalpb.ExplainSegmentDetail)
+				dst.SegmentDetails = append(dst.SegmentDetails, cloned)
+				bySeg[segID] = cloned
+				continue
+			}
+			dst.SegmentDetails = append(dst.SegmentDetails, proto.Clone(detail).(*internalpb.ExplainSegmentDetail))
+		}
+		sort.SliceStable(dst.SegmentDetails, func(i, j int) bool {
+			return dst.SegmentDetails[i].GetSegmentId() < dst.SegmentDetails[j].GetSegmentId()
+		})
 	}
 
 	if len(src.GetOperators()) == 0 {
@@ -413,19 +464,45 @@ func deriveGroupFromSubSearches(subs []*internalpb.ExplainSubSearchGroup) *inter
 			continue
 		}
 		var subTrackedSegs, subTrackedSealed, subTrackedGrowing, subTrackedRows int64
-		for _, ref := range g.GetSegmentRefs() {
-			if ref == nil {
-				continue
+		if len(g.GetSegmentRefs()) > 0 {
+			for _, ref := range g.GetSegmentRefs() {
+				if ref == nil {
+					continue
+				}
+				subTrackedSegs++
+				if ref.GetIsGrowing() {
+					subTrackedGrowing++
+				} else {
+					subTrackedSealed++
+				}
+				subTrackedRows += ref.GetRowsTotal()
+				if _, exists := seen[ref.GetSegmentId()]; !exists {
+					seen[ref.GetSegmentId()] = ref
+				}
 			}
-			subTrackedSegs++
-			if ref.GetIsGrowing() {
-				subTrackedGrowing++
-			} else {
-				subTrackedSealed++
-			}
-			subTrackedRows += ref.GetRowsTotal()
-			if _, exists := seen[ref.GetSegmentId()]; !exists {
-				seen[ref.GetSegmentId()] = ref
+		} else if len(g.GetSegmentDetails()) > 0 {
+			for _, detail := range g.GetSegmentDetails() {
+				if detail == nil || detail.GetGroup() == nil || detail.GetGroup().GetSegments() <= 0 {
+					continue
+				}
+				isGrowing := detail.GetIsGrowing() || detail.GetGroup().GetGrowingSegments() > 0
+				rows := detail.GetGroup().GetRowsTotal()
+				subTrackedSegs++
+				if isGrowing {
+					subTrackedGrowing++
+				} else {
+					subTrackedSealed++
+				}
+				subTrackedRows += rows
+				if segID := detail.GetSegmentId(); segID != 0 {
+					if _, exists := seen[segID]; !exists {
+						seen[segID] = &internalpb.ExplainSegmentRef{
+							SegmentId: segID,
+							RowsTotal: rows,
+							IsGrowing: isGrowing,
+						}
+					}
+				}
 			}
 		}
 		if u := g.GetSegments() - subTrackedSegs; u > maxUSegs {
