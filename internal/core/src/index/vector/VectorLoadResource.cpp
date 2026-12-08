@@ -27,6 +27,7 @@
 #include "index/vector/VectorIndexValidDataUtils.h"
 #include "index/vector/VectorLoadParamUtils.h"
 #include "index/vector/VectorTypeUtils.h"
+#include "knowhere/comp/index_param.h"
 #include "knowhere/comp/knowhere_check.h"
 #include "knowhere/emb_list_utils.h"
 #include "knowhere/expected.h"
@@ -34,6 +35,7 @@
 #include "knowhere/operands.h"
 #include "knowhere/utils.h"
 #include "log/Log.h"
+#include "storage/LoadConfig.h"
 
 namespace milvus::index {
 
@@ -92,6 +94,11 @@ ThrowVectorEstimateError(
 bool
 VectorUsesDiskLoad(const IndexType& index_type, IndexVersion index_version) {
     return knowhere::UseDiskLoad(index_type, index_version);
+}
+
+bool
+IsCardinalTieredIndex(const Config& params) {
+    return params.at(INDEX_TYPE) == knowhere::IndexEnum::INDEX_CARDINAL_TIERED;
 }
 
 LoadResourceRequest
@@ -166,7 +173,8 @@ VecIndexLoadResource(DataType field_type,
     if (VectorUsesDiskLoad(index_type, index_version) || mmaped) {
         request.max_disk_cost = estimated.diskCost;
         request.max_memory_cost = std::max<uint64_t>(
-            estimated.memoryCost, DEFAULT_FIELD_MAX_MEMORY_LIMIT);
+            estimated.memoryCost,
+            storage::LoadVectorIndexMemoryEstimateFloorBytes());
     } else {
         request.max_memory_cost =
             SaturatingMultiply(uint64_t{2}, estimated.memoryCost);

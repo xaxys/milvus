@@ -199,6 +199,7 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	}
 	cLoadFieldDataReadWindowSizeBytes := C.int64_t(paramtable.Get().QueryNodeCfg.LoadFieldDataReadWindowSizeBytes.GetAsInt64())
 	C.SetLoadFieldDataReadWindowSizeBytes(cLoadFieldDataReadWindowSizeBytes)
+	C.SetLoadVectorIndexMemoryEstimateFloorBytes(C.uint64_t(paramtable.Get().QueryNodeCfg.LoadVectorIndexMemoryEstimateFloorBytes.GetAsInt64()))
 	enableParquetStatsSkipIndex := paramtable.Get().CommonCfg.ParquetStatsSkipIndex.GetAsBool()
 	C.SetDefaultEnableParquetStatsSkipIndex(C.bool(enableParquetStatsSkipIndex))
 

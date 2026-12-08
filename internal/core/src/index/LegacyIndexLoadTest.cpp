@@ -34,6 +34,7 @@
 #include "common/Geometry.h"
 #include "common/OpContext.h"
 #include "common/Slice.h"
+#include "common/init_c.h"
 #include "folly/ScopeGuard.h"
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/executors/InlineExecutor.h>
@@ -69,6 +70,7 @@
 #include "storage/LocalFileIOPool.h"
 #include "storage/LegacyIndexFileIO.h"
 #include "storage/FileWriter.h"
+#include "storage/LoadConfig.h"
 #include "storage/Util.h"
 #include "storage/artifact/FileSink.h"
 #include "test_utils/AsyncLoadTestUtils.h"
@@ -1707,6 +1709,12 @@ TEST_F(LegacyIndexLoadTest, MidReadCancellationDrainsThenRetriesSameSlot) {
 }
 
 TEST_F(LegacyIndexLoadTest, VectorHeapAndMmapPreserveNullableAndAllNullRows) {
+    constexpr uint64_t mib = 1024 * 1024;
+    const auto previous_floor =
+        storage::LoadVectorIndexMemoryEstimateFloorBytes();
+    auto restore = folly::makeGuard(
+        [&] { SetLoadVectorIndexMemoryEstimateFloorBytes(previous_floor); });
+    SetLoadVectorIndexMemoryEstimateFloorBytes(32 * mib);
     for (bool all_null : {false, true}) {
         for (bool mmap : {false, true}) {
             SCOPED_TRACE(all_null);
@@ -1741,15 +1749,25 @@ TEST_F(LegacyIndexLoadTest, VectorHeapAndMmapPreserveNullableAndAllNullRows) {
             Persist(*std::move(*builder).Build(input));
             auto options = Options(adapted.params, mmap);
             LoadResourceRequest base{};
-            base.final_memory_cost = 128;
-            base.max_memory_cost = 128;
+            base.final_memory_cost = all_null ? 128 : 48 * mib;
+            base.max_memory_cost =
+                mmap ? std::max(base.final_memory_cost, 32 * mib)
+                     : 2 * base.final_memory_cost;
             auto source = Run(
                 storage::V1RemoteSource::OpenAsync(context_, paths_, options));
+            const auto bytes =
+                Run(source->InspectLoadBytesAsync(source->EntryNames(), mmap));
             const auto estimate = Run(LegacyVectorFileLoadResourceAsync(
                 base, false, options, *source));
+            const auto load_memory =
+                mmap ? base.max_memory_cost +
+                           Run(source->EntrySizeAsync(VALID_DATA_COUNT_KEY)) +
+                           Run(source->EntrySizeAsync(VALID_DATA_KEY))
+                     : base.max_memory_cost + bytes.payload +
+                           storage::FileWriter::MAX_BUFFER_SIZE;
             EXPECT_EQ(estimate.final_memory_cost, base.final_memory_cost);
-            EXPECT_GT(estimate.max_memory_cost,
-                      base.max_memory_cost + values.size() * sizeof(float));
+            EXPECT_EQ(estimate.max_memory_cost,
+                      load_memory + bytes.transient + bytes.directory);
 
             auto reader =
                 LoaderRegistry::Instance()

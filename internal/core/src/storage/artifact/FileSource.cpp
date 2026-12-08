@@ -1190,7 +1190,8 @@ V1RemoteSource::ReadEntriesToLocalDirAsync(
 }
 
 folly::coro::Task<V1RemoteSource::LoadBytes>
-V1RemoteSource::InspectLoadBytesAsync(const std::vector<std::string>& names) {
+V1RemoteSource::InspectLoadBytesAsync(const std::vector<std::string>& names,
+                                      bool writes_to_local_files) {
     LoadBytes result;
     std::vector<std::string> paths;
     size_t count = 0;
@@ -1206,6 +1207,15 @@ V1RemoteSource::InspectLoadBytesAsync(const std::vector<std::string>& names) {
             result.payload, uint64_t{file.info.payload_bytes});
         result.transient = milvus::SaturatingAdd(
             result.transient, uint64_t{file.info.TotalTransientBytes()});
+        if (writes_to_local_files && !file.info.raw_payload) {
+            // Raw ranges already include their possible direct-write copy.
+            // Encoded entries can keep the decoded bytes alive during this copy.
+            constexpr auto alignment = FileWriter::ALIGNMENT_BYTES;
+            const auto payload = file.info.payload_bytes;
+            const auto padding = (alignment - payload % alignment) % alignment;
+            result.transient = milvus::SaturatingAdd(
+                result.transient, uint64_t{payload + padding});
+        }
     }
     // Directory maps and slice names survive across payload reads. Bound the
     // parsed representation from its encoded metadata and owned path strings.

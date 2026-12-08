@@ -30,6 +30,9 @@ namespace milvus::index {
 bool
 VectorUsesDiskLoad(const IndexType& index_type, IndexVersion index_version);
 
+bool
+IsCardinalTieredIndex(const Config& params);
+
 LoadResourceRequest
 VecIndexLoadResource(DataType field_type,
                      DataType element_type,

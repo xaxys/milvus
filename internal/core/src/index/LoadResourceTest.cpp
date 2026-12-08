@@ -27,6 +27,7 @@
 #include "index/Meta.h"
 #include "index/scalar/bitmap/BitmapIndexArtifact.h"
 #include "index/scalar/bsi/BitSlicedIndexArtifact.h"
+#include "knowhere/version.h"
 #include "monitor/Monitor.h"
 #include "index/scalar/spatial/RTreeIndexReader.h"
 #include "storage/EntryStreamUtils.h"
@@ -415,14 +416,58 @@ TEST_F(IndexMetadataContextTest, AsyncCancellationDrainsIssuedMetadataRead) {
     }
 }
 
+TEST(VectorLoadResourceTest, ConfiguredFloorAppliesToMmapAndDiskIndexes) {
+    constexpr uint64_t mib = 1024 * 1024;
+    const auto previous_floor =
+        storage::LoadVectorIndexMemoryEstimateFloorBytes();
+    auto restore = folly::makeGuard([&] {
+        storage::SetLoadVectorIndexMemoryEstimateFloorBytes(previous_floor);
+    });
+    const auto estimate =
+        [](const std::string& type, bool mmap, uint64_t size) {
+            return IndexLoadResource(
+                DataType::VECTOR_FLOAT,
+                DataType::NONE,
+                knowhere::Version::GetCurrentVersion().VersionNumber(),
+                size,
+                {{INDEX_TYPE, type}, {METRIC_TYPE, "L2"}},
+                mmap,
+                256,
+                4);
+        };
+    for (const auto floor : {128 * mib, 32 * mib}) {
+        SCOPED_TRACE(floor);
+        storage::SetLoadVectorIndexMemoryEstimateFloorBytes(floor);
+        const auto mmap = estimate("FLAT", true, mib);
+        EXPECT_EQ(mmap.max_memory_cost, floor);
+        const auto heap = estimate("FLAT", false, mib);
+        EXPECT_EQ(heap.max_memory_cost, 2 * mib);
+#ifdef BUILD_DISK_ANN
+        const auto small_disk = estimate("DISKANN", false, mib);
+        EXPECT_EQ(small_disk.max_memory_cost, floor);
+        const auto large_disk = estimate("DISKANN", false, 1024 * mib);
+        EXPECT_GT(large_disk.final_memory_cost, floor);
+        EXPECT_EQ(large_disk.max_memory_cost, large_disk.final_memory_cost);
+#endif
+    }
+}
+
 TEST(LegacyLoadResourceTest, SegmentMetadataPreservesFileAwareEstimates) {
+    constexpr uint64_t floor = 32 * 1024 * 1024;
+    const auto previous_floor =
+        storage::LoadVectorIndexMemoryEstimateFloorBytes();
+    auto restore = folly::makeGuard([&] {
+        storage::SetLoadVectorIndexMemoryEstimateFloorBytes(previous_floor);
+    });
+    storage::SetLoadVectorIndexMemoryEstimateFloorBytes(floor);
     ResourceFixture fixture;
     storage::MemFileManagerImpl manager(fixture.context);
     BinarySet payload;
     payload.Append(
         "index_data", std::shared_ptr<uint8_t[]>(new uint8_t[4096]()), 4096);
     ASSERT_TRUE(manager.AddFile(payload));
-    for (bool vector : {false, true}) {
+    for (const auto [vector, mmap] :
+         {std::pair{false, false}, {true, false}, {true, true}}) {
         auto schema = std::make_shared<Schema>();
         const auto field =
             vector ? schema->AddDebugField(
@@ -444,7 +489,7 @@ TEST(LegacyLoadResourceTest, SegmentMetadataPreservesFileAwareEstimates) {
         for (const auto& [key, value] : std::map<std::string, std::string>{
                  {INDEX_TYPE, vector ? "FLAT" : ASCENDING_SORT},
                  {METRIC_TYPE, "L2"},
-                 {"mmap.enabled", "false"}}) {
+                 {"mmap.enabled", mmap ? "true" : "false"}}) {
             auto* param = index->add_index_params();
             param->set_key(key);
             param->set_value(value);
@@ -461,14 +506,18 @@ TEST(LegacyLoadResourceTest, SegmentMetadataPreservesFileAwareEstimates) {
                                                info.enable_mmap,
                                                info.num_rows,
                                                info.dim);
+        if (mmap) {
+            ASSERT_EQ(generic.max_memory_cost, floor);
+        }
         for (bool async : {false, true}) {
-            SCOPED_TRACE(::testing::Message()
-                         << "vector=" << vector << " async=" << async);
+            SCOPED_TRACE(::testing::Message() << "vector=" << vector << " mmap="
+                                              << mmap << " async=" << async);
             fixture.context.use_async_load = async;
             auto expected = generic;
             if (async) {
                 storage::LoadOptions options;
                 options.params = Config(info.index_params);
+                options.enable_mmap = info.enable_mmap;
                 auto estimate =
                     [&]() -> folly::coro::Task<LoadResourceRequest> {
                     auto source = co_await storage::V1RemoteSource::OpenAsync(

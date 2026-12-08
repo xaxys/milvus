@@ -704,10 +704,13 @@ LegacyVectorFileLoadResourceAsync(LoadResourceRequest request,
                                   bool disk_family,
                                   const storage::LoadOptions& options,
                                   storage::V1RemoteSource& source) {
+    const bool memory_mmap =
+        !disk_family && options.enable_mmap &&
+        KnowhereMmapSupported(options.params.at(INDEX_TYPE).get<std::string>());
     const auto names = disk_family
                            ? VectorDiskLoader::AsyncEntryNames(source, options)
                            : source.EntryNames();
-    auto bytes = co_await source.InspectLoadBytesAsync(names);
+    auto bytes = co_await source.InspectLoadBytesAsync(names, memory_mmap);
     if (disk_family && source.HasEntry(VALID_DATA_KEY) &&
         std::find(names.begin(), names.end(), VALID_DATA_KEY) == names.end()) {
         const auto rows = ParseInt64Param(options.params.at(INDEX_NUM_ROWS_KEY),
@@ -724,20 +727,58 @@ LegacyVectorFileLoadResourceAsync(LoadResourceRequest request,
             SaturatingAdd(SaturatingMultiply(payload, uint64_t{20}),
                           uint64_t{64 * 1024}));
     }
-    // BinarySet payloads coexist with native Deserialize state. For native
-    // stream backends, names contains only eagerly prepared sidecars.
-    const bool memory_mmap =
-        !disk_family && options.enable_mmap &&
-        KnowhereMmapSupported(options.params.at(INDEX_TYPE).get<std::string>());
-    const auto retained = memory_mmap ? uint64_t{0} : bytes.payload;
-    const auto scratch = SaturatingAdd(
-        bytes.transient,
-        SaturatingAdd(
-            bytes.directory,
-            SaturatingAdd(retained,
-                          uint64_t{storage::FileWriter::MAX_BUFFER_SIZE})));
+    uint64_t retained = bytes.payload;
+    if (memory_mmap) {
+        // Positioned writes are covered by the per-file scratch estimate.
+        // Validity and empty-list offsets still use in-memory payloads.
+        retained = 0;
+        for (const auto* name : {VALID_DATA_COUNT_KEY,
+                                 VALID_DATA_KEY,
+                                 EMPTY_EMB_LIST_OFFSETS_KEY}) {
+            if (source.HasEntry(name)) {
+                retained =
+                    SaturatingAdd(retained,
+                                  static_cast<uint64_t>(
+                                      co_await source.EntrySizeAsync(name)));
+            }
+        }
+    } else {
+        uint64_t scratch = storage::FileWriter::MAX_BUFFER_SIZE;
+        if (disk_family && options.estimated_bytes > 0 &&
+            IsCardinalTieredIndex(options.params) &&
+            ReadNullableDataTypeParam(options.params, "field_type") !=
+                DataType::VECTOR_ARRAY) {
+            const auto is_engine_file = [](const std::string& name) {
+                return name != VALID_DATA_KEY &&
+                       name != EMPTY_EMB_LIST_OFFSETS_KEY;
+            };
+            // The existing native-stream probe omits engine files from the
+            // eager reads. Metadata-only artifacts have no engine file at all.
+            if (std::ranges::none_of(names, is_engine_file) &&
+                std::ranges::any_of(source.EntryNames(), is_engine_file)) {
+                const auto rows = GetValueFromConfig<int64_t>(
+                                      options.params, INDEX_NUM_ROWS_KEY)
+                                      .value_or(0);
+                if (rows > 0) {
+                    constexpr uint64_t other_metadata_bytes = 1024 * 1024;
+                    const auto id_map_bytes = SaturatingMultiply(
+                        static_cast<uint64_t>(rows), sizeof(int32_t));
+                    const auto metadata_bytes = std::min(
+                        static_cast<uint64_t>(options.estimated_bytes),
+                        SaturatingAdd(other_metadata_bytes, id_map_bytes));
+                    // Allow for metadata decoding and the rebuilt forward map.
+                    scratch = SaturatingAdd(
+                        SaturatingMultiply(metadata_bytes, uint64_t{2}),
+                        id_map_bytes);
+                }
+            }
+        }
+        retained = SaturatingAdd(retained, scratch);
+    }
     request.max_memory_cost = SaturatingAdd(
-        std::max(request.max_memory_cost, request.final_memory_cost), scratch);
+        std::max(request.max_memory_cost, request.final_memory_cost),
+        SaturatingAdd(bytes.transient,
+                      SaturatingAdd(bytes.directory, retained)));
     co_return request;
 }
 

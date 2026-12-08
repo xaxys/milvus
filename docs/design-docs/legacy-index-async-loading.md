@@ -249,6 +249,13 @@ sidecars. Native disk-stream engine files remain covered by Knowhere's existing
 resource estimate. Request-owned buffers are not assigned to shared scratch
 reservations.
 
+For mmap and disk vector indexes, the base memory estimate is the larger of
+Knowhere's estimate and `queryNode.segcore.load.index.vectorMemoryEstimateFloorBytes`
+(128 MiB by default, read at startup). The same floor applies to synchronous
+and asynchronous loads. For asynchronous mmap loads served by the memory
+backend, the estimate also counts the source directory, retained validity and
+empty-list offsets, and file-specific read, decode and positioned-write scratch.
+
 SegmentLoadInfo uses generic estimates to derive raw-data capabilities only.
 It leaves the load resource override unset so the translator's file-aware
 estimate reaches cache admission. Explicit caller-provided overrides retain

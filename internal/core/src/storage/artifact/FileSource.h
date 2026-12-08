@@ -171,8 +171,10 @@ class V1RemoteSource final : public FileSource {
 
     // Inspect only the requested logical entries. Never fetch engine payloads;
     // callers exclude native remote-stream entries from admission estimates.
+    // File outputs can also need an aligned copy of a decoded legacy payload.
     folly::coro::Task<LoadBytes>
-    InspectLoadBytesAsync(const std::vector<std::string>& names);
+    InspectLoadBytesAsync(const std::vector<std::string>& names,
+                          bool writes_to_local_files = false);
 
     ~V1RemoteSource() override;
 
