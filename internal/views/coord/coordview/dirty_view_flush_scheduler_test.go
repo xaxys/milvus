@@ -274,7 +274,7 @@ func TestDirtyViewFlushSchedulerRunsDifferentShardsConcurrently(t *testing.T) {
 		started: make(chan struct{}, 2),
 		release: make(chan struct{}),
 	}
-	nodeScheduler := nodescheduler.New(2)
+	nodeScheduler := nodescheduler.New(4)
 	t.Cleanup(nodeScheduler.Close)
 	scheduler := newDirtyViewFlushScheduler(catalog, newMockSyncer(), 1, nodeScheduler)
 	t.Cleanup(scheduler.Close)
@@ -298,7 +298,7 @@ func TestDirtyViewFlushSchedulerSerializesSameShard(t *testing.T) {
 		started: make(chan struct{}, 2),
 		release: make(chan struct{}),
 	}
-	nodeScheduler := nodescheduler.New(2)
+	nodeScheduler := nodescheduler.New(4)
 	t.Cleanup(nodeScheduler.Close)
 	scheduler := newDirtyViewFlushScheduler(catalog, newMockSyncer(), 1, nodeScheduler)
 	t.Cleanup(scheduler.Close)

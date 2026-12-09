@@ -130,7 +130,7 @@ func (h *ageTasks) Pop() any {
 	return entry
 }
 
-const priorityBands = 3
+const priorityBands = 4
 
 func priorityBand(priority int32) int {
 	switch {
@@ -138,13 +138,15 @@ func priorityBand(priority int32) int {
 		return 0
 	case priority < 0:
 		return 1
-	default:
+	case priority < 10:
 		return 2
+	default:
+		return 3
 	}
 }
 
 func (s *nodeScheduler) canRunLocked(band int) bool {
-	percentages := [priorityBands]int{50, 75, 100}
+	percentages := [priorityBands]int{30, 40, 50, 100}
 	for i := band; i < priorityBands; i++ {
 		// Divide first to avoid overflowing at large concurrency values.
 		limit := max(1, s.concurrency/100*percentages[i]+s.concurrency%100*percentages[i]/100)

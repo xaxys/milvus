@@ -13,7 +13,7 @@ import (
 
 func TestDataTaskPressurePromotion(t *testing.T) {
 	for _, beforeSubmit := range []bool{false, true} {
-		scheduler := nodescheduler.New(4)
+		scheduler := nodescheduler.New(8)
 		started := make(chan struct{}, 4)
 		hold := taskFunc(func(ctx context.Context) error {
 			started <- struct{}{}

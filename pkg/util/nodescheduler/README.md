@@ -66,18 +66,16 @@ Priority bands impose cumulative limits on running attempts:
 
 | Priority | Maximum running tasks at this priority or below | Current use |
 | --- | --- | --- |
-| -20 through -10 | 50% of workers | Reserved for lower-priority background work |
-| -9 through -1 | 75% of workers | Ordinary data tasks (-5) |
-| 0 through 20 | 100% of workers | Build/Ready (0), Release (5), pressure-triggered data (5) |
+| -20 through -10 | 30% of workers | Lower-priority background work |
+| -9 through -1 | 40% of workers | Ordinary data tasks (-5) |
+| 0 through 9 | 50% of workers | Build/Ready (0), Release (5), pressure-triggered data (5) |
+| 10 through 20 | 100% of workers | Urgent QueryView preparation (10–20) |
 
-Only negative priorities impose an additional cap. Each limit is rounded down,
-with a minimum of one worker. With 20 workers, the cumulative limits are 10, 15
-and 20. Higher-priority tasks can consume unused capacity; negative-priority
-work cannot borrow beyond its cap even when no higher-priority work is pending.
-Default (0) and positive-priority workloads can use the entire pool. The 75% cap
-includes all tasks in the 50% band; it is not a separate allocation.
-Small pools can have identical limits in adjacent bands; a one-worker pool has
-no reserved capacity. Fairness never bypasses a worker limit.
+The limits are rounded down with a minimum of one worker. Each limit includes
+all tasks in lower bands. With 300 workers the cumulative limits are 90, 120,
+150 and 300. Higher-priority tasks can consume unused capacity in the lower
+bands. Small pools can have identical limits in adjacent bands. Fairness never
+bypasses a worker limit.
 
 An attempt is charged to its band when dispatched, until it returns. Changing
 its priority while running does not move that charge or preempt it; the next
@@ -99,9 +97,8 @@ context, not the task's execution error. Close drains queued/delayed tasks and
 waits for running workers. Terminal handles detach cancellation and priority
 callbacks so retaining a handle does not retain its task or scheduler.
 
-The ready queue uses an indexed priority heap and three indexed age heaps, one
-per band. Fairness examines at most three age-heap roots, without scanning blocked
-backlogs. Submit,
+The ready queue uses an indexed priority heap and one indexed age heap per band.
+Fairness examines the age-heap roots without scanning blocked backlogs. Submit,
 reprioritization, dispatch and removal cost O(log N), with O(N) pending storage.
 Delayed retries keep their separate indexed deadline heap and single timer.
 Priority adds no worker, per-task goroutine or timer.

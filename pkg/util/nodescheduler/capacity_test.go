@@ -65,7 +65,7 @@ func TestCumulativeWorkerLimits(t *testing.T) {
 	for _, band := range []struct {
 		priority int32
 		count    int
-	}{{-10, 10}, {-5, 5}, {0, 5}} {
+	}{{-10, 6}, {-5, 2}, {9, 2}, {10, 10}} {
 		for range band.count {
 			_, started, _ := holdCapacity(t, s, band.priority)
 			awaitCapacityStart(t, started)
@@ -83,11 +83,37 @@ func TestCumulativeWorkerLimits(t *testing.T) {
 	s.mu.Lock()
 	running := s.running
 	s.mu.Unlock()
-	require.Equal(t, [priorityBands]int{10, 15, 20}, running)
+	require.Equal(t, [priorityBands]int{6, 8, 10, 20}, running)
+}
+
+func TestEmergencyReserveAdmitsPriorityTen(t *testing.T) {
+	s := New(4)
+	defer s.Close()
+	for range 2 {
+		_, started, _ := holdCapacity(t, s, 9)
+		awaitCapacityStart(t, started)
+	}
+	_, ordinary, _ := holdCapacity(t, s, 9)
+	s.mu.Lock()
+	s.priorityDispatches = priorityBurst
+	s.mu.Unlock()
+	for range 2 {
+		_, emergency, _ := holdCapacity(t, s, 10)
+		awaitCapacityStart(t, emergency)
+	}
+	select {
+	case <-ordinary:
+		t.Fatal("ordinary task used the reserved slot")
+	default:
+	}
+	s.mu.Lock()
+	running := s.running
+	s.mu.Unlock()
+	require.Equal(t, [priorityBands]int{0, 0, 2, 4}, running)
 }
 
 func TestPriorityChangePreservesRunningAdmission(t *testing.T) {
-	s := New(4)
+	s := New(8)
 	defer s.Close()
 	first, started, release := holdCapacity(t, s, -10)
 	awaitCapacityStart(t, started)
@@ -101,19 +127,17 @@ func TestPriorityChangePreservesRunningAdmission(t *testing.T) {
 	s.mu.Lock()
 	running := s.running
 	s.mu.Unlock()
-	require.Equal(t, [priorityBands]int{2, 3, 3}, running,
+	require.Equal(t, [priorityBands]int{2, 3, 3, 3}, running,
 		"running priority updates must not free the original band's slot")
 	release()
 	awaitCapacityStart(t, low)
 }
 
 func TestFairnessSkipsCapacityBlockedTasks(t *testing.T) {
-	s := New(4)
+	s := New(5)
 	defer s.Close()
-	for range 2 {
-		_, started, _ := holdCapacity(t, s, -10)
-		awaitCapacityStart(t, started)
-	}
+	_, started, _ := holdCapacity(t, s, -10)
+	awaitCapacityStart(t, started)
 	_, low, _ := holdCapacity(t, s, -20)
 	s.mu.Lock()
 	s.priorityDispatches = priorityBurst
@@ -128,7 +152,7 @@ func TestFairnessSkipsCapacityBlockedTasks(t *testing.T) {
 }
 
 func TestCapacityResizeDoesNotPreempt(t *testing.T) {
-	s := New(4)
+	s := New(7)
 	defer s.Close()
 	first, started, releaseFirst := holdCapacity(t, s, -10)
 	awaitCapacityStart(t, started)
@@ -149,7 +173,7 @@ func TestCapacityResizeDoesNotPreempt(t *testing.T) {
 	require.NoError(t, second.Wait(ctx))
 	awaitCapacityStart(t, queued)
 	_, next, _ := holdCapacity(t, s, -10)
-	s.resize(4)
+	s.resize(7)
 	awaitCapacityStart(t, next)
 }
 
@@ -158,10 +182,12 @@ func TestWorkerLimitRounding(t *testing.T) {
 		workers int
 		limits  [priorityBands]int
 	}{
-		{1, [priorityBands]int{1, 1, 1}},
-		{2, [priorityBands]int{1, 1, 2}},
-		{3, [priorityBands]int{1, 2, 3}},
-		{10, [priorityBands]int{5, 7, 10}},
+		{1, [priorityBands]int{1, 1, 1, 1}},
+		{2, [priorityBands]int{1, 1, 1, 2}},
+		{3, [priorityBands]int{1, 1, 1, 3}},
+		{4, [priorityBands]int{1, 1, 2, 4}},
+		{10, [priorityBands]int{3, 4, 5, 10}},
+		{300, [priorityBands]int{90, 120, 150, 300}},
 	} {
 		s := &nodeScheduler{concurrency: tc.workers}
 		for band, limit := range tc.limits {
@@ -179,7 +205,7 @@ func TestWorkerLimitRounding(t *testing.T) {
 }
 
 func TestDelayedAttemptReleasesBandCapacity(t *testing.T) {
-	s := New(4)
+	s := New(7)
 	defer s.Close()
 	_, started, _ := holdCapacity(t, s, -10)
 	awaitCapacityStart(t, started)
@@ -199,7 +225,7 @@ func TestDelayedAttemptReleasesBandCapacity(t *testing.T) {
 	s.mu.Lock()
 	running, delayedCount := s.running, len(s.delayed)
 	s.mu.Unlock()
-	require.Equal(t, [priorityBands]int{2, 2, 2}, running)
+	require.Equal(t, [priorityBands]int{2, 2, 2, 2}, running)
 	require.Equal(t, 1, delayedCount)
 	delayed.Cancel()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
@@ -213,29 +239,23 @@ func TestDelayedAttemptReleasesBandCapacity(t *testing.T) {
 	require.Equal(t, [priorityBands]int{}, s.running)
 }
 
-func TestNonnegativePrioritiesUseEntirePool(t *testing.T) {
-	for _, priority := range []int32{0, 1, 5, 20} {
-		s := New(4)
-		for range 4 {
-			_, started, _ := holdCapacity(t, s, priority)
-			awaitCapacityStart(t, started)
-		}
-		s.Close()
-	}
-	// Existing callers that supply no option retain their full concurrency.
-	s := New(4)
+func TestDefaultPriorityUsesOrdinarySlots(t *testing.T) {
+	s := New(5)
 	defer s.Close()
-	started := make(chan struct{}, 4)
-	for range 4 {
+	started := make(chan struct{}, 5)
+	for range 5 {
 		s.Submit(TaskFunc(func(ctx context.Context) error {
 			started <- struct{}{}
 			<-ctx.Done()
 			return nil
 		}))
 	}
-	for range 4 {
+	for range 2 {
 		awaitCapacityStart(t, started)
 	}
+	_, emergency, _ := holdCapacity(t, s, 10)
+	awaitCapacityStart(t, emergency)
+	require.Empty(t, started)
 }
 
 func TestPriorityBandBoundaries(t *testing.T) {
@@ -245,6 +265,8 @@ func TestPriorityBandBoundaries(t *testing.T) {
 			expected = 0
 		} else if priority < 0 {
 			expected = 1
+		} else if priority >= 10 {
+			expected = 3
 		}
 		require.Equal(t, expected, priorityBand(priority))
 	}

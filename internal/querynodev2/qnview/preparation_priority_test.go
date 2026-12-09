@@ -94,14 +94,15 @@ func TestSegmentResourceCatchupPublishesReadyWithFullScheduler(t *testing.T) {
 		default:
 			t.Fatal("Ready did not reach the View while all scheduler slots were occupied")
 		}
-		require.Equal(t, 1, f.prepares, "ordinary preparation must wait for scheduler capacity")
+		close(releaseHigh)
+		synctest.Wait()
+		require.Equal(t, 1, f.prepares, "the ordinary binding must wait for an ordinary slot")
 		require.False(t, ordinary.reported)
 
-		close(releaseHigh)
+		close(releaseOrdinary)
 		require.NoError(t, load.Wait(t.Context()))
 		require.True(t, ordinary.reported)
 		require.Equal(t, 2, f.prepares)
-		close(releaseOrdinary)
 	})
 }
 

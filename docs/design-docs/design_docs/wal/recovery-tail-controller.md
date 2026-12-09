@@ -253,6 +253,7 @@ publication through AckTracker's continuously completed TimeTick. Later unrelate
 remains at -5; ordinary stall, size, age and explicit-flush triggers do not promote
 it. No running attempt is preempted and no retry deadline is shortened.
 
-The node scheduler caps all negative-priority work cumulatively at 75% of workers,
-with a further 50% cap for priorities at or below -10. Zero and positive priorities
-have no extra cap. ACK uses 20, Release uses 5, and QueryView Build/Ready uses 0.
+The [NodeScheduler worker limits](../../../../pkg/util/nodescheduler/README.md#worker-limits)
+define the cumulative capacity for each priority band. Release uses priority 5.
+QueryView Build/Ready uses the View priority, which defaults to 0.
+Broadcast ACKs run on their own goroutines outside NodeScheduler.
