@@ -29,9 +29,13 @@ import (
 
 const (
 	LevelSummary = "summary"
+	LevelDetail  = "detail"
 
 	FormatText = "text"
 	FormatJSON = "json"
+
+	SegmentStateSealed  = "sealed"
+	SegmentStateGrowing = "growing"
 
 	kindQuery            = "query"
 	kindSubSearch        = "sub_search"
@@ -167,15 +171,25 @@ func (op OpSummary) timeSamples() int {
 	return op.Segments
 }
 
+// SegmentDetail is the per-segment operator pipeline breakdown emitted when
+// explain level is "detail".
+type SegmentDetail struct {
+	SegmentID int64       `json:"segment_id"`
+	State     string      `json:"state"`
+	RowsTotal int64       `json:"rows_total"`
+	Operators []OpSummary `json:"operators,omitempty"`
+}
+
 // SubSearchSummary is the per-sub-request operator pipeline summary for HybridSearch.
 type SubSearchSummary struct {
-	SubReqIndex     int         `json:"sub_req_index"`
-	AnnsField       string      `json:"anns_field"`
-	Segments        int         `json:"segments"`
-	SealedSegments  int         `json:"sealed_segments"`
-	GrowingSegments int         `json:"growing_segments"`
-	RowsTotal       int64       `json:"rows_total"`
-	Operators       []OpSummary `json:"operators"`
+	SubReqIndex     int             `json:"sub_req_index"`
+	AnnsField       string          `json:"anns_field"`
+	Segments        int             `json:"segments"`
+	SealedSegments  int             `json:"sealed_segments"`
+	GrowingSegments int             `json:"growing_segments"`
+	RowsTotal       int64           `json:"rows_total"`
+	Operators       []OpSummary     `json:"operators"`
+	SegmentDetails  []SegmentDetail `json:"segments_detail,omitempty"`
 }
 
 // Summary is the client-visible execution summary of one Search, HybridSearch,
@@ -187,6 +201,7 @@ type Summary struct {
 	GrowingSegments int                `json:"growing_segments"`
 	RowsTotal       int64              `json:"rows_total"`
 	Operators       []OpSummary        `json:"operators,omitempty"`
+	SegmentDetails  []SegmentDetail    `json:"segments_detail,omitempty"`
 	SubSearches     []SubSearchSummary `json:"sub_searches,omitempty"`
 }
 
@@ -248,22 +263,96 @@ func leavesForSubReq(leaves map[int64]LeafInfo, subReqIndex int) map[int64]LeafI
 	return out
 }
 
-// Summarize builds the final Summary for Search, Query, or HybridSearch in a
-// single pass with resolved index and field names.
-func Summarize(
-	explains []*explainpb.ExecutionExplain,
-	leaves map[int64]LeafInfo,
-	subSearches []SubSearchMeta,
-	asts map[int]PlanAST,
+func segmentTotalTimeNs(seg SegmentDetail) int64 {
+	var total int64
+	for _, op := range seg.Operators {
+		if op.TimeNs != nil && op.TimeNs.SumNs > 0 {
+			total += op.TimeNs.SumNs
+		}
+	}
+	return total
+}
+
+// SummarizeOptions configures how Proxy builds a client-facing Summary.
+type SummarizeOptions struct {
+	Detail      bool
+	Leaves      map[int64]LeafInfo
+	SubSearches []SubSearchMeta
+	ASTs        map[int]PlanAST
+	IndexNames  map[int64]string
+	FieldNames  map[int64]string
+}
+
+func buildSegmentDetails(
+	g *explainpb.ExplainSegmentGroup,
+	scopedLeaves map[int64]LeafInfo,
+	planAST PlanAST,
 	indexNames map[int64]string,
 	fieldNames map[int64]string,
-) *Summary {
+) []SegmentDetail {
+	raw := g.GetSegmentStats()
+	if len(raw) == 0 {
+		return nil
+	}
+	type timedDetail struct {
+		detail  SegmentDetail
+		totalNs int64
+	}
+	timed := make([]timedDetail, 0, len(raw))
+	for _, d := range raw {
+		if d == nil {
+			continue
+		}
+		state := SegmentStateSealed
+		if d.GetIsGrowing() {
+			state = SegmentStateGrowing
+		}
+		seg := SegmentDetail{
+			SegmentID: d.GetSegmentId(),
+			State:     state,
+			RowsTotal: d.GetRowsTotal(),
+			Operators: buildOps(d.GetOperators(), scopedLeaves, planAST, indexNames, fieldNames),
+		}
+		timed = append(timed, timedDetail{
+			detail:  seg,
+			totalNs: segmentTotalTimeNs(seg),
+		})
+	}
+	sort.Slice(timed, func(i, j int) bool {
+		if timed[i].totalNs != timed[j].totalNs {
+			return timed[i].totalNs > timed[j].totalNs
+		}
+		if timed[i].detail.RowsTotal != timed[j].detail.RowsTotal {
+			return timed[i].detail.RowsTotal > timed[j].detail.RowsTotal
+		}
+		return timed[i].detail.SegmentID < timed[j].detail.SegmentID
+	})
+	if len(timed) == 0 {
+		return nil
+	}
+	details := make([]SegmentDetail, len(timed))
+	for i := range timed {
+		details[i] = timed[i].detail
+	}
+	return details
+}
+
+// Summarize builds the final Summary for Search, Query, or HybridSearch in a
+// single pass with resolved index and field names.
+func Summarize(explains []*explainpb.ExecutionExplain, opts SummarizeOptions) *Summary {
+	level := LevelSummary
+	if opts.Detail {
+		level = LevelDetail
+	}
 	summary := &Summary{
-		Level: LevelSummary,
+		Level: level,
 	}
 
-	merged := AssembleHybrid(explains...)
-	if len(subSearches) > 0 || (merged != nil && len(merged.GetSubSearches()) > 0) {
+	merged := Merge(explains...)
+	if len(opts.SubSearches) > 0 || (merged != nil && len(merged.GetSubSearches()) > 0) {
+		if merged != nil && merged.Group == nil && len(merged.GetSubSearches()) > 0 {
+			merged.Group = unionSubSearchGroups(merged.GetSubSearches())
+		}
 		if merged != nil && merged.GetGroup() != nil {
 			g := merged.GetGroup()
 			summary.Segments = int(g.GetSegments())
@@ -275,7 +364,7 @@ func Summarize(
 		byIdx := make(map[int]*explainpb.ExplainSegmentGroup)
 		var orderedIdxs []int
 		seenIdx := make(map[int]struct{})
-		for _, meta := range subSearches {
+		for _, meta := range opts.SubSearches {
 			if _, ok := seenIdx[meta.SubReqIndex]; !ok {
 				seenIdx[meta.SubReqIndex] = struct{}{}
 				orderedIdxs = append(orderedIdxs, meta.SubReqIndex)
@@ -291,8 +380,8 @@ func Summarize(
 				}
 			}
 		}
-		metaAnns := make(map[int]string, len(subSearches))
-		for _, meta := range subSearches {
+		metaAnns := make(map[int]string, len(opts.SubSearches))
+		for _, meta := range opts.SubSearches {
 			metaAnns[meta.SubReqIndex] = meta.AnnsField
 		}
 
@@ -307,14 +396,18 @@ func Summarize(
 				growing = int(g.GetGrowingSegments())
 				rowsTotal = g.GetRowsTotal()
 			}
-			scopedLeaves := leavesForSubReq(leaves, idx)
+			scopedLeaves := leavesForSubReq(opts.Leaves, idx)
 			var planAST PlanAST
-			if len(asts) > 0 {
-				planAST = asts[idx]
+			if len(opts.ASTs) > 0 {
+				planAST = opts.ASTs[idx]
 			}
-			ops := buildOps(g, scopedLeaves, planAST, indexNames, fieldNames)
+			ops := buildOps(g.GetOperators(), scopedLeaves, planAST, opts.IndexNames, opts.FieldNames)
 			if ops == nil {
 				ops = []OpSummary{}
+			}
+			var segDetails []SegmentDetail
+			if opts.Detail {
+				segDetails = buildSegmentDetails(g, scopedLeaves, planAST, opts.IndexNames, opts.FieldNames)
 			}
 			summary.SubSearches = append(summary.SubSearches, SubSearchSummary{
 				SubReqIndex:     idx,
@@ -324,6 +417,7 @@ func Summarize(
 				GrowingSegments: growing,
 				RowsTotal:       rowsTotal,
 				Operators:       ops,
+				SegmentDetails:  segDetails,
 			})
 		}
 		return summary
@@ -340,10 +434,13 @@ func Summarize(
 		summary.RowsTotal = g.GetRowsTotal()
 	}
 	var planAST PlanAST
-	if len(asts) > 0 {
-		planAST = asts[-1]
+	if len(opts.ASTs) > 0 {
+		planAST = opts.ASTs[-1]
 	}
-	summary.Operators = buildOps(g, leaves, planAST, indexNames, fieldNames)
+	summary.Operators = buildOps(g.GetOperators(), opts.Leaves, planAST, opts.IndexNames, opts.FieldNames)
+	if opts.Detail {
+		summary.SegmentDetails = buildSegmentDetails(g, opts.Leaves, planAST, opts.IndexNames, opts.FieldNames)
+	}
 	return summary
 }
 
@@ -675,7 +772,7 @@ func buildConditionTree(
 }
 
 func buildOps(
-	g *explainpb.ExplainSegmentGroup,
+	rawOps []*explainpb.ExplainOpStats,
 	scopedLeaves map[int64]LeafInfo,
 	planAST PlanAST,
 	indexNames map[int64]string,
@@ -685,40 +782,36 @@ func buildOps(
 		summary OpSummary
 		conds   []*LeafCondition
 	}
-	var built []opRaw
-
-	if g != nil {
-		built = make([]opRaw, 0, len(g.GetOperators()))
-		for _, opPb := range g.GetOperators() {
-			if opPb == nil || opPb.GetKind() == explainpb.ExplainOp_EXPLAIN_OP_UNKNOWN {
+	built := make([]opRaw, 0, len(rawOps))
+	for _, opPb := range rawOps {
+		if opPb == nil || opPb.GetKind() == explainpb.ExplainOp_EXPLAIN_OP_UNKNOWN {
+			continue
+		}
+		kind := opPb.GetKind()
+		conds := make([]*LeafCondition, 0, len(opPb.GetConditions()))
+		for _, cPb := range opPb.GetConditions() {
+			if cPb == nil {
 				continue
 			}
-			kind := opPb.GetKind()
-			conds := make([]*LeafCondition, 0, len(opPb.GetConditions()))
-			for _, cPb := range opPb.GetConditions() {
-				if cPb == nil {
-					continue
-				}
-				conds = append(conds, buildLeafCondition(cPb, scopedLeaves, indexNames, fieldNames))
-			}
-			opSegs := int(opPb.GetSegments())
-			built = append(built, opRaw{
-				summary: OpSummary{
-					Operator:           OpName(kind),
-					Domain:             opPb.GetDomain(),
-					Segments:           opSegs,
-					RowsIn:             opPb.GetRowsIn(),
-					RowsOut:            opPb.GetRowsOut(),
-					TimeNs:             primaryTimeStats(opPb.GetTime()),
-					PrefetchWaitTimeNs: optionalTimeStats(opPb.GetPrefetchWaitTime(), opSegs),
-					CachedSegments:     int(opPb.GetCachedSegments()),
-					kind:               kind,
-					ordinal:            opPb.GetOrdinal(),
-					timeCount:          int(opPb.GetTime().GetCount()),
-				},
-				conds: conds,
-			})
+			conds = append(conds, buildLeafCondition(cPb, scopedLeaves, indexNames, fieldNames))
 		}
+		opSegs := int(opPb.GetSegments())
+		built = append(built, opRaw{
+			summary: OpSummary{
+				Operator:           OpName(kind),
+				Domain:             opPb.GetDomain(),
+				Segments:           opSegs,
+				RowsIn:             opPb.GetRowsIn(),
+				RowsOut:            opPb.GetRowsOut(),
+				TimeNs:             primaryTimeStats(opPb.GetTime()),
+				PrefetchWaitTimeNs: optionalTimeStats(opPb.GetPrefetchWaitTime(), opSegs),
+				CachedSegments:     int(opPb.GetCachedSegments()),
+				kind:               kind,
+				ordinal:            opPb.GetOrdinal(),
+				timeCount:          int(opPb.GetTime().GetCount()),
+			},
+			conds: conds,
+		})
 	}
 
 	if len(built) == 0 {
@@ -1015,6 +1108,27 @@ func (w *explainWriter) writeCondition(depth int, node ConditionNode) {
 	}
 }
 
+// Template:
+//
+//	`<indent>segments_detail (count=<n>):\n`
+//	`<indent+1>[segment <id>] <state> (rows_total=<n>)\n`
+//	`<indent+2>[op <step>] ...`
+func (w *explainWriter) writeSegmentDetails(depth int, details []SegmentDetail) {
+	if len(details) == 0 {
+		return
+	}
+	w.indent(depth)
+	w.str("segments_detail (count=").int(len(details)).str("):\n")
+	for _, seg := range details {
+		w.indent(depth + 1)
+		w.str("[segment ").int64(seg.SegmentID).str("] ").str(seg.State)
+		w.str(" (rows_total=").int64(seg.RowsTotal).str(")\n")
+		for _, op := range seg.Operators {
+			w.writeOp(depth+2, op)
+		}
+	}
+}
+
 // RenderText formats a summary as indented text, two spaces per level.
 //
 // Template:
@@ -1041,6 +1155,7 @@ func RenderText(s *Summary) string {
 			for _, op := range sub.Operators {
 				w.writeOp(2, op)
 			}
+			w.writeSegmentDetails(2, sub.SegmentDetails)
 		}
 		return string(w.buf)
 	}
@@ -1048,6 +1163,7 @@ func RenderText(s *Summary) string {
 	for _, op := range s.Operators {
 		w.writeOp(1, op)
 	}
+	w.writeSegmentDetails(1, s.SegmentDetails)
 	return string(w.buf)
 }
 

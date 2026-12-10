@@ -378,9 +378,30 @@ func (la *opListAcc) finish() {
 	}
 }
 
+type segAcc struct {
+	dst *explainpb.ExplainSegmentStats
+	ops opListAcc
+}
+
+func newSegAcc(dst *explainpb.ExplainSegmentStats) *segAcc {
+	return &segAcc{
+		dst: dst,
+		ops: opListAcc{dst: &dst.Operators},
+	}
+}
+
+func (sa *segAcc) add(src *explainpb.ExplainSegmentStats) {
+	mergeSegmentStats(sa.dst, src)
+	sa.ops.add(src.GetOperators())
+}
+
+func (sa *segAcc) finish() {
+	sa.ops.finish()
+}
+
 type groupAcc struct {
 	dst   *explainpb.ExplainSegmentGroup
-	bySeg map[int64]*explainpb.ExplainSegmentStats
+	bySeg map[int64]*segAcc
 	ops   opListAcc
 }
 
@@ -403,10 +424,10 @@ func (ga *groupAcc) add(src *explainpb.ExplainSegmentGroup) {
 
 	if len(src.GetSegmentStats()) > 0 {
 		if ga.bySeg == nil {
-			ga.bySeg = make(map[int64]*explainpb.ExplainSegmentStats, len(dst.SegmentStats)+len(src.SegmentStats))
+			ga.bySeg = make(map[int64]*segAcc, len(dst.SegmentStats)+len(src.SegmentStats))
 			for _, seg := range dst.SegmentStats {
 				if seg != nil {
-					ga.bySeg[seg.GetSegmentId()] = seg
+					ga.bySeg[seg.GetSegmentId()] = newSegAcc(seg)
 				}
 			}
 		}
@@ -415,12 +436,18 @@ func (ga *groupAcc) add(src *explainpb.ExplainSegmentGroup) {
 				continue
 			}
 			if existing := ga.bySeg[seg.GetSegmentId()]; existing != nil {
-				mergeSegmentStats(existing, seg)
+				existing.add(seg)
 				continue
 			}
-			cloned := proto.Clone(seg).(*explainpb.ExplainSegmentStats)
+			cloned := &explainpb.ExplainSegmentStats{
+				SegmentId: seg.GetSegmentId(),
+				RowsTotal: seg.GetRowsTotal(),
+				IsGrowing: seg.GetIsGrowing(),
+			}
+			sa := newSegAcc(cloned)
+			sa.ops.add(seg.GetOperators())
 			dst.SegmentStats = append(dst.SegmentStats, cloned)
-			ga.bySeg[seg.GetSegmentId()] = cloned
+			ga.bySeg[seg.GetSegmentId()] = sa
 		}
 	}
 
@@ -429,10 +456,15 @@ func (ga *groupAcc) add(src *explainpb.ExplainSegmentGroup) {
 
 func (ga *groupAcc) finish() {
 	dst := ga.dst
-	if ga.bySeg != nil && len(dst.SegmentStats) > 1 {
-		sort.Slice(dst.SegmentStats, func(i, j int) bool {
-			return dst.SegmentStats[i].GetSegmentId() < dst.SegmentStats[j].GetSegmentId()
-		})
+	if ga.bySeg != nil {
+		for _, sa := range ga.bySeg {
+			sa.finish()
+		}
+		if len(dst.SegmentStats) > 1 {
+			sort.Slice(dst.SegmentStats, func(i, j int) bool {
+				return dst.SegmentStats[i].GetSegmentId() < dst.SegmentStats[j].GetSegmentId()
+			})
+		}
 	}
 	ga.ops.finish()
 }
@@ -544,7 +576,11 @@ func unionSubSearchGroups(subs []*explainpb.ExplainSubSearchGroup) *explainpb.Ex
 				mergeSegmentStats(existing, seg)
 				continue
 			}
-			byID[seg.GetSegmentId()] = proto.Clone(seg).(*explainpb.ExplainSegmentStats)
+			byID[seg.GetSegmentId()] = &explainpb.ExplainSegmentStats{
+				SegmentId: seg.GetSegmentId(),
+				RowsTotal: seg.GetRowsTotal(),
+				IsGrowing: seg.GetIsGrowing(),
+			}
 		}
 	}
 
@@ -566,8 +602,18 @@ func unionSubSearchGroups(subs []*explainpb.ExplainSubSearchGroup) *explainpb.Ex
 	}
 }
 
+func hasSegmentOperators(g *explainpb.ExplainSegmentGroup) bool {
+	for _, seg := range g.GetSegmentStats() {
+		if len(seg.GetOperators()) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // AssembleHybrid merges sub-search explains, computes the deduplicated
-// top-level segment union when not yet populated, and strips per-segment stats.
+// top-level segment union when not yet populated, and strips summary-only
+// segment stats while retaining per-segment detail operators.
 func AssembleHybrid(nodes ...*explainpb.ExecutionExplain) *explainpb.ExecutionExplain {
 	merged := Merge(nodes...)
 	if merged == nil {
@@ -576,11 +622,11 @@ func AssembleHybrid(nodes ...*explainpb.ExecutionExplain) *explainpb.ExecutionEx
 	if merged.Group == nil && len(merged.GetSubSearches()) > 0 {
 		merged.Group = unionSubSearchGroups(merged.GetSubSearches())
 	}
-	if merged.Group != nil {
+	if merged.Group != nil && (len(merged.GetSubSearches()) > 0 || !hasSegmentOperators(merged.Group)) {
 		merged.Group.SegmentStats = nil
 	}
 	for _, sub := range merged.GetSubSearches() {
-		if sub.GetGroup() != nil {
+		if sub.GetGroup() != nil && !hasSegmentOperators(sub.GetGroup()) {
 			sub.Group.SegmentStats = nil
 		}
 	}

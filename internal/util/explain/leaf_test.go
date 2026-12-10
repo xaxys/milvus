@@ -196,11 +196,10 @@ func TestSummarizeFlatSegmentBreakdownAndGrowingReason(t *testing.T) {
 
 	summary := Summarize(
 		[]*explainpb.ExecutionExplain{seg1, seg2SealedNoIdx, seg3Growing},
-		leaves,
-		nil,
-		nil,
-		map[int64]string{1001: "title_ngram", 1002: "price_sort"},
-		nil,
+		SummarizeOptions{
+			Leaves:     leaves,
+			IndexNames: map[int64]string{1001: "title_ngram", 1002: "price_sort"},
+		},
 	)
 
 	assert.Equal(t, 3, summary.Segments)
@@ -308,7 +307,10 @@ func TestRecursiveASTConditionTreeAndRowsInFunnelOrdering(t *testing.T) {
 		},
 	})
 
-	summary := Summarize([]*explainpb.ExecutionExplain{seg}, leaves, nil, asts, nil, nil)
+	summary := Summarize([]*explainpb.ExecutionExplain{seg}, SummarizeOptions{
+		Leaves: leaves,
+		ASTs:   asts,
+	})
 	require.Len(t, summary.Operators, 1)
 	require.Len(t, summary.Operators[0].Conditions, 3)
 
@@ -411,11 +413,11 @@ func TestPartialSkippedNotNullableAndCompareFieldAttribution(t *testing.T) {
 
 	summary := Summarize(
 		[]*explainpb.ExecutionExplain{mixed},
-		leaves,
-		nil,
-		asts,
-		nil,
-		map[int64]string{101: "a", 102: "v"},
+		SummarizeOptions{
+			Leaves:     leaves,
+			ASTs:       asts,
+			FieldNames: map[int64]string{101: "a", 102: "v"},
+		},
 	)
 	all := collectLeavesForTest(summary.Operators[0].Conditions)
 	require.Len(t, all, 2)
@@ -461,11 +463,11 @@ func TestPartialSkippedNotNullableAndCompareFieldAttribution(t *testing.T) {
 	}
 	cfSummary := Summarize(
 		[]*explainpb.ExecutionExplain{cfLeaf},
-		map[int64]LeafInfo{3: {Condition: `meta["big"] in []`, Type: "in", FieldID: 103, Field: "meta"}},
-		nil,
-		map[int]PlanAST{-1: {DocAST: &ExprAST{ExprID: 3}}},
-		nil,
-		map[int64]string{103: "meta"},
+		SummarizeOptions{
+			Leaves:     map[int64]LeafInfo{3: {Condition: `meta["big"] in []`, Type: "in", FieldID: 103, Field: "meta"}},
+			ASTs:       map[int]PlanAST{-1: {DocAST: &ExprAST{ExprID: 3}}},
+			FieldNames: map[int64]string{103: "meta"},
+		},
 	)
 	cfText := RenderText(cfSummary)
 	assert.Contains(t, cfText, "constant_folded: segments=2, rows: 200 -> 0, idx_scan=0, raw_scan=0")
@@ -517,7 +519,10 @@ func TestBareSingleLeafColdAndWholeOperatorCachedTiming(t *testing.T) {
 			}},
 		},
 	}
-	summary := Summarize([]*explainpb.ExecutionExplain{mixedTimed}, leaves, nil, asts, nil, nil)
+	summary := Summarize([]*explainpb.ExecutionExplain{mixedTimed}, SummarizeOptions{
+		Leaves: leaves,
+		ASTs:   asts,
+	})
 	require.Len(t, summary.Operators, 1)
 	assert.Equal(t, &TimeStats{SumNs: 520_000, MinNs: 8_000, AvgNs: 173_333, MaxNs: 500_000}, summary.Operators[0].TimeNs)
 	all := collectLeavesForTest(summary.Operators[0].Conditions)
@@ -622,11 +627,11 @@ func TestMatchZeroCountAndMultiOperandSubItemRendering(t *testing.T) {
 
 	summary := Summarize(
 		[]*explainpb.ExecutionExplain{seg, seg2},
-		leaves,
-		nil,
-		asts,
-		map[int64]string{501: "a_sort"},
-		nil,
+		SummarizeOptions{
+			Leaves:     leaves,
+			ASTs:       asts,
+			IndexNames: map[int64]string{501: "a_sort"},
+		},
 	)
 
 	text := RenderText(summary)
@@ -748,11 +753,10 @@ func TestSummarizeTimingStatsPrefetchWaitAndTextJSONFormatting(t *testing.T) {
 
 	summary := Summarize(
 		[]*explainpb.ExecutionExplain{seg1, seg2},
-		leaves,
-		nil,
-		nil,
-		map[int64]string{501: "title_ngram"},
-		nil,
+		SummarizeOptions{
+			Leaves:     leaves,
+			IndexNames: map[int64]string{501: "title_ngram"},
+		},
 	)
 
 	require.Len(t, summary.Operators, 2)
@@ -866,8 +870,9 @@ func TestAdaptiveDurationFormattingAndMultiLeafWholeFilterCacheTiming(t *testing
 			}},
 		}},
 	})
-
-	summary := Summarize([]*explainpb.ExecutionExplain{sealedCached, growingEval}, leaves, nil, nil, nil, nil)
+	summary := Summarize([]*explainpb.ExecutionExplain{sealedCached, growingEval}, SummarizeOptions{
+		Leaves: leaves,
+	})
 	require.Len(t, summary.Operators, 1)
 	cond := summary.Operators[0].Conditions[0].(*LeafCondition)
 	assert.Equal(t, &TimeStats{SumNs: 12_500, MinNs: 12_500, AvgNs: 12_500, MaxNs: 12_500}, cond.EvalTimeNs)
@@ -881,4 +886,214 @@ func TestAdaptiveDurationFormattingAndMultiLeafWholeFilterCacheTiming(t *testing
 	assert.Contains(t, text, "expr: a > 10 (segments=2, rows: 200 -> 10, idx_scan=0, raw_scan=200, eval=12.5us)")
 	assert.Contains(t, text, "cached: segments=1, idx_scan=0, raw_scan=0\n")
 	assert.Contains(t, text, "raw (growing): segments=1, rows: 200 -> 10, idx_scan=0, raw_scan=200, eval=12.5us\n")
+}
+
+func TestSummarizeDetailModeSortingFinalizationAndHybrid(t *testing.T) {
+	leaves := map[int64]LeafInfo{
+		1: {Condition: `title contains "%降噪%"`, Type: "contains", FieldID: 101, Field: "title"},
+	}
+
+	// Fast sealed segment (total op time = 1.2ms).
+	fastSealed := singleSegmentExplain(false, 20000,
+		&explainpb.ExplainOpStats{
+			Kind:     explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+			Segments: 1,
+			RowsIn:   20000,
+			RowsOut:  15,
+			Time:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: 800_000, MinNs: 800_000, MaxNs: 800_000},
+			Conditions: []*explainpb.ExplainConditionStats{{
+				ExprId:   1,
+				FieldId:  101,
+				Segments: 1,
+				RowsIn:   20000,
+				IdxScan:  20000,
+				RowsOut:  15,
+				EvalTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 750_000, MinNs: 750_000, MaxNs: 750_000},
+				Used: []*explainpb.ExplainIndexUseStats{{
+					IndexId:  901,
+					Family:   "ngram",
+					Segments: 1,
+					IdxScan:  20000,
+					EvalTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 750_000, MinNs: 750_000, MaxNs: 750_000},
+				}},
+			}},
+		},
+		&explainpb.ExplainOpStats{
+			Kind:     explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH,
+			Segments: 1,
+			RowsIn:   15,
+			RowsOut:  5,
+			Time:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: 400_000, MinNs: 400_000, MaxNs: 400_000},
+		},
+	)
+	attachDetail := func(ex *explainpb.ExecutionExplain, segID int64, isGrowing bool) {
+		g := ex.GetGroup()
+		g.SegmentStats = []*explainpb.ExplainSegmentStats{{
+			SegmentId: segID,
+			RowsTotal: g.GetRowsTotal(),
+			IsGrowing: isGrowing,
+			Operators: append([]*explainpb.ExplainOpStats(nil), g.GetOperators()...),
+		}}
+	}
+	attachDetail(fastSealed, 449101, false)
+
+	// Slow cold sealed segment (total op time = 85ms).
+	slowSealed := singleSegmentExplain(false, 50000,
+		&explainpb.ExplainOpStats{
+			Kind:             explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+			Segments:         1,
+			RowsIn:           50000,
+			RowsOut:          30,
+			Time:             &explainpb.ExplainTimeAccum{Count: 1, SumNs: 81_000_000, MinNs: 81_000_000, MaxNs: 81_000_000},
+			PrefetchWaitTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 79_000_000, MinNs: 79_000_000, MaxNs: 79_000_000},
+			Conditions: []*explainpb.ExplainConditionStats{{
+				ExprId:       1,
+				FieldId:      101,
+				Segments:     1,
+				RowsIn:       50000,
+				IdxScan:      50000,
+				RawScan:      30,
+				RowsOut:      30,
+				EvalTime:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: 1_500_000, MinNs: 1_500_000, MaxNs: 1_500_000},
+				PrefetchTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 80_000_000, MinNs: 80_000_000, MaxNs: 80_000_000},
+				Used: []*explainpb.ExplainIndexUseStats{{
+					IndexId:      902,
+					Family:       "ngram",
+					Segments:     1,
+					IdxScan:      50000,
+					RawScan:      30,
+					EvalTime:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: 1_500_000, MinNs: 1_500_000, MaxNs: 1_500_000},
+					PrefetchTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 80_000_000, MinNs: 80_000_000, MaxNs: 80_000_000},
+				}},
+			}},
+		},
+		&explainpb.ExplainOpStats{
+			Kind:     explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH,
+			Segments: 1,
+			RowsIn:   30,
+			RowsOut:  10,
+			Time:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: 4_000_000, MinNs: 4_000_000, MaxNs: 4_000_000},
+		},
+	)
+	attachDetail(slowSealed, 449102, false)
+
+	// Growing segment (total op time = 2ms).
+	growingSeg := singleSegmentExplain(true, 10000,
+		&explainpb.ExplainOpStats{
+			Kind:     explainpb.ExplainOp_EXPLAIN_OP_FILTER,
+			Segments: 1,
+			RowsIn:   10000,
+			RowsOut:  8,
+			Time:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: 1_500_000, MinNs: 1_500_000, MaxNs: 1_500_000},
+			Conditions: []*explainpb.ExplainConditionStats{{
+				ExprId:          1,
+				FieldId:         101,
+				Segments:        1,
+				RawScanSegments: 1,
+				RowsIn:          10000,
+				RawScan:         10000,
+				RowsOut:         8,
+				EvalTime:        &explainpb.ExplainTimeAccum{Count: 1, SumNs: 1_500_000, MinNs: 1_500_000, MaxNs: 1_500_000},
+				Reasons: []*explainpb.ExplainDeclineStats{{
+					Reason:   "growing",
+					Segments: 1,
+					RawScan:  10000,
+					EvalTime: &explainpb.ExplainTimeAccum{Count: 1, SumNs: 1_500_000, MinNs: 1_500_000, MaxNs: 1_500_000},
+				}},
+			}},
+		},
+		&explainpb.ExplainOpStats{
+			Kind:     explainpb.ExplainOp_EXPLAIN_OP_VECTOR_SEARCH,
+			Segments: 1,
+			RowsIn:   8,
+			RowsOut:  4,
+			Time:     &explainpb.ExplainTimeAccum{Count: 1, SumNs: 500_000, MinNs: 500_000, MaxNs: 500_000},
+		},
+	)
+	attachDetail(growingSeg, 449103, true)
+
+	indexNames := map[int64]string{901: "title_ngram_a", 902: "title_ngram_b"}
+	fieldNames := map[int64]string{101: "title"}
+
+	// Default summary mode hides SegmentDetails even if present on proto.
+	summaryOnly := Summarize([]*explainpb.ExecutionExplain{fastSealed, slowSealed, growingSeg}, SummarizeOptions{
+		Leaves:     leaves,
+		IndexNames: indexNames,
+		FieldNames: fieldNames,
+	})
+	assert.Equal(t, LevelSummary, summaryOnly.Level)
+	assert.Empty(t, summaryOnly.SegmentDetails)
+
+	// Detail mode emits slowest-first SegmentDetails alongside aggregated Operators.
+	assert.ElementsMatch(t, []int64{901, 902}, CollectIndexIDs(fastSealed, slowSealed, growingSeg))
+	detail := Summarize([]*explainpb.ExecutionExplain{fastSealed, slowSealed, growingSeg}, SummarizeOptions{
+		Detail:     true,
+		Leaves:     leaves,
+		IndexNames: indexNames,
+		FieldNames: fieldNames,
+	})
+	assert.Equal(t, LevelDetail, detail.Level)
+	assert.Len(t, collectLeavesForTest(detail.Operators[0].Conditions), 1)
+
+	require.Len(t, detail.SegmentDetails, 3)
+	assert.Equal(t, int64(449102), detail.SegmentDetails[0].SegmentID)
+	assert.Equal(t, SegmentStateSealed, detail.SegmentDetails[0].State)
+	assert.Equal(t, int64(50000), detail.SegmentDetails[0].RowsTotal)
+	assert.Equal(t, "title_ngram_b", detail.SegmentDetails[0].Operators[0].Conditions[0].(*LeafCondition).Used[0].IndexName)
+
+	assert.Equal(t, int64(449103), detail.SegmentDetails[1].SegmentID)
+	assert.Equal(t, SegmentStateGrowing, detail.SegmentDetails[1].State)
+
+	assert.Equal(t, int64(449101), detail.SegmentDetails[2].SegmentID)
+	assert.Equal(t, SegmentStateSealed, detail.SegmentDetails[2].State)
+	assert.Equal(t, "title_ngram_a", detail.SegmentDetails[2].Operators[0].Conditions[0].(*LeafCondition).Used[0].IndexName)
+
+	text := RenderText(detail)
+	assert.Contains(t, text, "  segments_detail (count=3):\n")
+	assert.Contains(t, text, "    [segment 449102] sealed (rows_total=50000)\n")
+	assert.Contains(t, text, "      [op 0] filter (segments=1, rows: 50000 -> 30, time=81ms, prefetch_wait=79ms)\n")
+	assert.Contains(t, text, "    [segment 449103] growing (rows_total=10000)\n")
+	assert.Less(t, strings.Index(text, "[segment 449102]"), strings.Index(text, "[segment 449103]"))
+	assert.Less(t, strings.Index(text, "[segment 449103]"), strings.Index(text, "[segment 449101]"))
+
+	rawJSON, err := RenderJSON(detail)
+	require.NoError(t, err)
+	assert.Contains(t, rawJSON, `"level":"detail"`)
+	assert.Contains(t, rawJSON, `"segments_detail":[`)
+
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal([]byte(rawJSON), &decoded))
+	segDetails := decoded["segments_detail"].([]any)
+	require.Len(t, segDetails, 3)
+	assert.Equal(t, float64(449102), segDetails[0].(map[string]any)["segment_id"])
+
+	// HybridSearch detail mode computes exact top-level union from unified
+	// SegmentStats while rendering slowest-first per-sub-search segments_detail.
+	hSub0 := WrapSubSearch(0, []*explainpb.ExecutionExplain{fastSealed, slowSealed})
+	hSub1 := WrapSubSearch(1, []*explainpb.ExecutionExplain{growingSeg})
+	assert.ElementsMatch(t, []int64{901, 902}, CollectIndexIDs(hSub0, hSub1))
+	hybridDetail := Summarize(
+		[]*explainpb.ExecutionExplain{hSub0, hSub1},
+		SummarizeOptions{
+			Detail:      true,
+			Leaves:      leaves,
+			SubSearches: []SubSearchMeta{{SubReqIndex: 0, AnnsField: "dense_vec"}, {SubReqIndex: 1, AnnsField: "sparse_vec"}},
+			IndexNames:  indexNames,
+			FieldNames:  fieldNames,
+		},
+	)
+	assert.Equal(t, 3, hybridDetail.Segments)
+	assert.Equal(t, 2, hybridDetail.SealedSegments)
+	assert.Equal(t, 1, hybridDetail.GrowingSegments)
+	assert.Equal(t, int64(80000), hybridDetail.RowsTotal)
+	require.Len(t, hybridDetail.SubSearches, 2)
+	require.Len(t, hybridDetail.SubSearches[0].SegmentDetails, 2)
+	assert.Equal(t, int64(449102), hybridDetail.SubSearches[0].SegmentDetails[0].SegmentID)
+	require.Len(t, hybridDetail.SubSearches[1].SegmentDetails, 1)
+	assert.Equal(t, SegmentStateGrowing, hybridDetail.SubSearches[1].SegmentDetails[0].State)
+
+	hybridText := RenderText(hybridDetail)
+	assert.Contains(t, hybridText, "    segments_detail (count=2):\n")
+	assert.Contains(t, hybridText, "      [segment 449102] sealed (rows_total=50000)\n")
+	assert.Contains(t, hybridText, "    segments_detail (count=1):\n")
 }
