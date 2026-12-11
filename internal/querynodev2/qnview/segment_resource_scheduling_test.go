@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 )
@@ -145,6 +146,53 @@ func TestSegmentResourceSnapshotWithoutSchedulerDelay(t *testing.T) {
 		require.True(t, f.r.bindings[0].reported)
 		require.Empty(t, f.queue)
 		require.Empty(t, f.timers)
+	})
+}
+
+type migrationResourceTestRead struct {
+	*resourceTestRead
+	restore func(context.Context, *segcorepb.SegmentCacheState) error
+}
+
+func (r *migrationResourceTestRead) RestoreCacheState(ctx context.Context, state *segcorepb.SegmentCacheState) error {
+	return r.restore(ctx, state)
+}
+
+func (*migrationResourceTestRead) SnapshotCacheState() (*segcorepb.SegmentCacheState, error) {
+	panic("destination read should never snapshot")
+}
+
+func TestSegmentResourceMigrationWarmupBeforeReady(t *testing.T) {
+	runResourceSchedulingTest(t, "migration Ready waits for best-effort prewarm", func(t *testing.T, f *resourceSchedulingFixture) {
+		b := f.r.bindings[0]
+		ready := make(chan struct{}, 1)
+		b.view.req.OnReady = func(map[int64][]int64) { ready <- struct{}{} }
+		b.manifest = 1
+		b.prewarm = &segcorepb.SegmentCacheState{SegmentId: f.r.id}
+		mockey.Mock((*resourceTestRead).RetainReadState).Return(func() {}).Build()
+		started := make(chan struct{})
+		finish := make(chan struct{})
+		base := &segmentBase{segment: &fakeTransformSegment{id: f.r.id}, caughtUp: true, cancel: func() {}, registration: instantTransformRegistration{}}
+		f.r.bases = append(f.r.bases, base)
+		f.r.reads = append(f.r.reads, &preparedSegmentRead{
+			schema: b.view.req.Meta.SchemaVersion, load: b.view.req.Meta.LoadInfoVersion, manifest: 1, base: base,
+			read: &migrationResourceTestRead{resourceTestRead: &resourceTestRead{}, restore: func(_ context.Context, _ *segcorepb.SegmentCacheState) error {
+				close(started)
+				<-finish
+				return context.DeadlineExceeded
+			}},
+		})
+		f.wake()
+		done := make(chan error, 1)
+		task := <-f.queue
+		go func() { done <- task.Execute(t.Context()) }()
+		<-started
+		require.Empty(t, ready)
+		close(finish)
+		require.NoError(t, <-done)
+		synctest.Wait()
+		require.Len(t, ready, 1)
+		require.Zero(t, f.prepares, "an already prepared read should be reused")
 	})
 }
 

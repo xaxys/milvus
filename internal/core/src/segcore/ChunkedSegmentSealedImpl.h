@@ -760,6 +760,13 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     std::shared_ptr<milvus::exec::SimpleGeometryCache>
     GetGeometryCache(FieldId field_id) const override;
 
+    proto::segcore::SegmentCacheState
+    SnapshotCacheState() const;
+
+    void
+    RestoreCacheState(milvus::OpContext* op_ctx,
+                      const proto::segcore::SegmentCacheState& state) const;
+
     void
     ApplyFieldValidData(milvus::OpContext* op_ctx,
                         FieldId field_id,

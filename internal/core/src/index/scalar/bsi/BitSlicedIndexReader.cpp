@@ -55,6 +55,11 @@ class CachedBitSlicedIndex final
         slot_->CancelWarmup();
     }
 
+    bool
+    IsCached() const override {
+        return slot_->IsCached(0);
+    }
+
     // The kernel, loaded if the cache does not hold it. The returned pointer
     // keeps it in the cache for as long as it is held.
     std::shared_ptr<const BitSlicedIndex<T>>

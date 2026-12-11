@@ -19,7 +19,8 @@ import (
 const _ = grpc.SupportPackageIsVersion7
 
 const (
-	ViewSyncService_SyncQueryView_FullMethodName = "/milvus.proto.view.ViewSyncService/SyncQueryView"
+	ViewSyncService_SyncQueryView_FullMethodName         = "/milvus.proto.view.ViewSyncService/SyncQueryView"
+	ViewSyncService_GetSegmentCacheStates_FullMethodName = "/milvus.proto.view.ViewSyncService/GetSegmentCacheStates"
 )
 
 // ViewSyncServiceClient is the client API for ViewSyncService service.
@@ -27,6 +28,8 @@ const (
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type ViewSyncServiceClient interface {
 	SyncQueryView(ctx context.Context, opts ...grpc.CallOption) (ViewSyncService_SyncQueryViewClient, error)
+	// Observe the exact serving versions on a source QueryNode without loading data.
+	GetSegmentCacheStates(ctx context.Context, in *GetSegmentCacheStatesRequest, opts ...grpc.CallOption) (*GetSegmentCacheStatesResponse, error)
 }
 
 type viewSyncServiceClient struct {
@@ -68,11 +71,22 @@ func (x *viewSyncServiceSyncQueryViewClient) Recv() (*SyncResponse, error) {
 	return m, nil
 }
 
+func (c *viewSyncServiceClient) GetSegmentCacheStates(ctx context.Context, in *GetSegmentCacheStatesRequest, opts ...grpc.CallOption) (*GetSegmentCacheStatesResponse, error) {
+	out := new(GetSegmentCacheStatesResponse)
+	err := c.cc.Invoke(ctx, ViewSyncService_GetSegmentCacheStates_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ViewSyncServiceServer is the server API for ViewSyncService service.
 // All implementations should embed UnimplementedViewSyncServiceServer
 // for forward compatibility
 type ViewSyncServiceServer interface {
 	SyncQueryView(ViewSyncService_SyncQueryViewServer) error
+	// Observe the exact serving versions on a source QueryNode without loading data.
+	GetSegmentCacheStates(context.Context, *GetSegmentCacheStatesRequest) (*GetSegmentCacheStatesResponse, error)
 }
 
 // UnimplementedViewSyncServiceServer should be embedded to have forward compatible implementations.
@@ -81,6 +95,9 @@ type UnimplementedViewSyncServiceServer struct {
 
 func (UnimplementedViewSyncServiceServer) SyncQueryView(ViewSyncService_SyncQueryViewServer) error {
 	return status.Errorf(codes.Unimplemented, "method SyncQueryView not implemented")
+}
+func (UnimplementedViewSyncServiceServer) GetSegmentCacheStates(context.Context, *GetSegmentCacheStatesRequest) (*GetSegmentCacheStatesResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetSegmentCacheStates not implemented")
 }
 
 // UnsafeViewSyncServiceServer may be embedded to opt out of forward compatibility for this service.
@@ -120,13 +137,36 @@ func (x *viewSyncServiceSyncQueryViewServer) Recv() (*SyncRequest, error) {
 	return m, nil
 }
 
+func _ViewSyncService_GetSegmentCacheStates_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetSegmentCacheStatesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ViewSyncServiceServer).GetSegmentCacheStates(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ViewSyncService_GetSegmentCacheStates_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ViewSyncServiceServer).GetSegmentCacheStates(ctx, req.(*GetSegmentCacheStatesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ViewSyncService_ServiceDesc is the grpc.ServiceDesc for ViewSyncService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
 var ViewSyncService_ServiceDesc = grpc.ServiceDesc{
 	ServiceName: "milvus.proto.view.ViewSyncService",
 	HandlerType: (*ViewSyncServiceServer)(nil),
-	Methods:     []grpc.MethodDesc{},
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "GetSegmentCacheStates",
+			Handler:    _ViewSyncService_GetSegmentCacheStates_Handler,
+		},
+	},
 	Streams: []grpc.StreamDesc{
 		{
 			StreamName:    "SyncQueryView",

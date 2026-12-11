@@ -77,21 +77,24 @@ func (s *qnShardView) applyOneLocked(av *handler.ApplyView) {
 				return
 			}
 			// New Preparing view: create SM and acquire segments.
-			qnView := av.View.(*qviews.QueryViewAtQueryNode)
-			sm := NewQNQueryViewStateMachine(
-				qnView.IntoProto().Meta,
-				qnView.ViewOfQueryNode(),
-			)
-			entry = &qnViewEntry{ApplyView: *av, sm: sm, dropped: make(chan struct{})}
+			view := av.View.IntoProto()
+			node := view.QueryNode[0]
+			stored := *av
+			acquireNode := node
+			if len(node.GetPrewarmSegments()) > 0 {
+				acquireNode = proto.Clone(node).(*viewpb.QueryViewOfQueryNode)
+				stored.View = viewWithoutPrewarm(view)
+			}
+			sm := NewQNQueryViewStateMachine(view.Meta, stored.View.(*qviews.QueryViewAtQueryNode).ViewOfQueryNode())
+			entry = &qnViewEntry{ApplyView: stored, sm: sm, dropped: make(chan struct{})}
 			s.views[key.QueryViewVersion] = entry
-			qvobserve.Observe(context.TODO(), qvobserve.QueryNodeAcquireSegmentsEvent{View: key, SegmentCount: countViewSegments(qnView.ViewOfQueryNode())})
+			qvobserve.Observe(context.TODO(), qvobserve.QueryNodeAcquireSegmentsEvent{View: key, SegmentCount: countViewSegments(node)})
 
 			// Tell SegmentManager to load segments. Callbacks will drive SM progress.
-			meta := qnView.IntoProto().Meta
 			s.segMgr.Acquire(AcquireSegments{
 				Key:  key,
-				Meta: proto.Clone(meta).(*viewpb.QueryViewMeta),
-				View: proto.Clone(qnView.ViewOfQueryNode()).(*viewpb.QueryViewOfQueryNode),
+				Meta: proto.Clone(view.Meta).(*viewpb.QueryViewMeta),
+				View: acquireNode,
 				OnReady: func(readySegments map[int64][]int64) {
 					s.notifySegmentsReady(key.QueryViewVersion, readySegments)
 				},
@@ -119,6 +122,9 @@ func (s *qnShardView) applyOneLocked(av *handler.ApplyView) {
 
 	// Existing view: replace callback and deliver coord push.
 	entry.ApplyView = *av
+	if len(av.View.(*qviews.QueryViewAtQueryNode).ViewOfQueryNode().GetPrewarmSegments()) > 0 {
+		entry.View = viewWithoutPrewarm(av.View.IntoProto())
+	}
 	before := entry.sm.State()
 	entry.sm.OnCoordStateDelivered(pushedState)
 	qvobserve.Observe(context.TODO(), qvobserve.QueryNodeApplyCoordViewEvent{
@@ -130,6 +136,11 @@ func (s *qnShardView) applyOneLocked(av *handler.ApplyView) {
 		},
 	})
 	s.consumeReportAndCleanup(key, entry)
+}
+
+func viewWithoutPrewarm(view *viewpb.QueryViewOfShard) qviews.QueryViewAtWorkNode {
+	view.QueryNode[0].PrewarmSegments = nil
+	return qviews.NewQueryViewAtWorkNodeFromProto(view)
 }
 
 // notifySegmentsReady is called by SegmentManager callback when segments

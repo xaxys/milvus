@@ -563,6 +563,53 @@ AsyncSegmentLoad(CTraceContext c_trace, CSegmentInterface c_segment) {
 }
 
 CStatus
+SnapshotSegmentCacheState(CSegmentInterface c_segment, CProto* result) {
+    try {
+        const auto* sealed =
+            dynamic_cast<const milvus::segcore::ChunkedSegmentSealedImpl*>(
+                static_cast<milvus::segcore::SegmentInterface*>(c_segment));
+        AssertInfo(sealed != nullptr, "cache snapshot requires a sealed segment");
+        const auto state = sealed->SnapshotCacheState();
+        const auto size = state.ByteSizeLong();
+        std::unique_ptr<void, decltype(&std::free)> buffer(std::malloc(size),
+                                                          &std::free);
+        if (!buffer || !state.SerializeToArray(buffer.get(), size)) {
+            return milvus::FailureCStatus(milvus::ErrorCode::UnexpectedError,
+                                          "serialize segment cache state");
+        }
+        result->proto_blob = buffer.release();
+        result->proto_size = size;
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CFuture*
+AsyncRestoreSegmentCacheState(CSegmentInterface c_segment,
+                              const uint8_t* snapshot,
+                              int snapshot_size) {
+    const auto* sealed =
+        dynamic_cast<const milvus::segcore::ChunkedSegmentSealedImpl*>(
+            static_cast<milvus::segcore::SegmentInterface*>(c_segment));
+    milvus::proto::segcore::SegmentCacheState state;
+    const bool parsed = state.ParseFromArray(snapshot, snapshot_size);
+    auto future = milvus::futures::Future<bool>::async(
+        milvus::futures::getLoadCPUExecutor(),
+        milvus::futures::ExecutePriority::LOW,
+        [sealed, parsed, state = std::move(state)](
+            folly::CancellationToken token) -> bool* {
+            AssertInfo(sealed != nullptr && parsed,
+                       "cache restore requires a sealed segment and snapshot");
+            milvus::OpContext op_ctx(token);
+            sealed->RestoreCacheState(&op_ctx, state);
+            return nullptr;
+        },
+        milvus::futures::PoolType::kLoad);
+    return static_cast<CFuture*>(static_cast<void*>(
+        static_cast<milvus::futures::IFuture*>(future.release())));
+}
+
+CStatus
 AdoptSealedSegmentReadState(CSegmentInterface c_segment,
                             CSegmentInterface read_segment) {
     SCOPE_CGO_CALL_METRIC();

@@ -191,7 +191,17 @@ func newQViewsRuntime(ctx context.Context, deps qviewsRuntimeDependencies) (*qvi
 	if deps.getCollectionInfo != nil {
 		schemaVersion = reconcileSchemaVersionProvider(balanceCache, deps.getCollectionInfo, shardViewRegistry.PublishCollectionSchemaIf)
 	}
-	balancerController := qviewsBalancer(balancer.NewDefaultBalancer(balanceCache, shardViewRegistry, balancer.NewDefaultBalancePolicy(balancer.WithViewFeedbackReader(feedback)), schemaVersion))
+	defaultBalancer := balancer.NewDefaultBalancer(balanceCache, shardViewRegistry, balancer.NewDefaultBalancePolicy(balancer.WithViewFeedbackReader(feedback)), schemaVersion)
+	if deps.queryNodeManager != nil {
+		defaultBalancer.SetMigrationCacheReader(func(ctx context.Context, node int64, req *viewpb.GetSegmentCacheStatesRequest) (*viewpb.GetSegmentCacheStatesResponse, error) {
+			client, err := deps.queryNodeManager.CreateViewSyncClient(ctx, node)
+			if err != nil {
+				return nil, err
+			}
+			return client.GetSegmentCacheStates(ctx, req)
+		})
+	}
+	balancerController := qviewsBalancer(defaultBalancer)
 	if deps.balancerFactory != nil {
 		balancerController = deps.balancerFactory(balanceCache)
 	}

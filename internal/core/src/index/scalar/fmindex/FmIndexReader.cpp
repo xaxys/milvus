@@ -346,6 +346,14 @@ FmIndex::CancelWarmup() const {
     }
 }
 
+bool
+FmIndex::IsCached() const {
+    if (const auto* cached = std::get_if<CachedStorage>(&storage_)) {
+        return cached->slot->IsCached(0);
+    }
+    return true;
+}
+
 IIndexReaderBasePtr
 FmIndex::CreateReader(milvus::OpContext* op_ctx) const {
     return IIndexReaderBasePtr(new FmIndexReader(shared_from_this(), op_ctx));

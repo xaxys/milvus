@@ -111,6 +111,10 @@ class IndexInventory {
     index::IIndexReaderBasePtr
     CreateIndexReader(milvus::OpContext* op_ctx, const IndexKey& key) const;
 
+    // Observe an initialized index without resolving a lazy entry or loading data.
+    index::IndexPtr
+    PeekIndex(const IndexKey& key) const;
+
  private:
     using FieldEntries =
         std::unordered_map<IndexKey, std::shared_ptr<Entry>, IndexKeyHash>;

@@ -158,6 +158,9 @@ func (c *queryViewCatalog) buildKey(meta *viewpb.QueryViewMeta) (string, error) 
 func marshalForPersistence(view *viewpb.QueryViewOfShard) ([]byte, error) {
 	clone := proto.Clone(view).(*viewpb.QueryViewOfShard)
 	for _, qn := range clone.QueryNode {
+		if clone.GetMeta().GetState() != viewpb.QueryViewState_QueryViewStatePreparing {
+			qn.PrewarmSegments = nil
+		}
 		for _, p := range qn.Partitions {
 			p.ReadySegmentIds = nil
 		}

@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
@@ -26,17 +27,32 @@ func registerQueryViewSyncHandler(grpcServer *grpc.Server, queryViewHandler *qnv
 	viewpb.RegisterViewSyncServiceServer(grpcServer, &queryNodeViewSyncServer{
 		ViewSyncServer: handler.NewViewSyncServer(queryViewHandler),
 		closing:        queryViewHandler.Closing(),
+		queryViews:     queryViewHandler,
 	})
 }
 
 type queryNodeViewSyncServer struct {
 	viewpb.UnimplementedViewSyncServiceServer
 	*handler.ViewSyncServer
-	closing <-chan struct{}
+	closing    <-chan struct{}
+	queryViews *qnview.QNQueryViewHandler
 }
 
 func (s *queryNodeViewSyncServer) SyncQueryView(stream viewpb.ViewSyncService_SyncQueryViewServer) error {
 	return s.SyncQueryViewUntil(stream, s.closing)
+}
+
+func (s *queryNodeViewSyncServer) GetSegmentCacheStates(ctx context.Context, req *viewpb.GetSegmentCacheStatesRequest) (*viewpb.GetSegmentCacheStatesResponse, error) {
+	return s.queryViews.GetSegmentCacheStates(ctx, req), nil
+}
+
+func (m *lazyQNSegmentManager) SnapshotSegmentCacheStates(ctx context.Context, key qviews.QueryViewKey, ids []int64) []*segcorepb.SegmentCacheState {
+	if manager, ok := m.get().(interface {
+		SnapshotSegmentCacheStates(context.Context, qviews.QueryViewKey, []int64) []*segcorepb.SegmentCacheState
+	}); ok {
+		return manager.SnapshotSegmentCacheStates(ctx, key, ids)
+	}
+	return nil
 }
 
 type lazyQNSegmentManager struct {

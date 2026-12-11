@@ -211,6 +211,14 @@ class BitmapIndexImpl final
         }
     }
 
+    bool
+    IsCached() const override {
+        if (const auto* cached = std::get_if<CachedStorage>(&storage_)) {
+            return cached->slot->IsCached(0);
+        }
+        return true;
+    }
+
  private:
     friend class BitmapIndexReaderImplCommon<T, Posting>;
     friend class ::milvus::index::JsonPathIndex;

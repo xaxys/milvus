@@ -123,6 +123,9 @@ class JsonPathIndex final : public IIndex,
     void
     CancelWarmup() const override;
 
+    bool
+    IsCached() const override;
+
  private:
     friend class JsonPathIndexReader;
     IndexPtr inner_;

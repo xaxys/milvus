@@ -8,6 +8,7 @@ package segcore
 #include "segcore/collection_c.h"
 #include "segcore/segment_c.h"
 #include "segcore/plan_c.h"
+#include <stdlib.h>
 */
 import "C"
 
@@ -438,6 +439,35 @@ func (s *cSegmentImpl) Load(ctx context.Context) error {
 	)
 	defer future.Release()
 	_, err := future.BlockAndLeakyGet()
+	return err
+}
+
+func SnapshotSegmentCacheState(source CSegment) (*segcorepb.SegmentCacheState, error) {
+	var result C.CProto
+	status := C.SnapshotSegmentCacheState(C.CSegmentInterface(source.RawPointer()), &result)
+	if err := ConsumeCStatusIntoError(&status); err != nil {
+		return nil, err
+	}
+	defer C.free(result.proto_blob)
+	state := &segcorepb.SegmentCacheState{}
+	if err := unmarshalCProto(&result, state); err != nil {
+		return nil, merr.Wrap(err, "decode segment cache state")
+	}
+	return state, nil
+}
+
+func RestoreSegmentCacheState(ctx context.Context, source CSegment, state *segcorepb.SegmentCacheState) error {
+	blob, err := proto.Marshal(state)
+	if err != nil {
+		return merr.Wrap(err, "encode segment cache state")
+	}
+	future := cgo.Async(ctx, func() cgo.CFuturePtr {
+		return cgo.CFuturePtr(C.AsyncRestoreSegmentCacheState(
+			C.CSegmentInterface(source.RawPointer()), (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(blob))), C.int(len(blob)),
+		))
+	}, cgo.WithName("segment-restore-cache-state"))
+	defer future.Release()
+	_, err = future.BlockAndLeakyGet()
 	return err
 }
 

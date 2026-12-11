@@ -21,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
@@ -79,9 +80,15 @@ type segmentBinding struct {
 	// An ordinary minimum-version binding refreshes metadata after a failed preparation.
 	refreshSnapshot bool
 	prepared        *preparedSegmentRead
+	prewarm         *segcorepb.SegmentCacheState
 	reported        bool
 	retryAfter      time.Time
 	retryBackoff    *backoff.ExponentialBackOff
+}
+
+func (b *segmentBinding) needsPreparation() bool {
+	return b.view.collection != nil && b.view.buffer != nil && !b.view.failed &&
+		(b.prepared == nil || (b.prewarm != nil && b.prepared.base.catchupErr == nil))
 }
 
 type preparedSegmentRead struct {
@@ -143,6 +150,14 @@ func NewSegmentResourceManager(ctx context.Context, scheduler nodescheduler.Sche
 
 func (m *SegmentResourceManager) Acquire(req AcquireSegments) {
 	req = cloneAcquireSegments(req)
+	var prewarms map[int64]*segcorepb.SegmentCacheState
+	if len(req.View.GetPrewarmSegments()) > 0 {
+		prewarms = make(map[int64]*segcorepb.SegmentCacheState, len(req.View.GetPrewarmSegments()))
+		for _, state := range req.View.GetPrewarmSegments() {
+			prewarms[state.GetSegmentId()] = state
+		}
+		req.View.PrewarmSegments = nil
+	}
 	ctx, cancel := context.WithCancel(m.ctx)
 	v := &viewResources{req: req, acquiredAt: time.Now(), ctx: ctx, cancel: cancel, dependenciesDone: make(chan struct{}), cleanupDone: make(chan struct{}), bindings: make(map[int64]*segmentBinding)}
 	m.mu.Lock()
@@ -168,7 +183,7 @@ func (m *SegmentResourceManager) Acquire(req AcquireSegments) {
 			if r == nil {
 				r = m.newResourceLocked(id, req.Meta.GetCollectionId())
 			}
-			b := &segmentBinding{view: v, resource: r, partitionID: partition.GetPartitionId()}
+			b := &segmentBinding{view: v, resource: r, partitionID: partition.GetPartitionId(), prewarm: prewarms[id]}
 			if i < len(partition.GetSegmentManifestVersions()) {
 				b.manifest = partition.GetSegmentManifestVersions()[i]
 			}
@@ -369,6 +384,11 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 			r.dirty = true
 			b = nil
 		}
+		if b != nil && b.prepared != nil {
+			r.restoreMigrationCacheLocked(schedulerCtx, b)
+			prepared = true
+			continue
+		}
 		if b != nil && (b.refreshSnapshot || r.snapshot == nil || snapshotManifestVersion(*r.snapshot) < b.manifest || (b.manifest == 0 && b.snapshot == nil)) {
 			m.mu.Unlock()
 			ctx, cancel := mergeTaskContext(schedulerCtx, r.ctx)
@@ -494,7 +514,7 @@ func (r *segmentResource) publishReadyLocked() {
 				}
 			}
 		}
-		if b.prepared != nil && !b.reported {
+		if b.prepared != nil && b.prewarm == nil && !b.reported {
 			b.reported = true
 			r.reportReadyLocked(b)
 		}
@@ -512,12 +532,12 @@ func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
 	for n := 0; n < len(r.bindings); n++ {
 		i := (r.cursor + n) % len(r.bindings)
 		b := r.bindings[i]
-		if b.view.collection == nil || b.view.buffer == nil || b.view.failed || b.prepared != nil {
+		if !b.needsPreparation() {
 			continue
 		}
 		waiting := false
 		for _, read := range r.reads {
-			if readMatchesBinding(read, b) {
+			if b.prepared == nil && readMatchesBinding(read, b) {
 				waiting = true
 				if read.base.catchupErr != nil {
 					go m.failView(b.view, read.base.catchupErr)
@@ -1079,12 +1099,12 @@ func (r *segmentResource) pendingPriorityLocked() int32 {
 	found := false
 	now := time.Now()
 	for _, b := range r.bindings {
-		if b.view.collection == nil || b.view.buffer == nil || b.view.failed || b.prepared != nil || now.Before(b.retryAfter) {
+		if !b.needsPreparation() || now.Before(b.retryAfter) {
 			continue
 		}
 		waiting := false
 		for _, read := range r.reads {
-			if readMatchesBinding(read, b) {
+			if b.prepared == nil && readMatchesBinding(read, b) {
 				waiting = true
 				break
 			}

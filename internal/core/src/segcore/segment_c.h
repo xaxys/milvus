@@ -153,6 +153,14 @@ SegmentLoad(CTraceContext c_trace,
 CFuture*
 AsyncSegmentLoad(CTraceContext c_trace, CSegmentInterface c_segment);
 
+CStatus
+SnapshotSegmentCacheState(CSegmentInterface c_segment, CProto* result);
+
+CFuture*
+AsyncRestoreSegmentCacheState(CSegmentInterface c_segment,
+                              const uint8_t* snapshot,
+                              int snapshot_size);
+
 /**
  * @brief Async reopen segment using Future mechanism with built-in cancellation.
  *

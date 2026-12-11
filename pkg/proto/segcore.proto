@@ -6,6 +6,21 @@ import "schema.proto";
 import "common.proto";
 import "index_coord.proto";
 
+// An observation of one sealed ReadState's initialized resources on a worker.
+message SegmentCacheState {
+  int64 segment_id = 1;
+  string manifest_path = 2;
+  repeated int64 initialized_column_fields = 3;
+  repeated InitializedIndex indexes = 4;
+}
+
+message InitializedIndex {
+  int64 field_id = 1;
+  int64 index_id = 2;
+  reserved 3, 4;
+  bool cached = 5;
+}
+
 message Binlog {
   int64 entries_num = 1;
   uint64 timestamp_from = 2;

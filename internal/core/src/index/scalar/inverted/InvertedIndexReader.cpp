@@ -213,6 +213,15 @@ InvertedIndex<T>::CancelWarmup() const {
 }
 
 template <typename T>
+bool
+InvertedIndex<T>::IsCached() const {
+    if (const auto* cached = std::get_if<CachedStorage>(&storage_)) {
+        return cached->slot->IsCached(0);
+    }
+    return true;
+}
+
+template <typename T>
 IndexMetadata
 InvertedIndex<T>::Metadata() const {
     if (const auto* cached = std::get_if<CachedStorage>(&storage_))

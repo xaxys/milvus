@@ -28,6 +28,7 @@ type balanceCandidate struct {
 	shardID  qviews.ShardID
 	size     int64
 	optional bool
+	prewarm  bool
 }
 
 // Plan classifies dirty shards and allocates eligible placements against one
@@ -71,10 +72,15 @@ func (p *DefaultBalancePolicy) Plan(reader balancercache.Reader, dirty []qviews.
 			plan.Releases = append(plan.Releases, shardID)
 		case actionMust, actionMayOptimize:
 			optional := action == actionMayOptimize
+			prewarm := optional || isGracefulMigration(snap, shardID)
+			if prewarm && snap.awaitingMigration {
+				plan.Deferred = append(plan.Deferred, shardID)
+				continue
+			}
 			if optional && (snap.deferOptimization || !snap.GetBalanceConfig().OptimizationEnabled) {
 				continue
 			}
-			candidate := balanceCandidate{shardID: shardID, optional: optional}
+			candidate := balanceCandidate{shardID: shardID, optional: optional, prewarm: prewarm}
 			if !snap.boundedBatch {
 				candidate.size = shardTotalLoad(snap, shardID)
 			}
@@ -101,6 +107,12 @@ func (p *DefaultBalancePolicy) Plan(reader balancercache.Reader, dirty []qviews.
 		}
 		snap.acceptRows(candidate.shardID, result.rowsByNode)
 		plan.Prepares[candidate.shardID] = result.materialize(snap, candidate.shardID)
+		if candidate.prewarm {
+			if plan.Migrations == nil {
+				plan.Migrations = make(map[qviews.ShardID]qviews.QueryViewVersion)
+			}
+			plan.Migrations[candidate.shardID] = *snap.GetShardStats(candidate.shardID).UpVersion
+		}
 		addRows(projectedRows, result.rowsByNode)
 	}
 

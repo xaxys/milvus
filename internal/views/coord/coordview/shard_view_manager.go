@@ -465,23 +465,35 @@ func segmentSet(segments []int64) map[int64]bool {
 //
 // Validation: The new DataVersion must not be lower than any existing view's DataVersion.
 func (m *ShardViewManager) AddPreparing(ctx context.Context, builder *qviews.QueryViewAtCoordBuilder) error {
-	return m.addPreparing(ctx, builder, nil, nil)
+	return m.addPreparing(ctx, builder, nil, nil, nil)
+}
+
+// AddBalancePreparing publishes a delayed balance plan only while its source
+// is still serving and no competing preparation has been accepted.
+func (m *ShardViewManager) AddBalancePreparing(ctx context.Context, builder *qviews.QueryViewAtCoordBuilder, source qviews.QueryViewVersion) error {
+	return m.addPreparing(ctx, builder, nil, nil, &source)
 }
 
 // AddPublishedRecovery changes placement of the latest view while the target
 // schema's data is not ready. It preserves the exact data and load identities,
 // and cannot run behind a newer view or bypass the DataVersion rollback check.
 func (m *ShardViewManager) AddPublishedRecovery(ctx context.Context, builder *qviews.QueryViewAtCoordBuilder, source qviews.QueryViewVersion) error {
-	return m.addPreparing(ctx, builder, &source, nil)
+	return m.addPreparing(ctx, builder, &source, nil, nil)
 }
 
-func (m *ShardViewManager) addPreparing(ctx context.Context, builder *qviews.QueryViewAtCoordBuilder, source *qviews.QueryViewVersion, preparation *Preparation) (retErr error) {
+func (m *ShardViewManager) addPreparing(ctx context.Context, builder *qviews.QueryViewAtCoordBuilder, source *qviews.QueryViewVersion, preparation *Preparation, balanceSource *qviews.QueryViewVersion) (retErr error) {
 	timer := prepareDuration.Begin()
 	defer timer.EndError(&retErr)
 	newDV := builder.DataVersion()
 	view := builder.Build()
+	validate := func() error {
+		if balanceSource != nil && (m.upView == nil || m.upView.Version() != *balanceSource || m.preparingView != nil) {
+			return merr.WrapErrServiceUnavailableMsg("balance source for shard %s changed; replan", m.shardID.String())
+		}
+		return m.validateManualPreparationLocked(view, source, preparation)
+	}
 	m.mu.Lock()
-	err := m.validateManualPreparationLocked(view, source, preparation)
+	err := validate()
 	m.mu.Unlock()
 	if err != nil {
 		return err
@@ -518,7 +530,7 @@ func (m *ShardViewManager) addPreparing(ctx context.Context, builder *qviews.Que
 	}
 	// The manager may have been retired, or a newer view accepted, during Get.
 	// QueryVersion must also be assigned from the state observed after Get.
-	err = m.validateManualPreparationLocked(view, source, preparation)
+	err = validate()
 	if err == nil {
 		err = ctx.Err()
 	}

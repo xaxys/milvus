@@ -34,6 +34,10 @@ type BalancePlan struct {
 	// Prepares lists shards that should receive a new Preparing view.
 	// The value is the builder the Balancer passes to AddPreparing.
 	Prepares map[qviews.ShardID]*qviews.QueryViewAtCoordBuilder
+	// Migrations records the serving view for balance moves and graceful drains.
+	Migrations map[qviews.ShardID]qviews.QueryViewVersion
+	// Deferred holds migrations waiting for the in-flight cache snapshot batch.
+	Deferred []qviews.ShardID
 
 	// Releases lists shards of replicas removed from a loaded collection.
 	Releases []qviews.ShardID

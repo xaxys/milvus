@@ -97,6 +97,12 @@ func TestCreateViewSyncClientRoutesByQueryNodeID(t *testing.T) {
 	picked, ok := contextutil.GetPickServerID(baseClient.queryCtx)
 	assert.True(t, ok)
 	assert.Equal(t, queryNodeID, picked)
+
+	_, err = client.GetSegmentCacheStates(context.Background(), &viewpb.GetSegmentCacheStatesRequest{})
+	assert.NoError(t, err)
+	picked, ok = contextutil.GetPickServerID(baseClient.cacheCtx)
+	assert.True(t, ok)
+	assert.Equal(t, queryNodeID, picked)
 }
 
 func TestRegisterNodeChangedNotifier(t *testing.T) {
@@ -199,9 +205,15 @@ func (s *fakeViewSyncService) GetService(context.Context) (viewpb.ViewSyncServic
 type capturingViewSyncServiceClient struct {
 	queryCtx context.Context
 	dataCtx  context.Context
+	cacheCtx context.Context
 }
 
 func (c *capturingViewSyncServiceClient) SyncQueryView(ctx context.Context, opts ...grpc.CallOption) (viewpb.ViewSyncService_SyncQueryViewClient, error) {
 	c.queryCtx = ctx
 	return nil, nil
+}
+
+func (c *capturingViewSyncServiceClient) GetSegmentCacheStates(ctx context.Context, _ *viewpb.GetSegmentCacheStatesRequest, _ ...grpc.CallOption) (*viewpb.GetSegmentCacheStatesResponse, error) {
+	c.cacheCtx = ctx
+	return &viewpb.GetSegmentCacheStatesResponse{}, nil
 }

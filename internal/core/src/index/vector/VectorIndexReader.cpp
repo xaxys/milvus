@@ -260,6 +260,14 @@ VectorIndex::CancelWarmup() const {
         cached->slot->CancelWarmup();
 }
 
+bool
+VectorIndex::IsCached() const {
+    if (const auto* cached = std::get_if<CachedEngine>(&engine_)) {
+        return cached->slot->IsCached(0);
+    }
+    return true;
+}
+
 IIndexReaderBasePtr
 VectorIndex::CreateReader(milvus::OpContext* op_ctx) const {
     return IIndexReaderBasePtr(

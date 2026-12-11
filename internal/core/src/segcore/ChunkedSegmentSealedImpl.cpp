@@ -156,6 +156,7 @@
 #include "segcore/storagev2translator/ManifestGroupTranslator.h"
 #include "storage/LoadConfig.h"
 #include "milvus-storage/lob_column/lob_reference.h"
+#include "storage/EntryStreamUtils.h"
 #include "segcore/TextColumnCache.h"
 #include "storage/FileManager.h"
 #include "storage/StatusToErrorCode.h"
@@ -12265,4 +12266,72 @@ ChunkedSegmentSealedImpl::prefetch_vector(milvus::OpContext* op_ctx,
         this->prefetch_chunks_locked(op_ctx, field_id);
     }
 }
+
+proto::segcore::SegmentCacheState
+ChunkedSegmentSealedImpl::SnapshotCacheState() const {
+    proto::segcore::SegmentCacheState state;
+    state.set_segment_id(id_);
+    const auto published = CapturePublishedState();
+    const auto& load_info = published->load_info;
+    if (!load_info || !load_info->HasManifestPath() || !published->runtime) {
+        return state;
+    }
+    state.set_manifest_path(load_info->GetManifestPath());
+    const auto& runtime = *published->runtime;
+    for (const auto& [field, column] : runtime.fields) {
+        const auto* proxy = dynamic_cast<const ProxyChunkColumn*>(column.get());
+        if (proxy && proxy->IsLazy() && proxy->IsMaterialized()) {
+            state.add_initialized_column_fields(field.get());
+        }
+    }
+    for (const auto& [field, index_ids] : load_info->GetIndexIdsByField()) {
+        for (auto index_id : index_ids) {
+            const IndexKey key{field, IndexIdentity::PreBuiltIndex(index_id)};
+            if (auto index = runtime.indexes.PeekIndex(key)) {
+                auto* entry = state.add_indexes();
+                entry->set_field_id(field.get());
+                entry->set_index_id(index_id);
+                entry->set_cached(index->IsCached());
+            }
+        }
+    }
+    return state;
+}
+
+void
+ChunkedSegmentSealedImpl::RestoreCacheState(
+    milvus::OpContext* op_ctx,
+    const proto::segcore::SegmentCacheState& state) const {
+    const auto published = CapturePublishedState();
+    const auto& load_info = published->load_info;
+    if (state.segment_id() != id_ || state.manifest_path().empty() ||
+        !load_info || load_info->GetManifestPath() != state.manifest_path() ||
+        !published->runtime) {
+        return;
+    }
+    const auto& runtime = *published->runtime;
+    for (auto field_id : state.initialized_column_fields()) {
+        storage::ThrowIfCancelled(op_ctx->cancellation_token,
+                                  "restore column group cache state");
+        const auto it = runtime.fields.find(FieldId(field_id));
+        if (it != runtime.fields.end()) {
+            const auto* proxy =
+                dynamic_cast<const ProxyChunkColumn*>(it->second.get());
+            if (proxy && proxy->IsLazy()) {
+                proxy->Prepare(op_ctx);
+            }
+        }
+    }
+    for (const auto& entry : state.indexes()) {
+        storage::ThrowIfCancelled(op_ctx->cancellation_token,
+                                  "restore index cache state");
+        const IndexKey key{FieldId(entry.field_id()),
+                           IndexIdentity::PreBuiltIndex(entry.index_id())};
+        auto reader = runtime.indexes.CreateIndexReader(op_ctx, key);
+        if (entry.cached() && reader) {
+            reader->Prefetch();
+        }
+    }
+}
+
 }  // namespace milvus::segcore

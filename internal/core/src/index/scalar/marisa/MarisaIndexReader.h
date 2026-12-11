@@ -136,6 +136,9 @@ class MarisaIndex final : public IIndex,
     void
     CancelWarmup() const override;
 
+    bool
+    IsCached() const override;
+
  private:
     friend class MarisaIndexReader;
     friend class JsonPathIndex;

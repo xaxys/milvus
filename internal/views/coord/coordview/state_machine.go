@@ -1,6 +1,8 @@
 package coordview
 
 import (
+	"slices"
+
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -331,6 +333,7 @@ func (sm *CoordQueryViewStateMachine) handlePreparing(report qviews.QueryViewAtW
 	if !sm.allNodesReady() {
 		return
 	}
+	sm.clearMigrationPrewarm()
 	if sm.snState == qviews.QueryViewStateUp {
 		// Fast-forward: SN already Up from recovery.
 		sm.state = qviews.QueryViewStateUp
@@ -339,6 +342,25 @@ func (sm *CoordQueryViewStateMachine) handlePreparing(report qviews.QueryViewAtW
 		// Normal flow: all Ready → Ready, push Up to SN.
 		sm.state = qviews.QueryViewStateReady
 		sm.pending.Sync = sm.syncViewsForState(qviews.QueryViewStateUp)
+	}
+}
+
+func (sm *CoordQueryViewStateMachine) clearMigrationPrewarm() {
+	var view *viewpb.QueryViewOfShard
+	for i, node := range sm.view.GetQueryNode() {
+		if len(node.GetPrewarmSegments()) == 0 {
+			continue
+		}
+		if view == nil {
+			// An in-flight persistence outcome may share the old placement.
+			view = sm.viewWithState(qviews.QueryViewState(sm.view.Meta.State))
+			view.QueryNode = slices.Clone(view.QueryNode)
+		}
+		view.QueryNode[i] = proto.Clone(node).(*viewpb.QueryViewOfQueryNode)
+		view.QueryNode[i].PrewarmSegments = nil
+	}
+	if view != nil {
+		sm.view = view
 	}
 }
 

@@ -224,6 +224,14 @@ TextIndex::CancelWarmup() const {
         cached->slot->CancelWarmup();
 }
 
+bool
+TextIndex::IsCached() const {
+    if (const auto* cached = std::get_if<CachedStorage>(&storage_)) {
+        return cached->slot->IsCached(0);
+    }
+    return true;
+}
+
 IndexMetadata
 TextIndex::Metadata() const {
     if (const auto* cached = std::get_if<CachedStorage>(&storage_))

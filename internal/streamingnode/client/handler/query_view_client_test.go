@@ -386,6 +386,7 @@ func (*fakeQueryOnViewClientStream) RecvMsg(interface{}) error {
 }
 
 type fakeViewSyncServiceClient struct {
+	viewpb.ViewSyncServiceClient
 	syncQueryView func(context.Context) (viewpb.ViewSyncService_SyncQueryViewClient, error)
 }
 

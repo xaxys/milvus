@@ -6,6 +6,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
@@ -64,6 +65,7 @@ type QueryViewAtCoordBuilder struct {
 	segmentManifestVersions     map[int64]int64
 	streamingNode               *viewpb.QueryViewOfStreamingNode
 	partitionStatsVersions      map[int64]int64
+	prewarm                     map[int64][]*segcorepb.SegmentCacheState
 }
 
 func NewQueryViewAtCoordBuilder(replicaID int64, dataView *viewpb.DataViewOfCollection, vchannel string) *QueryViewAtCoordBuilder {
@@ -172,6 +174,13 @@ func (b *QueryViewAtCoordBuilder) SetAssignments(assignments map[int64]map[int64
 	return b
 }
 
+func (b *QueryViewAtCoordBuilder) AddPrewarm(nodeID int64, state *segcorepb.SegmentCacheState) {
+	if b.prewarm == nil {
+		b.prewarm = make(map[int64][]*segcorepb.SegmentCacheState)
+	}
+	b.prewarm[nodeID] = append(b.prewarm[nodeID], state)
+}
+
 func (b *QueryViewAtCoordBuilder) Build() *viewpb.QueryViewOfShard {
 	meta := &viewpb.QueryViewMeta{
 		CollectionId: b.collectionID,
@@ -222,7 +231,7 @@ func (b *QueryViewAtCoordBuilder) Build() *viewpb.QueryViewOfShard {
 			}
 			partitions = append(partitions, partition)
 		}
-		queryNodes = append(queryNodes, &viewpb.QueryViewOfQueryNode{NodeId: nodeID, Partitions: partitions})
+		queryNodes = append(queryNodes, &viewpb.QueryViewOfQueryNode{NodeId: nodeID, Partitions: partitions, PrewarmSegments: b.prewarm[nodeID]})
 	}
 
 	stats := &viewpb.QueryViewOfStreamingNode{}

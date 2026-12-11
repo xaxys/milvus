@@ -326,6 +326,9 @@ class SortedIndex final : public IIndex,
     void
     CancelWarmup() const override;
 
+    bool
+    IsCached() const override;
+
  private:
     friend class SortedIndexReader<T>;
     friend class JsonPathIndex;

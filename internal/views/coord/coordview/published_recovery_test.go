@@ -13,6 +13,19 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
+func TestDelayedBalanceDoesNotReplaceNewPreparation(t *testing.T) {
+	old := testBuilder(1, 1, 1).Build()
+	old.Meta.State = viewpb.QueryViewState_QueryViewStateUp
+	manager := newTestManager(t, newMockCatalog(), newMockSyncer(), old)
+	manager.PublishSchema(0)
+	source := testVersion(1, 1, 1)
+	move := testBuilder(1, 1, 1).SetAssignments(map[int64]map[int64][]int64{2: {10: {1001}}})
+	require.Error(t, manager.AddBalancePreparing(t.Context(), move, testVersion(1, 1, 2)))
+	require.NoError(t, manager.AddPreparing(t.Context(), testBuilder(2, 1, 1)))
+	require.Error(t, manager.AddBalancePreparing(t.Context(), move, source))
+	require.Equal(t, testVersion(2, 1, 1), *manager.Stats().PreparingVersion)
+}
+
 func TestPublishedRecoveryCannotReplaceNewerDataView(t *testing.T) {
 	old := testBuilder(1, 1, 1).SetLoadInfoVersion(99).Build()
 	old.Meta.State = viewpb.QueryViewState_QueryViewStateUp

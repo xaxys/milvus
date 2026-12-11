@@ -147,6 +147,29 @@ func healthyUp(snap balanceInput, id qviews.ShardID) bool {
 	return true
 }
 
+// A graceful drain is mandatory, but its serving view can still supply cache
+// state. Never delay recovery or a change to the data, schema or load config.
+func isGracefulMigration(snap *planningContext, id qviews.ShardID) bool {
+	if !healthyUp(snap, id) {
+		return false
+	}
+	stats := snap.GetShardStats(id)
+	cfg := snap.ConfigForShard(id)
+	if stats.PreparingVersion != nil || loadInfoDiffer(snap, cfg, stats) ||
+		stats.UpSchemaVersion != snap.SchemaVersion(cfg.CollectionID) {
+		return false
+	}
+	if version, ok := snap.DataVersionForCollection(cfg.CollectionID); !ok || version != stats.UpVersion.DataVersion {
+		return false
+	}
+	for _, node := range stats.UpNodes {
+		if snap.NodesMap()[node].Stopping {
+			return true
+		}
+	}
+	return false
+}
+
 // dataViewVersionAdvanced returns true if the shard's current Up view was
 // built on an older DataVersion than the collection's current DataView.
 // Returns false when the snapshot has no DataVersion for the collection

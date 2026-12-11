@@ -103,7 +103,7 @@ func getDialOptions(rb resolver.Builder) []grpc.DialOption {
 		"methodConfig": []map[string]interface{}{
 			{
 				"name": []map[string]string{
-					{"service": "milvus.proto.view.ViewSyncService"},
+					{"service": "milvus.proto.view.ViewSyncService", "method": "SyncQueryView"},
 				},
 				"waitForReady": true,
 				"retryPolicy":  retryPolicy,

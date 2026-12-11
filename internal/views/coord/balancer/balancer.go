@@ -51,6 +51,11 @@ type DefaultBalancer struct {
 	scoreRevision atomic.Uint64
 	configChanged chan struct{}
 
+	readMigrationCache MigrationCacheReader
+	migrationPending   bool
+	migrationDeferred  map[qviews.ShardID]struct{}
+	migrationWG        sync.WaitGroup
+
 	mu     sync.Mutex
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -109,6 +114,7 @@ func (b *DefaultBalancer) Stop() {
 	if b.cancel != nil {
 		b.cancel()
 		b.wg.Wait()
+		b.migrationWG.Wait()
 		b.discovery.suspend()
 		b.cancel = nil
 		b.running.Store(false)
@@ -301,6 +307,7 @@ func (b *DefaultBalancer) Reconcile(ctx context.Context) (retErr error) {
 	}
 	reader := newPlanningContext(b.cache)
 	reader.deferOptimization = updating
+	reader.awaitingMigration = b.migrationPending
 	reader.boundedBatch = true
 	reconcileSnapshot.Observe(time.Since(snapshotStartedAt), stage.Success)
 	dirty, err := b.readSchemaVersions(ctx, reader, dirty)
@@ -308,6 +315,11 @@ func (b *DefaultBalancer) Reconcile(ctx context.Context) (retErr error) {
 	plan := b.policy.Plan(reader, dirty)
 	reconcilePlan.Observe(time.Since(planStartedAt), stage.Outcome(err))
 	applyStartedAt := time.Now()
+	if plan != nil {
+		b.deferMigrations(ctx, reader, plan, dirty)
+		// Source guards are only needed on the asynchronously applied batch.
+		plan.Migrations = nil
+	}
 	applyErr := b.apply(ctx, reader, plan, dirty)
 	recoveryErr := b.recoverPublishedSchemas(ctx, reader, dirty)
 	applyErr = errors.CombineErrors(applyErr, recoveryErr)
@@ -347,7 +359,15 @@ func (b *DefaultBalancer) apply(ctx context.Context, reader *planningContext, pl
 		if mgr == nil {
 			continue // The load was withdrawn or replaced after planning.
 		}
-		result = errors.CombineErrors(result, mgr.AddPreparing(ctx, builder))
+		if source, ok := plan.Migrations[shardID]; ok {
+			err := mgr.AddBalancePreparing(ctx, builder, source)
+			if err != nil && ctx.Err() == nil {
+				b.submitShards([]qviews.ShardID{shardID})
+			}
+			result = errors.CombineErrors(result, err)
+		} else {
+			result = errors.CombineErrors(result, mgr.AddPreparing(ctx, builder))
+		}
 	}
 	if len(plan.RescanCollections) > 0 {
 		b.discovery.layout(plan.RescanCollections, dirty)

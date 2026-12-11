@@ -158,6 +158,9 @@ class FmIndex final : public IIndex,
     void
     CancelWarmup() const override;
 
+    bool
+    IsCached() const override;
+
  private:
     friend class FmIndexReader;
     std::shared_ptr<const FmIndexStorage>

@@ -78,7 +78,9 @@ func NewQueryViewAtWorkNodeFromProto(pb *viewpb.QueryViewOfShard) QueryViewAtWor
 func NewFullQueryViewAtStreamingNode(meta *viewpb.QueryViewMeta, view *viewpb.QueryViewOfStreamingNode, qns []*viewpb.QueryViewOfQueryNode) QueryViewAtWorkNode {
 	queryNodes := make([]*viewpb.QueryViewOfQueryNode, 0, len(qns))
 	for _, qn := range qns {
-		queryNodes = append(queryNodes, proto.Clone(qn).(*viewpb.QueryViewOfQueryNode))
+		node := proto.Clone(qn).(*viewpb.QueryViewOfQueryNode)
+		node.PrewarmSegments = nil // Only the destination QN executes the hint.
+		queryNodes = append(queryNodes, node)
 	}
 	return &QueryViewAtStreamingNode{
 		queryViewAtWorkNodeBase: queryViewAtWorkNodeBase{

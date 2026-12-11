@@ -213,6 +213,14 @@ RTreeIndex::CancelWarmup() const {
     }
 }
 
+bool
+RTreeIndex::IsCached() const {
+    if (const auto* cached = std::get_if<CachedStorage>(&storage_)) {
+        return cached->slot->IsCached(0);
+    }
+    return true;
+}
+
 IIndexReaderBasePtr
 RTreeIndex::CreateReader(milvus::OpContext* op_ctx) const {
     return IIndexReaderBasePtr(

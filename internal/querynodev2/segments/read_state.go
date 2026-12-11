@@ -64,6 +64,14 @@ func (s *sealedReadState) RetrieveByOffsets(ctx context.Context, plan *segcore.R
 	return s.parent.retrieveByOffsetsWithSegment(ctx, plan, s.native)
 }
 
+func (s *sealedReadState) SnapshotCacheState() (*segcorepb.SegmentCacheState, error) {
+	return segcore.SnapshotSegmentCacheState(s.native)
+}
+
+func (s *sealedReadState) RestoreCacheState(ctx context.Context, state *segcorepb.SegmentCacheState) error {
+	return segcore.RestoreSegmentCacheState(ctx, s.native, state)
+}
+
 func (s *sealedReadState) HasRawData(fieldID int64) bool {
 	return s.native.HasRawData(fieldID)
 }

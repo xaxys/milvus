@@ -63,6 +63,8 @@ class VectorIndex final : public IIndex,
     CreateReader(milvus::OpContext* op_ctx) const override;
     void
     CancelWarmup() const override;
+    bool
+    IsCached() const override;
 
  private:
     friend class VectorIndexReader;

@@ -110,6 +110,9 @@ class RTreeIndex final : public IIndex,
     void
     CancelWarmup() const override;
 
+    bool
+    IsCached() const override;
+
  private:
     friend class RTreeIndexReader;
     std::shared_ptr<const RTreeIndexState>

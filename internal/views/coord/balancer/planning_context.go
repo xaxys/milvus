@@ -31,6 +31,7 @@ type balanceInput interface {
 
 type planningContext struct {
 	deferOptimization   bool // Target loads are still converging after a topology change.
+	awaitingMigration   bool // A migration batch is fetching cache state for predicted assignments.
 	changedLayouts      []int64
 	boundedBatch        bool // Controller routes layout-discovered siblings through the same priority queue.
 	feedback            ViewFeedbackReader

@@ -3,6 +3,7 @@ package milvus.proto.view;
 
 import "common.proto";
 import "internal.proto";
+import "segcore.proto";
 
 option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/viewpb";
 
@@ -12,6 +13,25 @@ option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/viewpb";
 service ViewSyncService {
     rpc SyncQueryView(stream SyncRequest) returns (stream SyncResponse) {
     }
+    // Observe the exact serving versions on a source QueryNode without loading data.
+    rpc GetSegmentCacheStates(GetSegmentCacheStatesRequest) returns (GetSegmentCacheStatesResponse) {}
+}
+
+message GetSegmentCacheStatesRequest {
+    message View {
+        ShardID shard_id = 1;
+        QueryViewVersion version = 2;
+        repeated int64 segment_ids = 3;
+    }
+    repeated View views = 1;
+}
+
+message GetSegmentCacheStatesResponse {
+    message View {
+        ShardID shard_id = 1;
+        repeated segcore.SegmentCacheState segments = 2;
+    }
+    repeated View views = 1;
 }
 
 // Immutable collection loading intent, stored at coord/load_info/<collection>/<version>.
@@ -168,6 +188,8 @@ message ClusteredPartitionStats {
 message QueryViewOfQueryNode {
     int64 node_id = 1;
     repeated QueryViewOfPartition partitions = 2;
+    // Optional preparation work for the moved segments assigned to this node.
+    repeated segcore.SegmentCacheState prewarm_segments = 3;
 }
 
 // QueryViewVersion is ordered lexicographically by
