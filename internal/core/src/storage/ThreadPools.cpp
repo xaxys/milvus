@@ -165,6 +165,32 @@ class LoadPoolTaskMetrics final
     const PoolMetrics metrics_;
 };
 
+std::unique_ptr<folly::FunctionScheduler>
+StartPoolMetrics(folly::CPUThreadPoolExecutor& executor,
+                 PoolMetrics metrics,
+                 const std::string& name) {
+    executor.addTaskObserver(std::make_unique<LoadPoolTaskMetrics>(metrics));
+    auto sampler = std::make_unique<folly::FunctionScheduler>();
+    sampler->addFunction(
+        [&executor, metrics] {
+            const auto stats = executor.getPoolStats();
+            if (metrics.active) {
+                metrics.active->Set(stats.activeThreadCount);
+            }
+            if (metrics.idle) {
+                metrics.idle->Set(stats.idleThreadCount);
+            }
+            if (metrics.queue_depth) {
+                metrics.queue_depth->Set(stats.pendingTaskCount);
+            }
+        },
+        std::chrono::seconds(2),
+        name + "_metrics",
+        std::chrono::seconds(2));
+    sampler->start();
+    return sampler;
+}
+
 bool
 UpdateLoadOverheadControllers(int64_t executor_workers) {
     if (milvus::storage::LoadAsyncReadEnabled()) {
@@ -213,6 +239,17 @@ ThreadPools::ShutDown() {
     thread_pool_map.clear();
 }
 
+std::unique_ptr<folly::FunctionScheduler>
+ThreadPools::StartAsyncLoadMetrics(folly::CPUThreadPoolExecutor& executor) {
+    return StartPoolMetrics(
+        executor,
+        {.active = &monitor::internal_storage_pool_active_threads_async_load,
+         .queue_depth = &monitor::internal_storage_pool_queue_depth_async_load,
+         .queue_duration =
+             &monitor::internal_storage_pool_queue_duration_seconds_async_load},
+        "async_load");
+}
+
 folly::CPUThreadPoolExecutor&
 ThreadPools::GetExecutor(milvus::ThreadPoolPriority priority) {
     std::unique_lock<std::shared_mutex> lock(mutex_);
@@ -247,29 +284,10 @@ ThreadPools::GetExecutor(milvus::ThreadPoolPriority priority) {
         ExecutorDeleter{});
     pool->setThreadDeathTimeout(std::chrono::seconds(2));
     const auto metrics = MetricsFor(priority);
-    pool->addTaskObserver(std::make_unique<LoadPoolTaskMetrics>(metrics));
     if (metrics.capacity) {
         metrics.capacity->Set(max_threads);
     }
-    auto sampler = std::make_unique<folly::FunctionScheduler>();
-    sampler->addFunction(
-        [executor = pool.get(), metrics] {
-            const auto stats = executor->getPoolStats();
-            if (metrics.active) {
-                metrics.active->Set(stats.activeThreadCount);
-            }
-            if (metrics.idle) {
-                metrics.idle->Set(stats.idleThreadCount);
-            }
-            if (metrics.queue_depth) {
-                metrics.queue_depth->Set(stats.pendingTaskCount);
-            }
-        },
-        std::chrono::seconds(2),
-        name + "_metrics",
-        std::chrono::seconds(2));
-    sampler->start();
-    pool.get_deleter().metrics_sampler = std::move(sampler);
+    pool.get_deleter().metrics_sampler = StartPoolMetrics(*pool, metrics, name);
     return *thread_pool_map.emplace(priority, std::move(pool)).first->second;
 }
 
