@@ -2,9 +2,11 @@ package queryresource
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
@@ -16,6 +18,31 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 )
+
+func TestQueryRuntimeReleasesInitialSnapshot(t *testing.T) {
+	r := NewQueryRuntime()
+	defer r.Close()
+	var version int64
+	initView := func() weak.Pointer[walview.VisibleSegment] {
+		segments := make([]walview.VisibleSegment, 1)
+		view := walview.VChannelWALView{
+			SegmentSnapshot: walview.VisibleSegmentSnapshot{Segments: segments},
+			SyncShardAssignments: func(_ context.Context, required int64, _ func(walview.VChannelResourceEvent) bool) error {
+				version = required
+				return context.Canceled
+			},
+		}
+		require.NoError(t, r.Initialize(t.Context(), view))
+		return weak.Make(&segments[0])
+	}
+	snapshot := initView()
+	require.Eventually(t, func() bool {
+		runtime.GC()
+		return snapshot.Value() == nil
+	}, 3*time.Second, 20*time.Millisecond)
+	require.ErrorIs(t, r.PrepareQueryViewForVersion(t.Context(), 42), context.Canceled)
+	require.EqualValues(t, 42, version)
+}
 
 func TestQueryRuntimeAdvanceRejectsNonMonotonicWatermark(t *testing.T) {
 	runtime := NewQueryRuntime(&recordingModule{})

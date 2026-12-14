@@ -70,7 +70,24 @@ func (c *catalog) ListVChannel(ctx context.Context, pchannelName string) ([]*str
 	if err != nil {
 		return nil, err
 	}
-	return c.newVChannelMetaFromKV(prefix, keys, values)
+	return c.newVChannelMetaFromKV(prefix, keys, values, "")
+}
+
+func (c *catalog) GetVChannel(ctx context.Context, pchannelName, vchannelName string) (*streamingpb.VChannelMeta, error) {
+	if vchannelName == "" {
+		return nil, merr.WrapErrServiceInternalMsg("empty vchannel name for recovery lookup")
+	}
+	// Keep the base and schema records in one KV read so concurrent schema
+	// publication or cleanup cannot mix two different snapshots.
+	keys, values, err := c.metaKV.LoadWithPrefix(ctx, buildVChannelKey(pchannelName, vchannelName))
+	if err != nil {
+		return nil, err
+	}
+	metas, err := c.newVChannelMetaFromKV(buildVChannelPrefix(pchannelName), keys, values, vchannelName)
+	if err != nil || len(metas) == 0 {
+		return nil, err
+	}
+	return metas[0], nil
 }
 
 func (c *catalog) GetVChannelBase(ctx context.Context, pchannelName, vchannelName string) (*streamingpb.VChannelMeta, error) {
@@ -92,12 +109,16 @@ func (c *catalog) GetVChannelBase(ctx context.Context, pchannelName, vchannelNam
 }
 
 // newVChannelMetaFromKV groups the vchannel meta by the vchannel name.
-func (c *catalog) newVChannelMetaFromKV(prefix string, keys []string, values []string) ([]*streamingpb.VChannelMeta, error) {
+func (c *catalog) newVChannelMetaFromKV(prefix string, keys []string, values []string, target string) ([]*streamingpb.VChannelMeta, error) {
 	keys = removePrefix(prefix, keys)
 	vchannels := make(map[string]*streamingpb.VChannelMeta, len(keys))
 	schemas := make(map[string][]*streamingpb.CollectionSchemaOfVChannel, len(keys))
 	for idx, key := range keys {
 		ks := strings.Split(key, "/")
+		// A prefix lookup for v1 also matches v10. Filter before decoding.
+		if target != "" && ks[0] != target {
+			continue
+		}
 		switch len(ks) {
 		case 1:
 			// the vchannel vchannel path.

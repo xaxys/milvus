@@ -98,6 +98,13 @@ func TestRecoverySnapshotSchemaPublication(t *testing.T) {
 					require.NoError(t, reopened.SaveRecoverySnapshot(ctx, "p1", &metastore.WALRecoverySnapshot{ConsumeCheckpoint: recoveredCP}))
 					channels, err := reopened.ListVChannel(ctx, "p1")
 					require.NoError(t, err)
+					one, err := reopened.GetVChannel(ctx, "p1", "v1")
+					require.NoError(t, err)
+					if len(channels) == 0 {
+						require.Nil(t, one)
+					} else {
+						require.True(t, proto.Equal(channels[0], one))
+					}
 					basePublished := completed == batches || (limit < 5 && completed*limit >= 3)
 					if basePublished {
 						require.Len(t, channels, 1)
@@ -141,6 +148,8 @@ func TestCatalogRejectsBaseWithOnlyFutureSchemas(t *testing.T) {
 	_, err := catalog.ListVChannel(context.Background(), "p1")
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	require.ErrorContains(t, err, "missing schemas")
+	_, err = catalog.GetVChannel(t.Context(), "p1", "v1")
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 }
 
 func TestLegacyMigrationPublishesCheckpointAfterComponentBatches(t *testing.T) {

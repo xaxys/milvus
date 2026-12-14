@@ -3,6 +3,7 @@ package vchannel
 import (
 	"context"
 	"math"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -285,18 +286,15 @@ func (q *ReplicaQueries) capture(ctx context.Context, meta *viewpb.QueryViewMeta
 	}
 	defer cursor.Close()
 	catalog := resource.Resource().StreamingNodeCatalog()
-	vcs, err := catalog.ListVChannel(ctx, q.channel)
+	record, err := catalog.GetVChannel(ctx, q.channel, meta.Vchannel)
 	if err != nil {
 		return err
 	}
 	var vc *VChannelView
 	frontier := floor
-	for _, m := range vcs {
-		if m.Vchannel == meta.Vchannel {
-			vc = NewVChannelViewFromMeta(m)
-			frontier = max(frontier, m.CheckpointTimeTick)
-			break
-		}
+	if record != nil {
+		vc = NewVChannelViewFromMeta(record)
+		frontier = max(frontier, record.CheckpointTimeTick)
 	}
 	all, err := catalog.ListSegmentAssignment(ctx, q.channel)
 	if err != nil {
@@ -310,11 +308,6 @@ func (q *ReplicaQueries) capture(ctx context.Context, meta *viewpb.QueryViewMeta
 		frontier = max(frontier, s.CheckpointTimeTick)
 		segments[s.SegmentId] = s
 	}
-	store := walsummary.NewStore(resource.Resource().ChunkManager(), q.channel, 0)
-	manifest, err := walsummary.ReadSnapshot(ctx, store, math.MaxInt64)
-	if err != nil {
-		return err
-	}
 	q.events.Lock()
 	defer q.events.Unlock()
 	if err := q.waitForWALLocked(ctx, frontier); err != nil {
@@ -324,12 +317,42 @@ func (q *ReplicaQueries) capture(ctx context.Context, meta *viewpb.QueryViewMeta
 	if err != nil {
 		return err
 	}
+	// Without an assignment or a CreateSegment in the pinned tail there is
+	// no growing segment to replay deletes into. Keep the event lock through
+	// installation so a later creation is delivered as a live event.
+	var store *walsummary.Store
+	var manifest *walsummary.Snapshot
+	if len(segments) > 0 || slices.ContainsFunc(tail, func(msg message.ImmutableMessage) bool {
+		return msg.VChannel() == meta.Vchannel && msg.MessageType() == message.MessageTypeCreateSegment
+	}) {
+		// Never block live WAL delivery on object storage. The cursor pins the
+		// original floor, so recapture the complete suffix after the read.
+		q.events.Unlock()
+		store = walsummary.NewStore(resource.Resource().ChunkManager(), q.channel, 0)
+		manifest, err = walsummary.ReadSnapshot(ctx, store, math.MaxInt64)
+		q.events.Lock()
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := q.ctx.Err(); err != nil {
+			return err
+		}
+		tail, err = cursor.Window(q.through)
+		if err != nil {
+			return err
+		}
+	}
 	view, err := buildReplicaView(ctx, meta, vc, segments, tail, q.through)
 	if err != nil {
 		return err
 	}
 	view.PChannel = q.channel
-	view.TransformLogStream = walsummary.NewQuerySnapshot(store, manifest, tail, q.through)
+	if view.DeleteReplayStartAfterTimeTick != view.BaseTransformTimeTick {
+		view.TransformLogStream = walsummary.NewQuerySnapshot(store, manifest, tail, q.through)
+	}
 	var covered atomic.Int64
 	covered.Store(meta.RequiredStreamingVersion)
 	view.SyncShardAssignments = func(ctx context.Context, required int64, enqueue func(walview.VChannelResourceEvent) bool) error {

@@ -20,6 +20,10 @@ type StreamingNodeCataLog interface {
 	// ListVChannel list all vchannels on current pchannel.
 	ListVChannel(ctx context.Context, pchannelName string) ([]*streamingpb.VChannelMeta, error)
 
+	// GetVChannel reads one VChannel and its published schemas in a single snapshot.
+	// A missing base record returns nil, including during a partial schema write.
+	GetVChannel(ctx context.Context, pchannelName, vchannelName string) (*streamingpb.VChannelMeta, error)
+
 	// GetVChannelBase reads one durable VChannel record without its historical
 	// schemas. Returns nil when the record does not exist.
 	GetVChannelBase(ctx context.Context, pchannelName, vchannelName string) (*streamingpb.VChannelMeta, error)

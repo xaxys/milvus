@@ -10,7 +10,7 @@ import (
 )
 
 func drainDeleteReplay(ctx context.Context, view walview.VChannelWALView) ([]*streamingpb.TransformLogEntry, error) {
-	if view.BaseTransformTimeTick == 0 {
+	if view.BaseTransformTimeTick == 0 || view.DeleteReplayStartAfterTimeTick == view.BaseTransformTimeTick {
 		return nil, nil
 	}
 	if view.TransformLogStream == nil {

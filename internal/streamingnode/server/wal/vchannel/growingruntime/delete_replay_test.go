@@ -12,6 +12,16 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 )
 
+func TestDrainDeleteReplayEmptyRange(t *testing.T) {
+	view := walview.VChannelWALView{BaseTransformTimeTick: 10, DeleteReplayStartAfterTimeTick: 10}
+	entries, err := drainDeleteReplay(t.Context(), view)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+	view.DeleteReplayStartAfterTimeTick--
+	_, err = drainDeleteReplay(t.Context(), view)
+	require.Error(t, err)
+}
+
 func TestDrainDeleteReplayReadFailure(t *testing.T) {
 	patch := mockey.Mock((*walsummary.Manager).ReadTransform).Return(walsummary.TransformBatch{}, walsummary.ErrStoreCorrupted).Build()
 	defer patch.UnPatch()

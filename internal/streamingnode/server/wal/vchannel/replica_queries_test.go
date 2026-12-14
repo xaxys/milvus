@@ -321,15 +321,76 @@ func TestQueryViewCapturePrefersCallerContext(t *testing.T) {
 	require.Equal(t, 1, installed)
 }
 
+func TestReplicaCaptureReadsSummaryOnlyForReplay(t *testing.T) {
+	catalog := sncatalog.NewCataLog(nil)
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog), resource.OptChunkManager(cm))
+	defer mockey.Mock(mockey.GetMethod(catalog, "GetVChannel")).Return(restoreSchemaTestMeta(), nil).Build().UnPatch()
+	defer mockey.Mock(mockey.GetMethod(catalog, "ListSegmentAssignment")).Return([]*streamingpb.SegmentAssignmentMeta{{Vchannel: "other"}}, nil).Build().UnPatch()
+	meta := &viewpb.QueryViewMeta{CollectionId: 1, Vchannel: "v1", SchemaVersion: 1, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 1}}}
+	buffer := replica.NewBuffer(30)
+	defer buffer.Close()
+	q := NewReplicaQueries(t.Context(), "p", buffer, 30)
+	defer q.Close()
+
+	create := func(vc string, id int64, tick uint64) message.ImmutableMessage {
+		return message.NewCreateSegmentMessageBuilderV2().WithVChannel(vc).
+			WithHeader(&message.CreateSegmentMessageHeader{CollectionId: 1, PartitionId: 10, SegmentId: id, SchemaVersion: 1}).
+			WithBody(&message.CreateSegmentMessageBody{}).MustBuildMutable().WithTimeTick(tick).IntoImmutableMessage(walimplstest.NewTestMessageID(id))
+	}
+	advance := func(msg message.ImmutableMessage, through uint64) {
+		batch := []message.ImmutableMessage{msg}
+		buffer.Observe(batch, through)
+		q.Observe(batch, through)
+	}
+	var view walview.VChannelWALView
+	install := func(v walview.VChannelWALView) { view = v }
+	fail := mockey.Mock(walsummary.ReadSnapshot).Return(nil, io.ErrUnexpectedEOF).Build()
+	defer fail.UnPatch()
+	advance(create("other", 100, 40), 45)
+	require.NoError(t, q.capture(t.Context(), meta, install))
+	require.Nil(t, view.TransformLogStream)
+	require.EqualValues(t, 45, view.DeleteReplayStartAfterTimeTick)
+	require.Zero(t, fail.Times())
+
+	// A segment created only in the pinned suffix still needs delete replay.
+	advance(create("v1", 101, 50), 55)
+	require.ErrorIs(t, q.capture(t.Context(), meta, install), io.ErrUnexpectedEOF)
+	require.EqualValues(t, 45, view.BaseGrowingTimeTick)
+	var read func(context.Context, *walsummary.Store, int64) (*walsummary.Snapshot, error)
+	fail.UnPatch()
+	closing := false
+	defer mockey.Mock(walsummary.ReadSnapshot).Origin(&read).To(func(ctx context.Context, store *walsummary.Store, term int64) (*walsummary.Snapshot, error) {
+		if closing {
+			q.cancel()
+			return read(ctx, store, term)
+		}
+		// Live delivery can advance while the manifest is being read.
+		require.True(t, q.events.TryLock())
+		q.events.Unlock()
+		advance(create("v1", 102, 60), 65)
+		return read(ctx, store, term)
+	}).Build().UnPatch()
+	require.NoError(t, q.capture(t.Context(), meta, install))
+	require.NotNil(t, view.TransformLogStream)
+	defer view.TransformLogStream.Close()
+	require.EqualValues(t, 65, view.BaseGrowingTimeTick)
+	require.Len(t, view.SegmentSnapshot.Segments, 2)
+
+	closing = true
+	require.ErrorIs(t, q.capture(t.Context(), meta, func(walview.VChannelWALView) {
+		t.Fatal("captured a view after replica shutdown")
+	}), context.Canceled)
+}
+
 func TestReplicaQueryCaptureReleasesPinOnShutdown(t *testing.T) {
 	catalog := sncatalog.NewCataLog(nil)
 	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
-	defer mockey.Mock(mockey.GetMethod(catalog, "ListVChannel")).Return([]*streamingpb.VChannelMeta{restoreSchemaTestMeta()}, nil).Build().UnPatch()
-	defer mockey.Mock(mockey.GetMethod(catalog, "ListSegmentAssignment")).Return([]*streamingpb.SegmentAssignmentMeta{{Vchannel: "other"}}, nil).Build().UnPatch()
+	defer mockey.Mock(mockey.GetMethod(catalog, "GetVChannel")).Return(restoreSchemaTestMeta(), nil).Build().UnPatch()
 	readBaseline := make(chan struct{}, 1)
-	defer mockey.Mock(walsummary.ReadSnapshot).To(func(context.Context, *walsummary.Store, int64) (*walsummary.Snapshot, error) {
+	defer mockey.Mock(mockey.GetMethod(catalog, "ListSegmentAssignment")).To(func(context.Context, string) ([]*streamingpb.SegmentAssignmentMeta, error) {
 		readBaseline <- struct{}{}
-		return &walsummary.Snapshot{}, nil
+		return []*streamingpb.SegmentAssignmentMeta{{Vchannel: "other"}}, nil
 	}).Build().UnPatch()
 	for _, tc := range []string{"view retired", "replica closed"} {
 		t.Run(tc, func(t *testing.T) {
@@ -711,17 +772,17 @@ func TestQueryViewYieldsWorkerForSegmentPublication(t *testing.T) {
 	}
 	catalog := sncatalog.NewCataLog(nil)
 	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
-	defer mockey.Mock(mockey.GetMethod(catalog, "ListVChannel")).Return([]*streamingpb.VChannelMeta{restoreSchemaTestMeta()}, nil).Build().UnPatch()
+	var captures atomic.Int32
+	defer mockey.Mock(mockey.GetMethod(catalog, "GetVChannel")).To(func(context.Context, string, string) (*streamingpb.VChannelMeta, error) {
+		captures.Add(1)
+		return restoreSchemaTestMeta(), nil
+	}).Build().UnPatch()
 	var published atomic.Value
 	published.Store([]*streamingpb.SegmentAssignmentMeta(nil))
 	defer mockey.Mock(mockey.GetMethod(catalog, "ListSegmentAssignment")).To(func(context.Context, string) ([]*streamingpb.SegmentAssignmentMeta, error) {
 		return published.Load().([]*streamingpb.SegmentAssignmentMeta), nil
 	}).Build().UnPatch()
-	var captures atomic.Int32
-	defer mockey.Mock(walsummary.ReadSnapshot).To(func(context.Context, *walsummary.Store, int64) (*walsummary.Snapshot, error) {
-		captures.Add(1)
-		return &walsummary.Snapshot{}, nil
-	}).Build().UnPatch()
+	defer mockey.Mock(walsummary.ReadSnapshot).Return(&walsummary.Snapshot{}, nil).Build().UnPatch()
 	delayed := make(chan int64, 1)
 	manager := queryresource.NewManager(queryresource.Config{
 		Scheduler: scheduler, Dispatcher: q.dispatch, Builders: []queryresource.QueryRuntimeModuleBuilder{nil},
@@ -803,10 +864,10 @@ func TestFailedCatalogReadLeavesAssignmentPrefixUnchanged(t *testing.T) {
 	q := NewReplicaQueries(t.Context(), "p", replica.NewBuffer(10), 10)
 	defer q.Close()
 	meta := &viewpb.QueryViewMeta{CollectionId: 1, Vchannel: "v1", RequiredStreamingVersion: 8}
-	fail := mockey.Mock(mockey.GetMethod(catalog, "ListVChannel")).Return(nil, io.ErrUnexpectedEOF).Build()
+	fail := mockey.Mock(mockey.GetMethod(catalog, "GetVChannel")).Return(nil, io.ErrUnexpectedEOF).Build()
 	require.ErrorIs(t, q.capture(t.Context(), meta, nil), io.ErrUnexpectedEOF)
 	fail.UnPatch()
-	defer mockey.Mock(mockey.GetMethod(catalog, "ListVChannel")).Return(nil, nil).Build().UnPatch()
+	defer mockey.Mock(mockey.GetMethod(catalog, "GetVChannel")).Return(nil, nil).Build().UnPatch()
 	defer mockey.Mock(mockey.GetMethod(catalog, "ListSegmentAssignment")).Return(nil, io.ErrUnexpectedEOF).Build().UnPatch()
 	require.ErrorIs(t, q.capture(t.Context(), meta, nil), io.ErrUnexpectedEOF)
 	var covered atomic.Int64
@@ -898,7 +959,7 @@ func TestReplicaSealRetentionDuringCaptureAndRuntimeReuse(t *testing.T) {
 			sealed := proto.CloneOf(growing)
 			sealed.State = streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED
 			sealed.SealedAtDataVersion = &viewpb.DataVersion{StreamingVersion: 11}
-			defer mockey.Mock(mockey.GetMethod(catalog, "ListVChannel")).Return([]*streamingpb.VChannelMeta{vc}, nil).Build().UnPatch()
+			defer mockey.Mock(mockey.GetMethod(catalog, "GetVChannel")).Return(vc, nil).Build().UnPatch()
 			gate, cancel := context.WithCancel(t.Context())
 			var reads atomic.Int64
 			defer mockey.Mock(mockey.GetMethod(catalog, "ListSegmentAssignment")).To(func(ctx context.Context, _ string) ([]*streamingpb.SegmentAssignmentMeta, error) {

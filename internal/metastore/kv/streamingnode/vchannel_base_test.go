@@ -27,9 +27,57 @@ import (
 
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
+	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+type channelLookupKV struct {
+	kv.MetaKv
+	prefix string
+}
+
+func (k *channelLookupKV) LoadWithPrefix(ctx context.Context, prefix string) ([]string, []string, error) {
+	k.prefix = prefix
+	return k.MetaKv.LoadWithPrefix(ctx, prefix)
+}
+
+func TestGetVChannelScopesRecoveryRead(t *testing.T) {
+	ctx := t.Context()
+	client, _ := kvfactory.GetEtcdAndPath()
+	store := &channelLookupKV{MetaKv: etcdkv.NewEtcdKV(client, "qv-lookup-"+uuid.NewString())}
+	t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
+	catalog := NewCataLog(store)
+	// v10 shares the byte prefix of v1. Neither its metadata nor its
+	// schema should affect the lookup, even when corrupted.
+	require.NoError(t, store.Save(ctx, buildVChannelKey("p1", "v10"), "bad base"))
+	require.NoError(t, store.Save(ctx, buildVChannelSchemaKey("p1", "v10", 1), "bad schema"))
+	missing, err := catalog.GetVChannel(ctx, "p1", "v1")
+	require.NoError(t, err)
+	require.Nil(t, missing)
+	require.Equal(t, buildVChannelKey("p1", "v1"), store.prefix)
+
+	base, err := proto.Marshal(&streamingpb.VChannelMeta{
+		Vchannel: "v1", CheckpointTimeTick: 100, CollectionInfo: &streamingpb.CollectionInfoOfVChannel{CollectionId: 1},
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.Save(ctx, buildVChannelKey("p1", "v1"), string(base)))
+	for _, tick := range []uint64{100, 20, 101} {
+		body, err := proto.Marshal(&streamingpb.CollectionSchemaOfVChannel{CheckpointTimeTick: tick})
+		require.NoError(t, err)
+		require.NoError(t, store.Save(ctx, buildVChannelSchemaKey("p1", "v1", tick), string(body)))
+	}
+	got, err := catalog.GetVChannel(ctx, "p1", "v1")
+	require.NoError(t, err)
+	require.Equal(t, "v1", got.GetVchannel())
+	schemas := got.GetCollectionInfo().GetSchemas()
+	require.Len(t, schemas, 2)
+	require.EqualValues(t, 20, schemas[0].CheckpointTimeTick)
+	require.EqualValues(t, 100, schemas[1].CheckpointTimeTick)
+	require.NoError(t, store.Save(ctx, buildVChannelSchemaKey("p1", "v1", 20), "bad schema"))
+	_, err = catalog.GetVChannel(ctx, "p1", "v1")
+	require.Error(t, err)
+}
 
 func TestGetVChannelBase(t *testing.T) {
 	ctx := t.Context()
