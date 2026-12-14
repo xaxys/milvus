@@ -11,7 +11,23 @@ import (
 const (
 	RecoveryMagicStreamingInitialized = streamingpb.RecoveryMagicStreamingInitialized
 	RecoveryMagicRecoveryStorageV2    = streamingpb.RecoveryMagicRecoveryStorageV2
+	// Older writers marked a V2 checkpoint as 3 after aligning collection schemas.
+	// This marker belongs to the global checkpoint, never to component versions.
+	RecoveryMagicSchemaMetadataAligned int64 = 3
 )
+
+// UsesV2Recovery identifies checkpoints with the V2 component and replay semantics.
+func UsesV2Recovery(magic int64) bool {
+	return magic == RecoveryMagicRecoveryStorageV2 || magic == RecoveryMagicSchemaMetadataAligned
+}
+
+// RequiresLegacyReplay identifies a stored position that only a writer can
+// replay. A zero TimeTick on magic 3 is the inclusive seek saved just before
+// the old writer aligned schemas and started its first replay.
+func RequiresLegacyReplay(cp *streamingpb.WALCheckpoint) bool {
+	return cp.GetRecoveryMagic() == RecoveryMagicStreamingInitialized ||
+		(cp.GetRecoveryMagic() == RecoveryMagicSchemaMetadataAligned && cp.GetTimeTick() == 0)
+}
 
 // NewWALCheckpointFromProto creates a new WALCheckpoint from a protobuf message.
 func NewWALCheckpointFromProto(cp *streamingpb.WALCheckpoint) *WALCheckpoint {

@@ -276,7 +276,12 @@ func TestLegacyMigrationRejectsInvalidDiscoveredSegment(t *testing.T) {
 }
 
 func TestLegacyMigrationRejectsInvalidVersionedComponents(t *testing.T) {
-	rs := &recoveryStorageImpl{checkpoint: &utility.WALCheckpoint{Magic: utility.RecoveryMagicStreamingInitialized}}
+	t.Run("legacy", func(t *testing.T) { testInvalidVersionedComponents(t, utility.RecoveryMagicStreamingInitialized) })
+	t.Run("schema aligned", func(t *testing.T) { testInvalidVersionedComponents(t, utility.RecoveryMagicSchemaMetadataAligned) })
+}
+
+func testInvalidVersionedComponents(t *testing.T, magic int64) {
+	rs := &recoveryStorageImpl{checkpoint: &utility.WALCheckpoint{Magic: magic}}
 	for _, tc := range []struct {
 		name   string
 		change func(*streamingpb.VChannelMeta, *streamingpb.SegmentAssignmentMeta)
@@ -380,19 +385,29 @@ func TestLegacyMigrationRetiredSegmentReplaysFirstInsert(t *testing.T) {
 	}
 }
 
-// A V2 follower can stage its published baseline and consume the pinned suffix
-// before the old writer seals. An interrupted V1 migration cannot enter staging.
+// Only a committed baseline can consume the pinned suffix before the old writer seals.
 func TestMigrationHandoffStagesOnlyCommittedFormat(t *testing.T) {
+	target := types.PChannelInfo{Name: t.Name(), Term: 2}
+	for _, cp := range []*streamingpb.WALCheckpoint{
+		{RecoveryMagic: utility.RecoveryMagicStreamingInitialized, TimeTick: 100},
+		{RecoveryMagic: utility.RecoveryMagicSchemaMetadataAligned, TimeTick: 0},
+	} {
+		s := &FrozenSnapshot{Checkpoint: cp}
+		require.NoError(t, s.Prepare(t.Context(), target, nil, nil))
+		require.Nil(t, s.staged)
+	}
+	t.Run("v2", func(t *testing.T) { testCommittedHandoff(t, utility.RecoveryMagicRecoveryStorageV2) })
+	t.Run("schema aligned", func(t *testing.T) { testCommittedHandoff(t, utility.RecoveryMagicSchemaMetadataAligned) })
+}
+
+func testCommittedHandoff(t *testing.T, magic int64) {
 	ctx := t.Context()
-	cp := &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(1), TimeTick: 100, Magic: utility.RecoveryMagicStreamingInitialized}
+	cp := &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(1), TimeTick: 100, Magic: magic}
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
 	resource.InitForTest(t, resource.OptChunkManager(cm))
 	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	target := types.PChannelInfo{Name: t.Name(), Term: 2}
 	s := &FrozenSnapshot{Checkpoint: cp.IntoProto()}
-	require.NoError(t, s.Prepare(ctx, target, nil, nil))
-	require.Nil(t, s.staged)
-	s.Checkpoint.RecoveryMagic = utility.RecoveryMagicRecoveryStorageV2
 	store := walsummary.NewStore(cm, target.Name, target.Term)
 	var err error
 	s.summary, err = walsummary.ReadSnapshot(ctx, store, target.Term)
@@ -410,15 +425,16 @@ func TestMigrationHandoffStagesOnlyCommittedFormat(t *testing.T) {
 	s.vchannels = map[string]*streamingpb.VChannelMeta{"v1": legacySchemaMigrationVChannel()}
 	reader := &retentionProbe{}
 	require.NoError(t, s.Prepare(ctx, target, cursor, reader))
+	require.NotNil(t, s.staged)
 	// Promotion installs the publisher-aware retention source after staging.
 	writer := &retentionProbe{}
 	WithQueryRetention(writer)(s.staged)
 	s.staged.vchannelManager.Module("v1").ConsumeCleanupSnapshots(moduleapi.CleanupContext{PhysicalTimeTick: 101})
 	require.Equal(t, []string{"v1"}, writer.seen)
 	require.Empty(t, reader.seen)
-	require.NotNil(t, s.staged)
 	require.True(t, s.staged.taskScheduler.staging.Load())
 	require.EqualValues(t, 101, s.staged.ackTracker.CompletedPoint().TimeTick)
+	require.Equal(t, magic, s.Checkpoint.RecoveryMagic)
 }
 
 func TestMigrationFailsBeforeReplicaScannerCanOpen(t *testing.T) {
@@ -427,12 +443,15 @@ func TestMigrationFailsBeforeReplicaScannerCanOpen(t *testing.T) {
 	catalog := &legacyMigrationCatalog{}
 	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
 	t.Cleanup(resource.Resource().TimeTickInspector().Close)
-	cp := &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(10), TimeTick: 900, Term: 5, Magic: 99}
-	_, err := MigrateReplicaCheckpoint(ctx, channel, cp, catalog)
-	require.ErrorIs(t, err, merr.ErrDataIntegrity)
-	cp.Magic = utility.RecoveryMagicStreamingInitialized
+	cp := &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(10), TimeTick: 900, Term: 5, Magic: utility.RecoveryMagicStreamingInitialized}
+	for _, magic := range []int64{4, 99} {
+		unknown := cp.Clone()
+		unknown.Magic = magic
+		_, err := MigrateReplicaCheckpoint(ctx, channel, unknown, catalog)
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	}
 	patch := mockey.Mock(readRecoveryMeta).Return(nil, nil, context.DeadlineExceeded).Build()
-	_, err = MigrateReplicaCheckpoint(ctx, channel, cp, catalog)
+	_, err := MigrateReplicaCheckpoint(ctx, channel, cp, catalog)
 	patch.UnPatch()
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	patch = mockey.Mock(readRecoveryMeta).Return(nil, nil, nil).Build()

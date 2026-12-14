@@ -610,6 +610,11 @@ func (r *recoveryStorageImpl) consumeDirtySnapshot() *dirtyPersistSnapshot {
 	if migrating && frozenCheckpoint.TimeTick == 0 {
 		checkpointDirty = false
 	}
+	// Keep the published marker until the writer commits its next checkpoint.
+	// A format change alone must not trigger a catalog write or truncation.
+	if checkpointDirty && frozenCheckpoint.Magic == utility.RecoveryMagicSchemaMetadataAligned {
+		frozenCheckpoint.Magic = utility.RecoveryMagicRecoveryStorageV2
+	}
 	salvageCP := r.pendingSalvageCheckpoint
 	r.pendingSalvageCheckpoint = nil
 	r.dirtyCounter = 0
@@ -640,7 +645,7 @@ func (r *recoveryStorageImpl) consumeDirtySnapshot() *dirtyPersistSnapshot {
 // A migrated writer uses the inclusive seek privately until normal replay
 // confirms a prefix. All published v2 checkpoints have a positive TimeTick.
 func isLegacyReplayStart(cp *WALCheckpoint) bool {
-	return cp.Magic == utility.RecoveryMagicRecoveryStorageV2 && cp.TimeTick == 0
+	return utility.UsesV2Recovery(cp.Magic) && cp.TimeTick == 0
 }
 
 func consumeCheckpointEqual(left, right *utility.WALCheckpoint) bool {

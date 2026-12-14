@@ -154,6 +154,60 @@ func TestRecoveryRestartsInterruptedMigration(t *testing.T) {
 	}
 }
 
+func TestSchemaAlignedCheckpointSurvivesFencedPublication(t *testing.T) {
+	ctx := t.Context()
+	client, _ := kvfactory.GetEtcdAndPath()
+	store := etcdkv.NewEtcdKV(client, "schema-aligned-"+uuid.NewString())
+	t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
+	root := catalogkv.NewCataLog(store)
+	ch := types.PChannelInfo{Name: t.Name(), Term: 7}
+	writer, err := root.ClaimRecoveryWriter(ctx, ch.Name, ch.Term)
+	require.NoError(t, err)
+	cp := &utility.WALCheckpoint{
+		MessageID: walimplstest.NewTestMessageID(10), TimeTick: 100, Term: ch.Term,
+		Magic: utility.RecoveryMagicSchemaMetadataAligned, ControlCheckpointTimeTick: 120,
+		ReplicateCheckpoint: &commonpb.ReplicateCheckpoint{ClusterId: "source", TimeTick: 90},
+	}
+	require.NoError(t, writer.SaveRecoverySnapshot(ctx, ch.Name, &metastore.WALRecoverySnapshot{
+		ConsumeCheckpoint: cp.IntoProto(),
+		VChannels:         map[string]*streamingpb.VChannelMeta{"v1": legacySchemaMigrationVChannel()},
+	}))
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(root),
+		resource.OptChunkManager(storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
+	open := func() *recoveryStorageImpl {
+		stored, err := root.GetConsumeCheckpoint(ctx, ch.Name)
+		require.NoError(t, err)
+		require.True(t, proto.Equal(cp.IntoProto(), stored))
+		rs := newRecoveryStorage(ch, utility.NewWALCheckpointFromProto(stored), WithWriterCatalog(writer))
+		t.Cleanup(rs.closeRecoveryResources)
+		require.NoError(t, rs.recoverRecoveryInfoFromMeta(ctx, ch))
+		// Component cleanup can be dirty without a new global checkpoint.
+		require.NoError(t, rs.persistDirtySnapshot(ctx, mlog.DebugLevel))
+		unchanged, err := root.GetConsumeCheckpoint(ctx, ch.Name)
+		require.NoError(t, err)
+		require.True(t, proto.Equal(stored, unchanged))
+		rs.pchannelControl.CheckpointTimeTick++
+		return rs
+	}
+
+	stale := open()
+	ch.Term++
+	writer, err = root.ClaimRecoveryWriter(ctx, ch.Name, ch.Term)
+	require.NoError(t, err)
+	require.ErrorIs(t, stale.persistDirtySnapshot(ctx, mlog.DebugLevel), metastore.ErrRecoveryWriterFenced)
+	require.True(t, proto.Equal(cp.IntoProto(), stale.GetCheckpoint(ctx).IntoProto()))
+
+	current := open()
+	require.NoError(t, current.persistDirtySnapshot(ctx, mlog.DebugLevel))
+	got, err := root.GetConsumeCheckpoint(ctx, ch.Name)
+	require.NoError(t, err)
+	want := cp.IntoProto()
+	want.Term, want.RecoveryMagic = ch.Term, utility.RecoveryMagicRecoveryStorageV2
+	want.ControlCheckpointTimeTick++
+	require.True(t, proto.Equal(want, got))
+}
+
 // A corrupt anchor or a failed metadata read must not publish V2. In
 // particular the earlier durable anchor cannot be replaced by today's DC seek.
 func TestMigrationAnchorErrors(t *testing.T) {

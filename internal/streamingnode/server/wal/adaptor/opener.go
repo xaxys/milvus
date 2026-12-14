@@ -241,7 +241,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 		}
 	}
 	cp := utility.NewWALCheckpointFromProto(cpProto)
-	migratingV1 := cpProto.GetRecoveryMagic() == utility.RecoveryMagicStreamingInitialized
+	needsLegacyReplay := utility.RequiresLegacyReplay(cpProto)
 	if opt.Channel.WALReplicaID != 0 {
 		if readSide == nil {
 			cp, err = coldReplicaCheckpoint(ctx, l, opt.Channel, cp, catalog)
@@ -268,7 +268,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 		roWAL.writerPersistence = replica.NewPersistenceAdmission(roWAL.availableCtx)
 
 		published := cp.IntoProto()
-		if migratingV1 {
+		if needsLegacyReplay {
 			// The inclusive legacy seek is private to this writer until replay commits.
 			published = nil
 		}
@@ -295,7 +295,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 	}
 	liveReady := make(chan struct{})
 	builder := newRecoveryStreamBuilder(roWAL, nil, liveReady)
-	builder.flushLegacySegments = migratingV1
+	builder.flushLegacySegments = needsLegacyReplay
 	var firstBarrier message.ImmutableMessage
 	if cursor == nil {
 		firstBarrier, err = builder.appendRecoveryBarrier(ctx, firstPosition)
@@ -464,10 +464,10 @@ func (o *openerAdaptorImpl) openReadReplica(ctx context.Context, channel types.P
 		return nil, err
 	}
 	// The previous writer may have crashed before creating the physical log.
-	if stored == nil || stored.RecoveryMagic == utility.RecoveryMagicStreamingInitialized {
+	if stored == nil || utility.RequiresLegacyReplay(stored) {
 		return nil, errors.Mark(merr.WrapErrServiceUnavailable("waiting for writer to publish the replica recovery checkpoint"), wal.ErrReplicaCheckpointNotReady)
 	}
-	if stored.RecoveryMagic != utility.RecoveryMagicRecoveryStorageV2 {
+	if !utility.UsesV2Recovery(stored.RecoveryMagic) {
 		return nil, merr.WrapErrDataIntegrityMsg("unsupported recovery checkpoint magic %d", stored.RecoveryMagic)
 	}
 	cp := utility.NewWALCheckpointFromProto(stored)

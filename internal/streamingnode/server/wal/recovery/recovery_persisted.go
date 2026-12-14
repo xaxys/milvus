@@ -80,7 +80,7 @@ func (r *recoveryStorageImpl) recoverRecoveryInfoFromMeta(ctx context.Context, c
 
 // MigrateReplicaCheckpoint installs component baselines and returns the writer's inclusive scanner start.
 func MigrateReplicaCheckpoint(ctx context.Context, channel types.PChannelInfo, cp *utility.WALCheckpoint, catalog metastore.StreamingNodeCataLog) (*utility.WALCheckpoint, error) {
-	if cp.Magic == utility.RecoveryMagicRecoveryStorageV2 {
+	if utility.UsesV2Recovery(cp.Magic) {
 		return cp, nil
 	}
 	if cp.Magic != utility.RecoveryMagicStreamingInitialized {
@@ -155,7 +155,7 @@ func PrepareWriterSnapshot(ctx context.Context, target types.PChannelInfo, curso
 // side effects before activation. An older metadata format needs the existing
 // exclusive migration path and is restored after ownership changes.
 func (s *FrozenSnapshot) Prepare(ctx context.Context, target types.PChannelInfo, cursor *replica.RecoveryCursor, retention vchannel.QueryRetention) error {
-	if s.Checkpoint.GetRecoveryMagic() != utility.RecoveryMagicRecoveryStorageV2 {
+	if !utility.UsesV2Recovery(s.Checkpoint.GetRecoveryMagic()) || utility.RequiresLegacyReplay(s.Checkpoint) {
 		return nil
 	}
 	r := newRecoveryStorage(target, utility.NewWALCheckpointFromProto(s.Checkpoint), WithQueryRetention(retention))
@@ -288,7 +288,7 @@ func (r *recoveryStorageImpl) migrateLegacyRecoveryInfo(
 	if r.checkpoint == nil {
 		return false, merr.WrapErrDataIntegrityMsg("missing recovery checkpoint")
 	}
-	if r.checkpoint.Magic == utility.RecoveryMagicRecoveryStorageV2 {
+	if utility.UsesV2Recovery(r.checkpoint.Magic) {
 		return false, validateRecoveredViewMeta(vchannels, segments, true)
 	}
 	if r.checkpoint.Magic != utility.RecoveryMagicStreamingInitialized {

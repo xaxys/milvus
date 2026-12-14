@@ -214,7 +214,7 @@ func TestReadReplicaRecoversWithoutCoordCatalog(t *testing.T) {
 	// The checkpoint must decide whether cold activation is needed before any such call.
 	openBackend := mockey.Mock(mockey.GetMethod(backend, "Open")).Return(nil, context.DeadlineExceeded).Build()
 	defer openBackend.UnPatch()
-	for _, magic := range []int64{0, utility.RecoveryMagicStreamingInitialized, 99, utility.RecoveryMagicRecoveryStorageV2} {
+	for _, magic := range []int64{0, utility.RecoveryMagicStreamingInitialized, 4, 99, utility.RecoveryMagicRecoveryStorageV2} {
 		if magic != 0 {
 			cp := (&utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(0), Magic: magic}).IntoProto()
 			require.NoError(t, catalog.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp}))
@@ -225,7 +225,7 @@ func TestReadReplicaRecoversWithoutCoordCatalog(t *testing.T) {
 			require.ErrorIs(t, err, context.DeadlineExceeded)
 			require.False(t, errors.Is(err, wal.ErrReplicaCheckpointNotReady))
 			require.Equal(t, 1, openBackend.Times())
-		case 99:
+		case 4, 99:
 			require.ErrorIs(t, err, merr.ErrDataIntegrity)
 			require.False(t, errors.Is(err, wal.ErrReplicaCheckpointNotReady))
 			require.Zero(t, openBackend.Times())
@@ -379,10 +379,52 @@ func TestColdReplicaWriterInitializesCleanupMembership(t *testing.T) {
 	require.Zero(t, actual)
 }
 
-// The old global position can lie after the retained seek of an interrupted
-// migration. Verify the writer actually consumes the boundary through its
-// local replica cursor, using the ordinary writer Open path and WAL scanner.
+func TestSchemaAlignedCheckpointOpen(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	opener, backend, _ := coldReplicaTestOpener(t)
+	channel := types.PChannelInfo{Name: uuid.NewString(), Term: 1, AccessMode: types.AccessModeRW, WALReplicaID: 1}
+	raw, err := backend.Open(ctx, &walimpls.OpenOption{Channel: channel})
+	require.NoError(t, err)
+	base, err := sendFirstTimeTick(ctx, raw, nil)
+	raw.Close()
+	require.NoError(t, err)
+	catalog := resource.Resource().StreamingNodeCatalog()
+	old := claimTestWriter(t, catalog, channel.Name, channel.Term)
+	cp := &streamingpb.WALCheckpoint{
+		MessageId: base.MessageID().IntoProto(), TimeTick: base.TimeTick(), Term: channel.Term,
+		RecoveryMagic: 3, ControlCheckpointTimeTick: base.TimeTick() + 1,
+	}
+	require.NoError(t, old.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp}))
+
+	read := types.PChannelInfo{Name: channel.Name, AccessMode: types.AccessModeRO, WALReplicaID: 2}
+	reader, err := opener.Open(ctx, &wal.OpenOption{Channel: read})
+	require.NoError(t, err)
+	reader.Close()
+	stored, err := catalog.GetConsumeCheckpoint(ctx, channel.Name)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(cp, stored))
+
+	channel.Term++
+	writer, err := opener.Open(ctx, &wal.OpenOption{Channel: channel})
+	require.NoError(t, err)
+	defer writer.Close()
+	require.Eventually(t, func() bool {
+		after, err := catalog.GetConsumeCheckpoint(ctx, channel.Name)
+		return err == nil && after.GetRecoveryMagic() == utility.RecoveryMagicRecoveryStorageV2 &&
+			after.GetTimeTick() >= cp.TimeTick && after.GetTerm() == channel.Term &&
+			after.GetControlCheckpointTimeTick() >= cp.ControlCheckpointTimeTick
+	}, 5*time.Second, 10*time.Millisecond)
+	require.ErrorIs(t, old.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: cp}), metastore.ErrRecoveryWriterFenced)
+}
+
 func TestColdReplicaWriterReplaysLegacyBoundary(t *testing.T) {
+	t.Run("legacy anchor", func(t *testing.T) { testInclusiveReplicaReplay(t, utility.RecoveryMagicStreamingInitialized) })
+	t.Run("schema aligned before first commit", func(t *testing.T) { testInclusiveReplicaReplay(t, utility.RecoveryMagicSchemaMetadataAligned) })
+}
+
+// Verify the writer consumes the boundary through its local replica cursor.
+func testInclusiveReplicaReplay(t *testing.T, magic int64) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	gate := &migrationCommitGate{started: make(chan struct{}), release: make(chan struct{})}
@@ -419,12 +461,18 @@ func TestColdReplicaWriterReplaysLegacyBoundary(t *testing.T) {
 	last, err := sendFirstTimeTick(ctx, raw, id)
 	require.NoError(t, err)
 	raw.Close()
-	legacy := (&utility.WALCheckpoint{MessageID: last.MessageID(), TimeTick: last.TimeTick(), Magic: utility.RecoveryMagicStreamingInitialized, Term: channel.Term}).IntoProto()
+	legacy := (&utility.WALCheckpoint{MessageID: last.MessageID(), TimeTick: last.TimeTick(), Magic: magic, Term: channel.Term}).IntoProto()
+	if magic == utility.RecoveryMagicSchemaMetadataAligned {
+		// The old writer already stored the inclusive seek when it aligned the schemas.
+		legacy.MessageId, legacy.TimeTick = first.MessageID().IntoProto(), 0
+	}
 	catalog = claimTestWriter(t, catalog, channel.Name, channel.Term)
 	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: legacy}))
-	// The catalog crash test covers how a split write retains this input.
-	anchor := (&utility.WALCheckpoint{MessageID: first.MessageID(), TimeTick: first.TimeTick()}).IntoProto()
-	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{LegacyReplayAnchor: anchor}))
+	if magic == utility.RecoveryMagicStreamingInitialized {
+		// The old global position can lie after the retained seek of an interrupted migration.
+		anchor := (&utility.WALCheckpoint{MessageID: first.MessageID(), TimeTick: first.TimeTick()}).IntoProto()
+		require.NoError(t, catalog.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{LegacyReplayAnchor: anchor}))
+	}
 	// Fail after the first migration FlushAll is durable but before its recovery barrier.
 	channel.Term++
 	failBarrier := mockey.Mock(sendFirstTimeTick).Return(nil, context.DeadlineExceeded).Build()
@@ -496,7 +544,7 @@ func TestColdReplicaWriterReplaysLegacyBoundary(t *testing.T) {
 	require.Nil(t, reader)
 	select {
 	case <-opened:
-		t.Fatalf("writer admitted appends with v1 checkpoint: %v", openErr)
+		t.Fatalf("writer admitted appends before committing the replayed prefix: %v", openErr)
 	default:
 	}
 	unblock()
