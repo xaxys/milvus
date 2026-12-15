@@ -115,6 +115,52 @@ func (_c *MockImportMeta_AddTask_Call) RunAndReturn(run func(context.Context, Im
 	return _c
 }
 
+// CountActiveJobs provides a mock function with given fields: ctx
+func (_m *MockImportMeta) CountActiveJobs(ctx context.Context) int {
+	ret := _m.Called(ctx)
+
+	if len(ret) == 0 {
+		panic("no return value specified for CountActiveJobs")
+	}
+
+	var r0 int
+	if rf, ok := ret.Get(0).(func(context.Context) int); ok {
+		r0 = rf(ctx)
+	} else {
+		r0 = ret.Get(0).(int)
+	}
+
+	return r0
+}
+
+// MockImportMeta_CountActiveJobs_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'CountActiveJobs'
+type MockImportMeta_CountActiveJobs_Call struct {
+	*mock.Call
+}
+
+// CountActiveJobs is a helper method to define mock.On call
+//   - ctx context.Context
+func (_e *MockImportMeta_Expecter) CountActiveJobs(ctx interface{}) *MockImportMeta_CountActiveJobs_Call {
+	return &MockImportMeta_CountActiveJobs_Call{Call: _e.mock.On("CountActiveJobs", ctx)}
+}
+
+func (_c *MockImportMeta_CountActiveJobs_Call) Run(run func(ctx context.Context)) *MockImportMeta_CountActiveJobs_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context))
+	})
+	return _c
+}
+
+func (_c *MockImportMeta_CountActiveJobs_Call) Return(_a0 int) *MockImportMeta_CountActiveJobs_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockImportMeta_CountActiveJobs_Call) RunAndReturn(run func(context.Context) int) *MockImportMeta_CountActiveJobs_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // CountJobBy provides a mock function with given fields: ctx, filters
 func (_m *MockImportMeta) CountJobBy(ctx context.Context, filters ...ImportJobFilter) int {
 	_va := make([]interface{}, len(filters))
@@ -172,6 +218,132 @@ func (_c *MockImportMeta_CountJobBy_Call) Return(_a0 int) *MockImportMeta_CountJ
 }
 
 func (_c *MockImportMeta_CountJobBy_Call) RunAndReturn(run func(context.Context, ...ImportJobFilter) int) *MockImportMeta_CountJobBy_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// GetActionableJobs provides a mock function with given fields: ctx, filters
+func (_m *MockImportMeta) GetActionableJobs(ctx context.Context, filters ...ImportJobFilter) []ImportJob {
+	_va := make([]interface{}, len(filters))
+	for _i := range filters {
+		_va[_i] = filters[_i]
+	}
+	var _ca []interface{}
+	_ca = append(_ca, ctx)
+	_ca = append(_ca, _va...)
+	ret := _m.Called(_ca...)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetActionableJobs")
+	}
+
+	var r0 []ImportJob
+	if rf, ok := ret.Get(0).(func(context.Context, ...ImportJobFilter) []ImportJob); ok {
+		r0 = rf(ctx, filters...)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]ImportJob)
+		}
+	}
+
+	return r0
+}
+
+// MockImportMeta_GetActionableJobs_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetActionableJobs'
+type MockImportMeta_GetActionableJobs_Call struct {
+	*mock.Call
+}
+
+// GetActionableJobs is a helper method to define mock.On call
+//   - ctx context.Context
+//   - filters ...ImportJobFilter
+func (_e *MockImportMeta_Expecter) GetActionableJobs(ctx interface{}, filters ...interface{}) *MockImportMeta_GetActionableJobs_Call {
+	return &MockImportMeta_GetActionableJobs_Call{Call: _e.mock.On("GetActionableJobs",
+		append([]interface{}{ctx}, filters...)...)}
+}
+
+func (_c *MockImportMeta_GetActionableJobs_Call) Run(run func(ctx context.Context, filters ...ImportJobFilter)) *MockImportMeta_GetActionableJobs_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		variadicArgs := make([]ImportJobFilter, len(args)-1)
+		for i, a := range args[1:] {
+			if a != nil {
+				variadicArgs[i] = a.(ImportJobFilter)
+			}
+		}
+		run(args[0].(context.Context), variadicArgs...)
+	})
+	return _c
+}
+
+func (_c *MockImportMeta_GetActionableJobs_Call) Return(_a0 []ImportJob) *MockImportMeta_GetActionableJobs_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockImportMeta_GetActionableJobs_Call) RunAndReturn(run func(context.Context, ...ImportJobFilter) []ImportJob) *MockImportMeta_GetActionableJobs_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// GetActiveJobs provides a mock function with given fields: ctx, filters
+func (_m *MockImportMeta) GetActiveJobs(ctx context.Context, filters ...ImportJobFilter) []ImportJob {
+	_va := make([]interface{}, len(filters))
+	for _i := range filters {
+		_va[_i] = filters[_i]
+	}
+	var _ca []interface{}
+	_ca = append(_ca, ctx)
+	_ca = append(_ca, _va...)
+	ret := _m.Called(_ca...)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetActiveJobs")
+	}
+
+	var r0 []ImportJob
+	if rf, ok := ret.Get(0).(func(context.Context, ...ImportJobFilter) []ImportJob); ok {
+		r0 = rf(ctx, filters...)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]ImportJob)
+		}
+	}
+
+	return r0
+}
+
+// MockImportMeta_GetActiveJobs_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetActiveJobs'
+type MockImportMeta_GetActiveJobs_Call struct {
+	*mock.Call
+}
+
+// GetActiveJobs is a helper method to define mock.On call
+//   - ctx context.Context
+//   - filters ...ImportJobFilter
+func (_e *MockImportMeta_Expecter) GetActiveJobs(ctx interface{}, filters ...interface{}) *MockImportMeta_GetActiveJobs_Call {
+	return &MockImportMeta_GetActiveJobs_Call{Call: _e.mock.On("GetActiveJobs",
+		append([]interface{}{ctx}, filters...)...)}
+}
+
+func (_c *MockImportMeta_GetActiveJobs_Call) Run(run func(ctx context.Context, filters ...ImportJobFilter)) *MockImportMeta_GetActiveJobs_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		variadicArgs := make([]ImportJobFilter, len(args)-1)
+		for i, a := range args[1:] {
+			if a != nil {
+				variadicArgs[i] = a.(ImportJobFilter)
+			}
+		}
+		run(args[0].(context.Context), variadicArgs...)
+	})
+	return _c
+}
+
+func (_c *MockImportMeta_GetActiveJobs_Call) Return(_a0 []ImportJob) *MockImportMeta_GetActiveJobs_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockImportMeta_GetActiveJobs_Call) RunAndReturn(run func(context.Context, ...ImportJobFilter) []ImportJob) *MockImportMeta_GetActiveJobs_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -603,6 +775,54 @@ func (_c *MockImportMeta_RemoveTask_Call) Return(_a0 error) *MockImportMeta_Remo
 }
 
 func (_c *MockImportMeta_RemoveTask_Call) RunAndReturn(run func(context.Context, int64) error) *MockImportMeta_RemoveTask_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// Subscribe provides a mock function with given fields: fn
+func (_m *MockImportMeta) Subscribe(fn func(ImportEvent)) func() {
+	ret := _m.Called(fn)
+
+	if len(ret) == 0 {
+		panic("no return value specified for Subscribe")
+	}
+
+	var r0 func()
+	if rf, ok := ret.Get(0).(func(func(ImportEvent)) func()); ok {
+		r0 = rf(fn)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(func())
+		}
+	}
+
+	return r0
+}
+
+// MockImportMeta_Subscribe_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'Subscribe'
+type MockImportMeta_Subscribe_Call struct {
+	*mock.Call
+}
+
+// Subscribe is a helper method to define mock.On call
+//   - fn func(ImportEvent)
+func (_e *MockImportMeta_Expecter) Subscribe(fn interface{}) *MockImportMeta_Subscribe_Call {
+	return &MockImportMeta_Subscribe_Call{Call: _e.mock.On("Subscribe", fn)}
+}
+
+func (_c *MockImportMeta_Subscribe_Call) Run(run func(fn func(ImportEvent))) *MockImportMeta_Subscribe_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(func(ImportEvent)))
+	})
+	return _c
+}
+
+func (_c *MockImportMeta_Subscribe_Call) Return(_a0 func()) *MockImportMeta_Subscribe_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockImportMeta_Subscribe_Call) RunAndReturn(run func(func(ImportEvent)) func()) *MockImportMeta_Subscribe_Call {
 	_c.Call.Return(run)
 	return _c
 }

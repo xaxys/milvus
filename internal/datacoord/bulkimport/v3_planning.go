@@ -146,12 +146,13 @@ func planImportV3(jc *importV3JobContext) error {
 	}
 	taskSpecs := segmentPlans
 	// totalFragmentBytes is the normalized data volume (same metric as the
-	// legacy CheckDiskQuota's TotalMemorySize); CheckImportV3DiskQuota reserves
+	// legacy CheckDiskQuota's TotalMemorySize); reserveDiskQuota reserves
 	// it as the job's object-store footprint (merge intermediates are local).
-	requestedDiskSize, err := CheckImportV3DiskQuota(ctx, job, jc.meta, jc.importMeta, totalFragmentBytes)
+	requestedDiskSize, releaseQuota, err := jc.reserveDiskQuota(ctx, job, totalFragmentBytes)
 	if err != nil {
 		return err
 	}
+	defer releaseQuota()
 	mlog.Info(ctx, "import v3 planning packed segment plans",
 		mlog.FieldJobID(job.GetJobID()),
 		mlog.Int("reshardTasks", len(reshards)),

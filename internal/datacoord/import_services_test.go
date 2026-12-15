@@ -293,7 +293,7 @@ func (s *ImportServicesSuite) TestImportV2_BroadcastFailsReturnsError() {
 	paramtable.Init()
 
 	// Mock validation to pass but broadcast to fail
-	mockCount := mockey.Mock((*bulkimport.Meta).CountJobBy).To(func(_ *bulkimport.Meta, _ context.Context, _ ...bulkimport.ImportJobFilter) int {
+	mockCount := mockey.Mock((*bulkimport.Meta).CountActiveJobs).To(func(_ *bulkimport.Meta, _ context.Context) int {
 		return 1
 	}).Build()
 	defer mockCount.UnPatch()
@@ -362,7 +362,7 @@ func (s *ImportServicesSuite) TestImportV2_SuccessReturnsJobID() {
 	paramtable.Init()
 
 	// Mock validation to pass
-	mockCount := mockey.Mock((*bulkimport.Meta).CountJobBy).To(func(_ *bulkimport.Meta, _ context.Context, _ ...bulkimport.ImportJobFilter) int {
+	mockCount := mockey.Mock((*bulkimport.Meta).CountActiveJobs).To(func(_ *bulkimport.Meta, _ context.Context) int {
 		return 1
 	}).Build()
 	defer mockCount.UnPatch()
@@ -546,7 +546,7 @@ func (s *ImportServicesSuite) TestImportV2_DuplicateReturnsOriginalJobID() {
 
 	// ValidateImportRequest runs before the broadcaster's idempotency lookup, so even a
 	// request that will deduplicate is counted against the job limit first.
-	importMeta.EXPECT().CountJobBy(mock.Anything, mock.Anything).Return(0)
+	importMeta.EXPECT().CountActiveJobs(mock.Anything).Return(0)
 	// The duplicate branch logs the original job's state, so it looks the job up.
 	// nil is the "gone" case: the key outlived the job's own metadata retention.
 	importMeta.EXPECT().GetJob(mock.Anything, int64(4242)).Return(nil).Once()
@@ -570,7 +570,7 @@ func (s *ImportServicesSuite) TestImportV2_DuplicateLooksUpAFailedOriginal() {
 	ctx := newImportV2IdempotentContext("run-1")
 
 	importMeta := bulkimport.NewMockImportMeta(s.T())
-	importMeta.EXPECT().CountJobBy(mock.Anything, mock.Anything).Return(0)
+	importMeta.EXPECT().CountActiveJobs(mock.Anything).Return(0)
 	importMeta.EXPECT().GetJob(mock.Anything, int64(4242)).Return(&bulkimport.Job{
 		ImportJob: &datapb.ImportJob{JobID: 4242, State: internalpb.ImportJobState_Failed},
 	}).Once()
@@ -596,7 +596,7 @@ func (s *ImportServicesSuite) TestImportV2_DuplicateWithZeroJobIDStaysDuplicate(
 
 	// ValidateImportRequest runs before the broadcaster's idempotency lookup, so even a
 	// request that will deduplicate is counted against the job limit first.
-	importMeta.EXPECT().CountJobBy(mock.Anything, mock.Anything).Return(0)
+	importMeta.EXPECT().CountActiveJobs(mock.Anything).Return(0)
 	// The duplicate branch logs the original job's state, so it looks the job up.
 	// nil is the "gone" case: the key outlived the job's own metadata retention.
 	importMeta.EXPECT().GetJob(mock.Anything, int64(0)).Return(nil).Once()
@@ -617,7 +617,7 @@ func (s *ImportServicesSuite) TestImportV2_ForwardsIdempotencyKeyUnmodifiedAtThe
 
 	// ValidateImportRequest runs before the broadcaster's idempotency lookup, so even a
 	// request that will deduplicate is counted against the job limit first.
-	importMeta.EXPECT().CountJobBy(mock.Anything, mock.Anything).Return(0)
+	importMeta.EXPECT().CountActiveJobs(mock.Anything).Return(0)
 	// The duplicate branch logs the original job's state, so it looks the job up.
 	// nil is the "gone" case: the key outlived the job's own metadata retention.
 	importMeta.EXPECT().GetJob(mock.Anything, int64(4242)).Return(nil).Once()
@@ -649,7 +649,7 @@ func (s *ImportServicesSuite) TestImportV2_UsesDefaultDbNameWhenEmpty() {
 	paramtable.Init()
 
 	// Mock validation to pass
-	mockCount := mockey.Mock((*bulkimport.Meta).CountJobBy).To(func(_ *bulkimport.Meta, _ context.Context, _ ...bulkimport.ImportJobFilter) int {
+	mockCount := mockey.Mock((*bulkimport.Meta).CountActiveJobs).To(func(_ *bulkimport.Meta, _ context.Context) int {
 		return 1
 	}).Build()
 	defer mockCount.UnPatch()
@@ -825,7 +825,7 @@ func (s *ImportServicesSuite) TestCreateImportJobFromAck() {
 			defer save.UnPatch()
 			server := &Server{
 				allocator: &ackAllocator{}, handler: &ackHandler{},
-				importMeta: &bulkimport.Meta{Jobs: make(map[int64]bulkimport.ImportJob), Catalog: &ackCatalog{}},
+				importMeta: bulkimport.NewMetaForTest(&ackCatalog{}),
 			}
 			server.stateCode.Store(commonpb.StateCode_Healthy)
 			server.ddl = newDDLCallbacks(server)
@@ -924,7 +924,7 @@ func (s *ImportServicesSuite) TestCreateImportJobFromAck() {
 // empty.
 func (s *ImportServicesSuite) TestImportV2_DuplicateFromAnotherCollectionIsRejected() {
 	importMeta := bulkimport.NewMockImportMeta(s.T())
-	importMeta.EXPECT().CountJobBy(mock.Anything, mock.Anything).Return(0)
+	importMeta.EXPECT().CountActiveJobs(mock.Anything).Return(0)
 
 	server, broadcastAPI := s.setupImportV2DuplicateBroadcast(importMeta, 4242, importV2RequestFilePath)
 	// The original broadcast targeted collection 99; the request targets 100.
@@ -951,7 +951,7 @@ func (s *ImportServicesSuite) TestImportV2_DuplicateIsRejectedWhileJobLimitIsRea
 	defer paramtable.Get().DataCoordCfg.MaxImportJobNum.SwapTempValue(old)
 
 	importMeta := bulkimport.NewMockImportMeta(s.T())
-	importMeta.EXPECT().CountJobBy(mock.Anything, mock.Anything).Return(1)
+	importMeta.EXPECT().CountActiveJobs(mock.Anything).Return(1)
 
 	server, broadcastAPI := s.setupImportV2DuplicateBroadcast(importMeta, 4242, importV2RequestFilePath)
 
@@ -970,7 +970,7 @@ func (s *ImportServicesSuite) TestImportV2_JobLimitStillRejectsANewJob() {
 	defer paramtable.Get().DataCoordCfg.MaxImportJobNum.SwapTempValue(old)
 
 	importMeta := bulkimport.NewMockImportMeta(s.T())
-	importMeta.EXPECT().CountJobBy(mock.Anything, mock.Anything).Return(1)
+	importMeta.EXPECT().CountActiveJobs(mock.Anything).Return(1)
 
 	server, broadcastAPI := s.setupImportV2DuplicateBroadcast(importMeta, 4242, importV2RequestFilePath)
 	// This key resolves to nothing, so the broadcast would create a new task.

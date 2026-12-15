@@ -508,7 +508,7 @@ func (s *ImportCallbacksSuite) TestValidateImportRequest_BalancerGetFailsReturns
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
-	mockCount := mockey.Mock((*bulkimport.Meta).CountJobBy).To(func(_ *bulkimport.Meta, _ context.Context, _ ...bulkimport.ImportJobFilter) int {
+	mockCount := mockey.Mock((*bulkimport.Meta).CountActiveJobs).To(func(_ *bulkimport.Meta, _ context.Context) int {
 		return 1
 	}).Build()
 	defer mockCount.UnPatch()
@@ -539,7 +539,7 @@ func (s *ImportCallbacksSuite) TestValidateImportRequest_BalancerGetFailsReturns
 func (s *ImportCallbacksSuite) TestValidateImportRequest_ReplicatingClusterReturnsError() {
 	ctx := context.Background()
 
-	mockCount := mockey.Mock((*bulkimport.Meta).CountJobBy).To(func(_ *bulkimport.Meta, _ context.Context, _ ...bulkimport.ImportJobFilter) int {
+	mockCount := mockey.Mock((*bulkimport.Meta).CountActiveJobs).To(func(_ *bulkimport.Meta, _ context.Context) int {
 		return 1
 	}).Build()
 	defer mockCount.UnPatch()
@@ -589,7 +589,7 @@ func (s *ImportCallbacksSuite) TestValidateImportRequest_ReplicatingClusterEnabl
 	paramtable.Get().Save(paramtable.Get().DataCoordCfg.ImportInReplicatingCluster.Key, "true")
 	defer paramtable.Get().Reset(paramtable.Get().DataCoordCfg.ImportInReplicatingCluster.Key)
 
-	mockCount := mockey.Mock((*bulkimport.Meta).CountJobBy).To(func(_ *bulkimport.Meta, _ context.Context, _ ...bulkimport.ImportJobFilter) int {
+	mockCount := mockey.Mock((*bulkimport.Meta).CountActiveJobs).To(func(_ *bulkimport.Meta, _ context.Context) int {
 		return 1
 	}).Build()
 	defer mockCount.UnPatch()
@@ -652,7 +652,7 @@ func (s *ImportCallbacksSuite) TestValidateImportRequest_ReplicatingClusterEnabl
 func (s *ImportCallbacksSuite) TestValidateImportRequest_SuccessWithValidInput() {
 	ctx := context.Background()
 
-	mockCount := mockey.Mock((*bulkimport.Meta).CountJobBy).To(func(_ *bulkimport.Meta, _ context.Context, _ ...bulkimport.ImportJobFilter) int {
+	mockCount := mockey.Mock((*bulkimport.Meta).CountActiveJobs).To(func(_ *bulkimport.Meta, _ context.Context) int {
 		return 1
 	}).Build()
 	defer mockCount.UnPatch()
@@ -722,7 +722,7 @@ func (s *ImportCallbacksSuite) TestBroadcastImport_DescribeCollectionFailsReturn
 	ctx := context.Background()
 
 	// Setup validation to pass
-	mockCount := mockey.Mock((*bulkimport.Meta).CountJobBy).To(func(_ *bulkimport.Meta, _ context.Context, _ ...bulkimport.ImportJobFilter) int {
+	mockCount := mockey.Mock((*bulkimport.Meta).CountActiveJobs).To(func(_ *bulkimport.Meta, _ context.Context) int {
 		return 1
 	}).Build()
 	defer mockCount.UnPatch()
@@ -767,7 +767,7 @@ func (s *ImportCallbacksSuite) TestBroadcastImport_StartBroadcastFailsReturnsErr
 	ctx := context.Background()
 
 	// Setup validation to pass
-	mockCount := mockey.Mock((*bulkimport.Meta).CountJobBy).To(func(_ *bulkimport.Meta, _ context.Context, _ ...bulkimport.ImportJobFilter) int {
+	mockCount := mockey.Mock((*bulkimport.Meta).CountActiveJobs).To(func(_ *bulkimport.Meta, _ context.Context) int {
 		return 1
 	}).Build()
 	defer mockCount.UnPatch()
@@ -818,7 +818,7 @@ func (s *ImportCallbacksSuite) TestBroadcastImport_CollectionDroppedUnderLockRet
 	ctx := context.Background()
 
 	// Setup validation to pass
-	mockCount := mockey.Mock((*bulkimport.Meta).CountJobBy).To(func(_ *bulkimport.Meta, _ context.Context, _ ...bulkimport.ImportJobFilter) int {
+	mockCount := mockey.Mock((*bulkimport.Meta).CountActiveJobs).To(func(_ *bulkimport.Meta, _ context.Context) int {
 		return 1
 	}).Build()
 	defer mockCount.UnPatch()
@@ -873,7 +873,7 @@ func (s *ImportCallbacksSuite) TestBroadcastImport_BroadcastFailsReturnsError() 
 	ctx := context.Background()
 
 	// Setup validation to pass
-	mockCount := mockey.Mock((*bulkimport.Meta).CountJobBy).To(func(_ *bulkimport.Meta, _ context.Context, _ ...bulkimport.ImportJobFilter) int {
+	mockCount := mockey.Mock((*bulkimport.Meta).CountActiveJobs).To(func(_ *bulkimport.Meta, _ context.Context) int {
 		return 1
 	}).Build()
 	defer mockCount.UnPatch()
@@ -926,7 +926,7 @@ func (s *ImportCallbacksSuite) TestBroadcastImport_SuccessWithValidInput() {
 	ctx := context.Background()
 
 	// Setup validation to pass
-	mockCount := mockey.Mock((*bulkimport.Meta).CountJobBy).To(func(_ *bulkimport.Meta, _ context.Context, _ ...bulkimport.ImportJobFilter) int {
+	mockCount := mockey.Mock((*bulkimport.Meta).CountActiveJobs).To(func(_ *bulkimport.Meta, _ context.Context) int {
 		return 1
 	}).Build()
 	defer mockCount.UnPatch()

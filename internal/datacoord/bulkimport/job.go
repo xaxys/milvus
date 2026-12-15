@@ -96,18 +96,26 @@ func UpdateJobState(state internalpb.ImportJobState) UpdateJobAction {
 				mlog.String("from", job.GetState().String()), mlog.String("to", state.String()))
 			return
 		}
-		job.(*Job).State = state
+		j := job.(*Job)
+		prevState := j.State
+		j.State = state
+		if prevState != state && j.Tr != nil {
+			// Advance the private clone's stage start timestamp before it is
+			// published into ImportMeta so readers of older snapshots never
+			// share a mutable TimeRecorder across goroutines.
+			j.Tr.RecordSpan()
+		}
 		if state == internalpb.ImportJobState_Completed || state == internalpb.ImportJobState_Failed {
 			// Remove secret credentials while keeping structural storage.* keys so
 			// terminal external-storage jobs retain their external-source identity.
-			job.(*Job).Options = importutilv2.RemoveSourceStorageCredentials(job.GetOptions())
+			j.Options = importutilv2.RemoveSourceStorageCredentials(job.GetOptions())
 			// releases requested disk resource
-			job.(*Job).RequestedDiskSize = 0
+			j.RequestedDiskSize = 0
 			// set cleanup ts
 			dur := Params.DataCoordCfg.ImportTaskRetention.GetAsDuration(time.Second)
 			cleanupTime := time.Now().Add(dur)
 			cleanupTs := tsoutil.ComposeTSByTime(cleanupTime)
-			job.(*Job).CleanupTs = cleanupTs
+			j.CleanupTs = cleanupTs
 			mlog.Info(context.TODO(), "set import job cleanup ts", mlog.FieldJobID(job.GetJobID()),
 				mlog.Time("cleanupTime", cleanupTime), mlog.Uint64("cleanupTs", cleanupTs))
 		}
@@ -202,8 +210,15 @@ type Job struct {
 	objCleaned bool
 }
 
+// GetTR returns a value copy of the job's TimeRecorder so concurrent callers
+// (state-machine workers, GC loop, commit callbacks) can call RecordSpan or
+// ElapseSpan without racing on the shared TimeRecorder's mutable last field.
 func (j *Job) GetTR() *timerecord.TimeRecorder {
-	return j.Tr
+	if j.Tr == nil {
+		return nil
+	}
+	cp := *j.Tr
+	return &cp
 }
 
 // GetObjCleaned reports whether this process already removed the job's
@@ -222,8 +237,13 @@ func (j *Job) markObjCleaned() {
 }
 
 func (j *Job) Clone() ImportJob {
+	var tr *timerecord.TimeRecorder
+	if j.Tr != nil {
+		cp := *j.Tr
+		tr = &cp
+	}
 	return &Job{
 		ImportJob: proto.Clone(j.ImportJob).(*datapb.ImportJob),
-		Tr:        j.Tr,
+		Tr:        tr,
 	}
 }

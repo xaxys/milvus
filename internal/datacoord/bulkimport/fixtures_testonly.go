@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	milvusstorage "github.com/milvus-io/milvus/internal/storage"
@@ -40,8 +41,36 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+// NewMetaForTest builds an initialized Meta without listing catalog records,
+// keeping the same per-key locks and secondary indexes as NewImportMeta.
+func NewMetaForTest(catalog metastore.DataCoordCatalog, jobs ...ImportJob) *Meta {
+	m := &Meta{
+		Jobs:                make(map[int64]ImportJob, len(jobs)),
+		tasks:               newImportTasks(),
+		Catalog:             catalog,
+		activeJobIDs:        make(map[int64]struct{}, len(jobs)),
+		failedCleanupJobIDs: make(map[int64]struct{}),
+		jobMu:               lock.NewKeyLock[int64](),
+		taskMu:              lock.NewKeyLock[int64](),
+	}
+	for _, job := range jobs {
+		m.SetJobForTest(job)
+	}
+	return m
+}
+
+// SetJobForTest inserts or replaces a job directly in memory and updates the
+// secondary indexes without writing to Catalog.
+func (m *Meta) SetJobForTest(job ImportJob) {
+	m.Mu.Lock()
+	defer m.Mu.Unlock()
+	m.Jobs[job.GetJobID()] = job
+	m.updateJobIndexLocked(job)
+}
 
 // newCapturingImportMeta builds an importMeta whose catalog records every proto
 // handed to SaveImportJob, so tests can assert what was actually persisted.

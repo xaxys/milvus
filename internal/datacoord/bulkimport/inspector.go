@@ -17,8 +17,10 @@
 package bulkimport
 
 import (
+	"cmp"
 	"context"
-	"sort"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -46,6 +48,12 @@ type Inspector struct {
 	scheduler  task.GlobalScheduler
 	copyMeta   copysegment.CopySegmentMeta
 
+	// Epoll-style ready set for event-driven task dispatch. The periodic ticker
+	// stays as a level-triggered resync fallback.
+	readyMu   sync.Mutex
+	readyJobs map[int64]struct{}
+	wakeCh    chan struct{}
+
 	closeOnce sync.Once
 	closeChan chan struct{}
 }
@@ -57,12 +65,32 @@ func NewImportInspector(ctx context.Context, mt *meta.Meta, importMeta ImportMet
 		importMeta: importMeta,
 		scheduler:  scheduler,
 		copyMeta:   copyMeta,
+		readyJobs:  make(map[int64]struct{}),
+		wakeCh:     make(chan struct{}, 1),
 		closeChan:  make(chan struct{}),
+	}
+}
+
+func (s *Inspector) notifyJob(jobID int64) {
+	s.readyMu.Lock()
+	s.readyJobs[jobID] = struct{}{}
+	s.readyMu.Unlock()
+	select {
+	case s.wakeCh <- struct{}{}:
+	default:
 	}
 }
 
 func (s *Inspector) Start() {
 	mlog.Info(s.ctx, "start import inspector")
+	unsubscribe := s.importMeta.Subscribe(func(evt ImportEvent) {
+		if evt.Kind&ImportEventTaskReady != 0 {
+			s.notifyJob(evt.JobID)
+		}
+	})
+	defer unsubscribe()
+	s.inspect()
+
 	ticker := time.NewTicker(Params.DataCoordCfg.ImportScheduleInterval.GetAsDuration(time.Second))
 	defer ticker.Stop()
 	for {
@@ -70,6 +98,8 @@ func (s *Inspector) Start() {
 		case <-s.closeChan:
 			mlog.Info(s.ctx, "import inspector exited")
 			return
+		case <-s.wakeCh:
+			s.inspectReady()
 		case <-ticker.C:
 			s.inspect()
 		}
@@ -176,34 +206,60 @@ func (s *Inspector) reconcileOrphanImportSegments() {
 	}
 }
 
+func (s *Inspector) inspectReady() {
+	s.readyMu.Lock()
+	if len(s.readyJobs) == 0 {
+		s.readyMu.Unlock()
+		return
+	}
+	jobIDs := slices.Collect(maps.Keys(s.readyJobs))
+	clear(s.readyJobs)
+	s.readyMu.Unlock()
+
+	slices.Sort(jobIDs)
+	for _, jobID := range jobIDs {
+		if job := s.importMeta.GetJob(s.ctx, jobID); job != nil {
+			s.inspectJob(job)
+		}
+	}
+}
+
 func (s *Inspector) inspect() {
-	jobs := s.importMeta.GetJobBy(s.ctx)
-	sort.Slice(jobs, func(i, j int) bool {
-		return jobs[i].GetJobID() < jobs[j].GetJobID()
+	s.readyMu.Lock()
+	clear(s.readyJobs)
+	s.readyMu.Unlock()
+
+	jobs := s.importMeta.GetActionableJobs(s.ctx)
+	slices.SortFunc(jobs, func(a, b ImportJob) int {
+		return cmp.Compare(a.GetJobID(), b.GetJobID())
 	})
 	for _, job := range jobs {
-		tasks := s.importMeta.GetTaskByJob(s.ctx, job.GetJobID())
-		for _, task := range tasks {
-			switch task.GetState() {
-			case datapb.ImportTaskStateV2_Pending:
-				if job.GetState() == internalpb.ImportJobState_Failed || job.GetState() == internalpb.ImportJobState_Completed {
-					continue
-				}
-				switch task.GetType() {
-				case ReshardTaskType:
-					// A ReshardTask is persisted just before the job advances to
-					// Resharding (createReshardTasks). Enqueueing it
-					// earlier would race that transition; skip it until the job
-					// can accept the dispatch.
-					if reshardDispatchable(job.GetState()) {
-						s.processPendingTask(task)
-					}
-				case PreImportTaskType, ImportTaskType, ImportTaskV3Type, PreImportTaskV3Type:
+		s.inspectJob(job)
+	}
+}
+
+func (s *Inspector) inspectJob(job ImportJob) {
+	tasks := s.importMeta.GetTaskByJob(s.ctx, job.GetJobID())
+	for _, task := range tasks {
+		switch task.GetState() {
+		case datapb.ImportTaskStateV2_Pending:
+			if job.GetState() == internalpb.ImportJobState_Failed || job.GetState() == internalpb.ImportJobState_Completed {
+				continue
+			}
+			switch task.GetType() {
+			case ReshardTaskType:
+				// A ReshardTask is persisted just before the job advances to
+				// Resharding (createReshardTasks). Enqueueing it
+				// earlier would race that transition; skip it until the job
+				// can accept the dispatch.
+				if reshardDispatchable(job.GetState()) {
 					s.processPendingTask(task)
 				}
-			case datapb.ImportTaskStateV2_Failed:
-				s.ProcessFailed(task)
+			case PreImportTaskType, ImportTaskType, ImportTaskV3Type, PreImportTaskV3Type:
+				s.processPendingTask(task)
 			}
+		case datapb.ImportTaskStateV2_Failed:
+			s.ProcessFailed(task)
 		}
 	}
 }

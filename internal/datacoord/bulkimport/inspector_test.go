@@ -20,8 +20,10 @@ import (
 	"context"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -434,7 +436,7 @@ func TestImportInspectorSkipsPendingTasksOfTerminalJobs(t *testing.T) {
 			preImport.Task.Store(&datapb.PreImportTask{JobID: 1, TaskID: 10, State: datapb.ImportTaskStateV2_Pending})
 			importing := &Task{}
 			importing.Task.Store(&datapb.ImportTaskV2{JobID: 1, TaskID: 20, State: datapb.ImportTaskStateV2_Pending})
-			importMeta.EXPECT().GetJobBy(mock.Anything).Return([]ImportJob{job}).Once()
+			importMeta.EXPECT().GetActionableJobs(mock.Anything).Return([]ImportJob{job}).Once()
 			importMeta.EXPECT().GetTaskByJob(mock.Anything, int64(1)).Return([]ImportTask{preImport, importing}).Once()
 			inspector.inspect()
 		})
@@ -480,7 +482,7 @@ func TestImportInspectorReshardDispatchGate(t *testing.T) {
 			task := newReshardTask(&datapb.ReshardTask{
 				JobId: 1, TaskId: 10, State: datapb.ImportTaskStateV2_Pending, NodeId: meta.NullNodeID,
 			}, importMeta, nil, nil)
-			importMeta.EXPECT().GetJobBy(mock.Anything).Return([]ImportJob{job}).Once()
+			importMeta.EXPECT().GetActionableJobs(mock.Anything).Return([]ImportJob{job}).Once()
 			importMeta.EXPECT().GetTaskByJob(mock.Anything, int64(1)).Return([]ImportTask{task}).Once()
 			if tc.dispatch {
 				scheduler.EXPECT().Enqueue(task).Once()
@@ -488,5 +490,97 @@ func TestImportInspectorReshardDispatchGate(t *testing.T) {
 
 			inspector.inspect()
 		})
+	}
+}
+
+func TestImportInspectorSkipsRetainedCompletedJobsWithRealMeta(t *testing.T) {
+	ctx := context.Background()
+	catalog := mocks.NewDataCoordCatalog(t)
+	catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
+	catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
+	catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
+	catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil)
+	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil)
+	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil)
+	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog.EXPECT().SavePreImportTaskV3(mock.Anything, mock.Anything).Return(nil).Maybe()
+
+	im, err := NewImportMeta(ctx, catalog, nil, nil)
+	require.NoError(t, err)
+
+	// Add 20 retained Completed V3 jobs with completed tasks plus 1 active job with a Pending task.
+	for i := int64(1); i <= 20; i++ {
+		require.NoError(t, im.AddJob(ctx, &Job{ImportJob: &datapb.ImportJob{
+			JobID: i, State: internalpb.ImportJobState_Completed, Version: internalpb.ImportVersion_ImportVersionV3,
+		}}))
+		require.NoError(t, im.AddTask(ctx, newPreImportTaskV3(&datapb.PreImportTaskV3{
+			JobId: i, TaskId: i * 10, State: datapb.ImportTaskStateV2_Completed,
+		}, im)))
+	}
+	require.NoError(t, im.AddJob(ctx, &Job{ImportJob: &datapb.ImportJob{
+		JobID: 100, State: internalpb.ImportJobState_PreImporting, Version: internalpb.ImportVersion_ImportVersionV3,
+	}}))
+	pendingTask := newPreImportTaskV3(&datapb.PreImportTaskV3{
+		JobId: 100, TaskId: 1000, State: datapb.ImportTaskStateV2_Pending,
+	}, im)
+	require.NoError(t, im.AddTask(ctx, pendingTask))
+
+	scheduler := task2.NewMockGlobalScheduler(t)
+	scheduler.EXPECT().Enqueue(pendingTask).Once()
+
+	inspector := NewImportInspector(ctx, nil, im, scheduler, nil).(*Inspector)
+	require.Len(t, im.GetActionableJobs(ctx), 1)
+	inspector.inspect()
+}
+
+func TestImportInspectorEventDrivenWakeup(t *testing.T) {
+	ctx := context.Background()
+	im := newTestImportMeta(t)
+
+	enqueuedCh := make(chan ImportTask, 8)
+	scheduler := task2.NewMockGlobalScheduler(t)
+	scheduler.EXPECT().Enqueue(mock.Anything).Run(func(task task2.Task) {
+		enqueuedCh <- task.(ImportTask)
+	}).Maybe()
+
+	oldInterval := Params.DataCoordCfg.ImportScheduleInterval.SwapTempValue("60")
+	defer Params.DataCoordCfg.ImportScheduleInterval.SwapTempValue(oldInterval)
+
+	inspector := NewImportInspector(ctx, nil, im, scheduler, nil).(*Inspector)
+	go inspector.Start()
+	defer inspector.Close()
+
+	// Wait until Start has registered its subscription.
+	require.Eventually(t, func() bool {
+		m := im.(*Meta)
+		m.listenersMu.RLock()
+		defer m.listenersMu.RUnlock()
+		return len(m.listeners) == 1
+	}, time.Second, 5*time.Millisecond)
+
+	// Adding a ReshardTask while the job is AssigningIDRange must NOT dispatch yet;
+	// advancing the job to Resharding must immediately wake Inspector and dispatch it.
+	require.NoError(t, im.AddJob(ctx, &Job{ImportJob: &datapb.ImportJob{
+		JobID:   1,
+		State:   internalpb.ImportJobState_AssigningIDRange,
+		Version: internalpb.ImportVersion_ImportVersionV3,
+	}}))
+	rt := newReshardTask(&datapb.ReshardTask{
+		JobId: 1, TaskId: 10, State: datapb.ImportTaskStateV2_Pending, NodeId: meta.NullNodeID,
+	}, im, nil, nil)
+	require.NoError(t, im.AddTask(ctx, rt))
+
+	select {
+	case got := <-enqueuedCh:
+		t.Fatalf("unexpected early dispatch of task %d before Resharding", got.GetTaskID())
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	require.NoError(t, im.UpdateJob(ctx, 1, UpdateJobState(internalpb.ImportJobState_Resharding)))
+	select {
+	case got := <-enqueuedCh:
+		require.Equal(t, int64(10), got.GetTaskID())
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for event-driven ReshardTask dispatch after Resharding transition")
 	}
 }

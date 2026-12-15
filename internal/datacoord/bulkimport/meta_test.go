@@ -20,8 +20,11 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"slices"
 	"sort"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -38,6 +41,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
+	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
 func TestImportMeta_Restore(t *testing.T) {
@@ -905,4 +909,327 @@ func TestImportMetaExternalCredentialsLifecycle(t *testing.T) {
 			assertOptionsEqual(options, active.GetOptions())
 		})
 	}
+}
+
+func TestImportMetaActionableJobsIndexLifecycle(t *testing.T) {
+	ctx := context.Background()
+	catalog := mocks.NewDataCoordCatalog(t)
+	catalog.EXPECT().ListImportJobs(mock.Anything).Return([]*datapb.ImportJob{
+		{JobID: 1, State: internalpb.ImportJobState_Completed, Version: internalpb.ImportVersion_ImportVersionV3},
+		{JobID: 2, State: internalpb.ImportJobState_Failed, Version: internalpb.ImportVersion_ImportVersionV3},
+		{JobID: 3, State: internalpb.ImportJobState_Failed, Version: internalpb.ImportVersion_ImportVersionV3},
+		{JobID: 4, State: internalpb.ImportJobState_Pending, Version: internalpb.ImportVersion_ImportVersionV3},
+	}, nil)
+	catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
+	catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
+	catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return([]*datapb.PreImportTaskV3{
+		{JobId: 2, TaskId: 20, State: datapb.ImportTaskStateV2_Failed},
+		{JobId: 3, TaskId: 30, State: datapb.ImportTaskStateV2_Pending},
+	}, nil)
+	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil)
+	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil)
+	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog.EXPECT().SavePreImportTaskV3(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog.EXPECT().DropImportJob(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog.EXPECT().DropPreImportTaskV3(mock.Anything, mock.Anything).Return(nil).Maybe()
+
+	im, err := NewImportMeta(ctx, catalog, nil, nil)
+	require.NoError(t, err)
+
+	jobIDs := func(jobs []ImportJob) []int64 {
+		ids := lo.Map(jobs, func(j ImportJob, _ int) int64 { return j.GetJobID() })
+		slices.Sort(ids)
+		return ids
+	}
+
+	// Restored state: job 1 (Completed) and job 2 (Failed with all tasks Failed)
+	// are excluded; job 3 (Failed with Pending task) and job 4 (Pending) are actionable.
+	require.Equal(t, []int64{4}, jobIDs(im.GetActiveJobs(ctx)))
+	require.Equal(t, 1, im.CountActiveJobs(ctx))
+	require.Equal(t, []int64{3, 4}, jobIDs(im.GetActionableJobs(ctx)))
+
+	// Marking job 3's task Failed removes job 3 from the actionable index.
+	require.NoError(t, im.UpdateTask(ctx, 30, UpdateState(datapb.ImportTaskStateV2_Failed)))
+	require.Equal(t, []int64{4}, jobIDs(im.GetActionableJobs(ctx)))
+
+	// Completing job 4 removes it from both indexes while keeping it in GetJobBy.
+	require.NoError(t, im.UpdateJob(ctx, 4, UpdateJobState(internalpb.ImportJobState_Completed)))
+	require.Empty(t, im.GetActiveJobs(ctx))
+	require.Zero(t, im.CountActiveJobs(ctx))
+	require.Empty(t, im.GetActionableJobs(ctx))
+	require.Len(t, im.GetJobBy(ctx), 4)
+
+	// V2 Failed job with a Failed ImportTaskV2 still holding preallocated segments stays actionable
+	// until its segment IDs are cleared by Inspector.ProcessFailed.
+	v2Job := &Job{ImportJob: &datapb.ImportJob{JobID: 5, State: internalpb.ImportJobState_Importing, Version: internalpb.ImportVersion_ImportVersionV2}}
+	require.NoError(t, im.AddJob(ctx, v2Job))
+	v2Task := &Task{}
+	v2Task.Task.Store(&datapb.ImportTaskV2{
+		JobID:      5,
+		TaskID:     50,
+		State:      datapb.ImportTaskStateV2_Failed,
+		SegmentIDs: []int64{500},
+	})
+	require.NoError(t, im.AddTask(ctx, v2Task))
+	require.NoError(t, im.UpdateJob(ctx, 5, UpdateJobState(internalpb.ImportJobState_Failed)))
+	require.Empty(t, im.GetActiveJobs(ctx))
+	require.Equal(t, []int64{5}, jobIDs(im.GetActionableJobs(ctx)))
+
+	require.NoError(t, im.UpdateTask(ctx, 50, UpdateSegmentIDs(nil), UpdateStatsSegmentIDs(nil)))
+	require.Empty(t, im.GetActionableJobs(ctx))
+
+	// Race coverage: AddTask landing on an already-Failed job re-enters failedCleanupJobIDs
+	// and fires ImportEventJobReady|ImportEventTaskReady.
+	notified := make(chan ImportEvent, 4)
+	unsubscribe := im.Subscribe(func(evt ImportEvent) {
+		notified <- evt
+	})
+	defer unsubscribe()
+	lateTask := newPreImportTaskV3(&datapb.PreImportTaskV3{
+		JobId: 2, TaskId: 21, State: datapb.ImportTaskStateV2_Pending,
+	}, im)
+	require.NoError(t, im.AddTask(ctx, lateTask))
+	require.Equal(t, []int64{2}, jobIDs(im.GetActionableJobs(ctx)))
+	select {
+	case got := <-notified:
+		require.Equal(t, int64(2), got.JobID)
+		require.Equal(t, internalpb.ImportVersion_ImportVersionV3, got.Version)
+		require.NotZero(t, got.Kind&ImportEventJobReady)
+		require.NotZero(t, got.Kind&ImportEventTaskReady)
+	case <-time.After(time.Second):
+		t.Fatal("expected job event notification when a live task is added to a Failed job")
+	}
+}
+
+func TestImportMetaPerKeyLocksDoNotBlockIndependentJobsOrReaders(t *testing.T) {
+	ctx := context.Background()
+	catalog := mocks.NewDataCoordCatalog(t)
+	catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
+	catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
+	catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
+	catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil)
+	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil)
+	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil)
+
+	job1InSave := make(chan struct{})
+	releaseJob1Save := make(chan struct{})
+	var job1SaveOnce sync.Once
+	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, job *datapb.ImportJob) error {
+			if job.GetJobID() == 1 && job.GetState() == internalpb.ImportJobState_PreImporting {
+				job1SaveOnce.Do(func() { close(job1InSave) })
+				<-releaseJob1Save
+			}
+			return nil
+		})
+	catalog.EXPECT().SavePreImportTaskV3(mock.Anything, mock.Anything).Return(nil).Maybe()
+
+	im, err := NewImportMeta(ctx, catalog, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, im.AddJob(ctx, &Job{ImportJob: &datapb.ImportJob{JobID: 1, State: internalpb.ImportJobState_Pending, Version: internalpb.ImportVersion_ImportVersionV3}}))
+	require.NoError(t, im.AddJob(ctx, &Job{ImportJob: &datapb.ImportJob{JobID: 2, State: internalpb.ImportJobState_Pending, Version: internalpb.ImportVersion_ImportVersionV3}}))
+	task2 := newPreImportTaskV3(&datapb.PreImportTaskV3{JobId: 2, TaskId: 20, State: datapb.ImportTaskStateV2_Pending}, im)
+	require.NoError(t, im.AddTask(ctx, task2))
+
+	// Park job 1 inside Catalog.SaveImportJob.
+	job1Done := make(chan error, 1)
+	go func() {
+		job1Done <- im.UpdateJob(ctx, 1, UpdateJobState(internalpb.ImportJobState_PreImporting))
+	}()
+	<-job1InSave
+
+	// While job 1 is blocked in catalog I/O, readers, job 2 writes, and task 20 writes
+	// must all complete immediately without waiting for job 1.
+	opsDone := make(chan struct{})
+	go func() {
+		defer close(opsDone)
+		require.NotNil(t, im.GetJob(ctx, 1))
+		require.Len(t, im.GetActionableJobs(ctx), 2)
+		require.NoError(t, im.UpdateJob(ctx, 2, UpdateJobState(internalpb.ImportJobState_PreImporting)))
+		require.NoError(t, im.UpdateTask(ctx, 20, UpdateState(datapb.ImportTaskStateV2_InProgress)))
+	}()
+
+	select {
+	case <-opsDone:
+	case <-time.After(2 * time.Second):
+		close(releaseJob1Save)
+		t.Fatal("independent reads/writes were blocked by another job's Catalog.SaveImportJob")
+	}
+
+	close(releaseJob1Save)
+	require.NoError(t, <-job1Done)
+	require.Equal(t, internalpb.ImportJobState_PreImporting, im.GetJob(ctx, 1).GetState())
+	require.Equal(t, internalpb.ImportJobState_PreImporting, im.GetJob(ctx, 2).GetState())
+	require.Equal(t, datapb.ImportTaskStateV2_InProgress, im.GetTask(ctx, 20).GetState())
+}
+
+func TestImportMetaJobEventNotifications(t *testing.T) {
+	ctx := context.Background()
+	catalog := mocks.NewDataCoordCatalog(t)
+	catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
+	catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
+	catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
+	catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil)
+	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil)
+	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil)
+	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog.EXPECT().SavePreImportTaskV3(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog.EXPECT().SaveReshardTask(mock.Anything, mock.Anything).Return(nil).Maybe()
+
+	im, err := NewImportMeta(ctx, catalog, nil, nil)
+	require.NoError(t, err)
+
+	events := make(chan ImportEvent, 16)
+	unsubscribe := im.Subscribe(func(evt ImportEvent) {
+		events <- evt
+	})
+
+	expectEvent := func(wantJobID int64, wantVersion internalpb.ImportVersion, wantKind ImportEventKind) {
+		t.Helper()
+		select {
+		case got := <-events:
+			require.Equal(t, ImportEvent{JobID: wantJobID, Version: wantVersion, Kind: wantKind}, got)
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for event for job %d", wantJobID)
+		}
+	}
+	expectNoEvent := func() {
+		t.Helper()
+		select {
+		case got := <-events:
+			t.Fatalf("unexpected event %+v", got)
+		default:
+		}
+	}
+
+	// 1. AddJob with no tasks wakes checker only (including jobID == 0).
+	require.NoError(t, im.AddJob(ctx, &Job{ImportJob: &datapb.ImportJob{
+		JobID:          0,
+		State:          internalpb.ImportJobState_Pending,
+		Version:        internalpb.ImportVersion_ImportVersionV3,
+		Vchannels:      []string{"v0", "v1"},
+		ReadyVchannels: []string{"v0", "v1"},
+		Files:          []*internalpb.ImportFile{{Id: 1}},
+	}}))
+	expectEvent(0, internalpb.ImportVersion_ImportVersionV3, ImportEventJobReady)
+
+	// 2. Non-Resharding forward transition (Pending -> PreImporting) emits no event.
+	require.NoError(t, im.UpdateJob(ctx, 0, UpdateJobState(internalpb.ImportJobState_PreImporting)))
+	expectNoEvent()
+
+	// 3. Adding a Pending PreImportTaskV3 wakes inspector only; InProgress does not notify; Completed wakes checker.
+	pt := newPreImportTaskV3(&datapb.PreImportTaskV3{JobId: 0, TaskId: 100, State: datapb.ImportTaskStateV2_Pending}, im)
+	require.NoError(t, im.AddTask(ctx, pt))
+	expectEvent(0, internalpb.ImportVersion_ImportVersionV3, ImportEventTaskReady)
+	require.NoError(t, im.UpdateTask(ctx, 100, UpdateState(datapb.ImportTaskStateV2_InProgress)))
+	expectNoEvent()
+	require.NoError(t, im.UpdateTask(ctx, 100, UpdateState(datapb.ImportTaskStateV2_Completed)))
+	expectEvent(0, internalpb.ImportVersion_ImportVersionV3, ImportEventJobReady)
+
+	// 4. AssigningIDRange -> UpdateJobIDRanges wakes checker once; adding ReshardTask
+	// before Resharding does NOT wake inspector until the job transitions to Resharding.
+	require.NoError(t, im.UpdateJob(ctx, 0, UpdateJobState(internalpb.ImportJobState_AssigningIDRange)))
+	expectNoEvent()
+	require.NoError(t, im.UpdateJob(ctx, 0, UpdateJobIDRanges([]*commonpb.IDRange{{Begin: 1, End: 10}})))
+	expectEvent(0, internalpb.ImportVersion_ImportVersionV3, ImportEventJobReady)
+	rt := newReshardTask(&datapb.ReshardTask{JobId: 0, TaskId: 101, State: datapb.ImportTaskStateV2_Pending}, im, nil, nil)
+	require.NoError(t, im.AddTask(ctx, rt))
+	expectNoEvent()
+	require.NoError(t, im.UpdateJob(ctx, 0, UpdateJobState(internalpb.ImportJobState_Resharding)))
+	expectEvent(0, internalpb.ImportVersion_ImportVersionV3, ImportEventTaskReady)
+
+	// 5. In-place UpdateJobCommitBroadcastStarted must NOT emit ImportEventJobReady
+	// (prevents 0ms spin loop on transient commit broadcast errors).
+	require.NoError(t, im.UpdateJob(ctx, 0, UpdateJobState(internalpb.ImportJobState_Uncommitted)))
+	expectNoEvent()
+	require.NoError(t, im.UpdateJob(ctx, 0, UpdateJobCommitBroadcastStarted))
+	expectNoEvent()
+
+	// 6. HandleCommitVchannel only wakes checker once all vchannels are committed.
+	require.NoError(t, im.HandleCommitVchannel(ctx, 0, "v0", func() error { return nil }))
+	expectNoEvent()
+	require.NoError(t, im.HandleCommitVchannel(ctx, 0, "v1", func() error { return nil }))
+	expectEvent(0, internalpb.ImportVersion_ImportVersionV3, ImportEventJobReady)
+
+	// 7. External transition to Failed with a live task wakes checker+inspector;
+	// marking that V3 task Failed afterwards does NOT re-trigger checker.
+	require.NoError(t, im.AddJob(ctx, &Job{ImportJob: &datapb.ImportJob{
+		JobID:   1,
+		State:   internalpb.ImportJobState_PreImporting,
+		Version: internalpb.ImportVersion_ImportVersionV3,
+	}}))
+	expectEvent(1, internalpb.ImportVersion_ImportVersionV3, ImportEventJobReady)
+	pt2 := newPreImportTaskV3(&datapb.PreImportTaskV3{JobId: 1, TaskId: 102, State: datapb.ImportTaskStateV2_Pending}, im)
+	require.NoError(t, im.AddTask(ctx, pt2))
+	expectEvent(1, internalpb.ImportVersion_ImportVersionV3, ImportEventTaskReady)
+	require.NoError(t, im.UpdateJob(ctx, 1, UpdateJobState(internalpb.ImportJobState_Failed)))
+	expectEvent(1, internalpb.ImportVersion_ImportVersionV3, ImportEventJobReady|ImportEventTaskReady)
+	require.NoError(t, im.UpdateTask(ctx, 102, UpdateState(datapb.ImportTaskStateV2_Failed)))
+	expectNoEvent()
+
+	// 8. V2 events carry ImportVersionV2 so V3 subscribers can filter without touching queues.
+	require.NoError(t, im.AddJob(ctx, &Job{ImportJob: &datapb.ImportJob{
+		JobID:   2,
+		State:   internalpb.ImportJobState_Pending,
+		Version: internalpb.ImportVersion_ImportVersionV2,
+	}}))
+	expectEvent(2, internalpb.ImportVersion_ImportVersionV2, ImportEventJobReady)
+
+	// 9. Unsubscribe stops further notifications and is idempotent.
+	unsubscribe()
+	unsubscribe()
+	require.NoError(t, im.AddJob(ctx, &Job{ImportJob: &datapb.ImportJob{
+		JobID:   99,
+		State:   internalpb.ImportJobState_Pending,
+		Version: internalpb.ImportVersion_ImportVersionV3,
+	}}))
+	expectNoEvent()
+}
+
+func TestImportJobTimeRecorderRaceFreeAcrossConcurrentCallers(t *testing.T) {
+	ctx := context.Background()
+	im := newTestImportMeta(t)
+	job := &Job{
+		ImportJob: &datapb.ImportJob{
+			JobID:   1,
+			State:   internalpb.ImportJobState_Pending,
+			Version: internalpb.ImportVersion_ImportVersionV3,
+		},
+		Tr: timerecord.NewTimeRecorder("import job"),
+	}
+	require.NoError(t, im.AddJob(ctx, job))
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			if j := im.GetJob(ctx, 1); j != nil {
+				_ = j.GetTR().RecordSpan()
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			if j := im.GetJob(ctx, 1); j != nil {
+				_ = j.GetTR().ElapseSpan()
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for _, state := range []internalpb.ImportJobState{
+			internalpb.ImportJobState_PreImporting,
+			internalpb.ImportJobState_Resharding,
+			internalpb.ImportJobState_Planning,
+			internalpb.ImportJobState_Importing,
+			internalpb.ImportJobState_Uncommitted,
+			internalpb.ImportJobState_Completed,
+		} {
+			require.NoError(t, im.UpdateJob(ctx, 1, UpdateJobState(state)))
+		}
+	}()
+	wg.Wait()
 }

@@ -42,6 +42,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
@@ -50,6 +51,7 @@ import (
 // PreImportTask/ImportTaskV2 path, which remains fully owned by importChecker.
 type importCheckerV3 struct {
 	ctx        context.Context
+	cancel     context.CancelFunc
 	meta       *meta.Meta
 	indexMeta  *index.IndexMeta
 	alloc      allocator.Allocator
@@ -58,8 +60,24 @@ type importCheckerV3 struct {
 
 	hooks ImportCheckerHooks
 
+	workers int
+
+	// Level-triggered workqueue (dirty + running sets): at most one worker runs
+	// a given jobID at any instant (preventing duplicate broadcasts or task
+	// writes), while independent jobs execute concurrently without head-of-line
+	// blocking.
+	workMu  sync.Mutex
+	dirty   map[int64]struct{}
+	running map[int64]struct{}
+	wakeCh  chan struct{}
+
+	// Per-jobID in-memory disk quota reservations shared across concurrent
+	// planImportV3 workers to prevent over-admission before RequestedDiskSize
+	// is persisted on the job.
+	quotaMu       sync.Mutex
+	reservedByJob map[int64]diskQuotaReservation
+
 	closeOnce sync.Once
-	closeChan chan struct{}
 }
 
 func NewImportCheckerV3(ctx context.Context,
@@ -70,15 +88,22 @@ func NewImportCheckerV3(ctx context.Context,
 	cluster session.Cluster,
 	hooks ImportCheckerHooks,
 ) ImportChecker {
+	checkerCtx, cancel := context.WithCancel(ctx) //nolint:gosec // G118: cancel is stored in struct and called in Close()
+	workers := max(hardware.GetCPUNum()*2, 1)
 	return &importCheckerV3{
-		ctx:        ctx,
-		meta:       mt,
-		indexMeta:  indexMeta,
-		alloc:      alloc,
-		importMeta: importMeta,
-		cluster:    cluster,
-		hooks:      hooks,
-		closeChan:  make(chan struct{}),
+		ctx:           checkerCtx,
+		cancel:        cancel,
+		meta:          mt,
+		indexMeta:     indexMeta,
+		alloc:         alloc,
+		importMeta:    importMeta,
+		cluster:       cluster,
+		hooks:         hooks,
+		workers:       workers,
+		dirty:         make(map[int64]struct{}),
+		running:       make(map[int64]struct{}),
+		wakeCh:        make(chan struct{}, 1),
+		reservedByJob: make(map[int64]diskQuotaReservation),
 	}
 }
 
@@ -89,18 +114,107 @@ func isV3Job(job ImportJob) bool {
 	return job.GetVersion() == internalpb.ImportVersion_ImportVersionV3
 }
 
+func (c *importCheckerV3) signalWake() {
+	select {
+	case c.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// notifyJob marks jobID dirty and wakes an idle worker without blocking.
+// Repeated notifications for the same jobID coalesce; if the job is currently
+// running, releaseJob re-signals wakeCh so it runs once more with fresh state.
+func (c *importCheckerV3) notifyJob(jobID int64) {
+	c.workMu.Lock()
+	c.dirty[jobID] = struct{}{}
+	c.workMu.Unlock()
+	c.signalWake()
+}
+
+func (c *importCheckerV3) claimJob() (int64, bool) {
+	c.workMu.Lock()
+	defer c.workMu.Unlock()
+	for jobID := range c.dirty {
+		if _, busy := c.running[jobID]; busy {
+			continue
+		}
+		delete(c.dirty, jobID)
+		c.running[jobID] = struct{}{}
+		if len(c.dirty) > 0 {
+			c.signalWake()
+		}
+		return jobID, true
+	}
+	return 0, false
+}
+
+func (c *importCheckerV3) releaseJob(jobID int64) {
+	c.workMu.Lock()
+	delete(c.running, jobID)
+	_, stillDirty := c.dirty[jobID]
+	c.workMu.Unlock()
+	if stillDirty {
+		c.signalWake()
+	}
+}
+
+func (c *importCheckerV3) workerLoop() {
+	for {
+		if c.ctx.Err() != nil {
+			return
+		}
+		if jobID, ok := c.claimJob(); ok {
+			c.processJob(jobID)
+			c.releaseJob(jobID)
+			continue
+		}
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-c.wakeCh:
+		}
+	}
+}
+
 // Start runs the checker loops until Close. The state-machine loop and the
 // timeout/GC loop deliberately run on separate goroutines: checkGC's rollback
 // broadcast can park on the ctx-insensitive resource-key lock (see checkGC), and
 // isolating it guarantees the state machine keeps making progress no matter how
 // long GC blocks. All state shared by the two loops lives behind importMeta's
-// mutex (which already serves concurrent RPC and ack-callback goroutines), and
-// UpdateJob refuses transitions out of Completed/Failed, so the loops cannot
+// per-key locks (which already serve concurrent RPC and ack-callback goroutines),
+// and UpdateJob refuses transitions out of Completed/Failed, so the loops cannot
 // resurrect or regress each other's terminal states.
 func (c *importCheckerV3) Start() {
+	if c.ctx.Err() != nil {
+		return
+	}
 	mlog.Info(c.ctx, "start import checker v3")
+	unsubscribe := c.importMeta.Subscribe(func(evt ImportEvent) {
+		if evt.Kind&ImportEventJobReady != 0 && evt.Version == internalpb.ImportVersion_ImportVersionV3 {
+			c.notifyJob(evt.JobID)
+		}
+	})
+	defer unsubscribe()
+
+	for range c.workers {
+		go c.workerLoop()
+	}
 	go c.runGCLoop()
+	c.enqueueActionableJobs()
 	c.runStateMachineLoop()
+}
+
+func (c *importCheckerV3) enqueueActionableJobs() {
+	jobs := c.importMeta.GetActionableJobs(c.ctx, WithJobVersions(internalpb.ImportVersion_ImportVersionV3))
+	if len(jobs) == 0 {
+		return
+	}
+	c.workMu.Lock()
+	for _, job := range jobs {
+		c.dirty[job.GetJobID()] = struct{}{}
+	}
+	c.workMu.Unlock()
+	c.signalWake()
 }
 
 func (c *importCheckerV3) runStateMachineLoop() {
@@ -108,23 +222,88 @@ func (c *importCheckerV3) runStateMachineLoop() {
 	defer ticker.Stop()
 	for {
 		select {
-		case <-c.closeChan:
+		case <-c.ctx.Done():
 			mlog.Info(c.ctx, "import checker v3 state-machine loop exited")
 			return
 		case <-ticker.C:
-			for _, job := range c.importMeta.GetJobBy(c.ctx, WithJobVersions(internalpb.ImportVersion_ImportVersionV3)) {
-				if !funcutil.SliceSetEqual[string](job.GetVchannels(), job.GetReadyVchannels()) {
-					// wait for all channels to send signals
-					mlog.Info(c.ctx, "waiting for all channels to send signals",
-						mlog.Strings("vchannels", job.GetVchannels()),
-						mlog.Strings("readyVchannels", job.GetReadyVchannels()),
-						mlog.FieldJobID(job.GetJobID()))
-					continue
-				}
-				c.checkJob(job)
-			}
+			c.enqueueActionableJobs()
 		}
 	}
+}
+
+// processJob advances a single V3 job through any immediately-ready states in
+// one worker turn (e.g. PreImporting -> AssigningIDRange -> Broadcast ->
+// Resharding, Resharding -> Planning -> Importing, Importing -> IndexBuilding
+// -> Uncommitted -> CommitImport -> Completed), stopping as soon as the job
+// waits on worker tasks, external callbacks, or a transient retry.
+func (c *importCheckerV3) processJob(jobID int64) {
+	for {
+		if c.ctx.Err() != nil {
+			return
+		}
+		job := c.importMeta.GetJob(c.ctx, jobID)
+		if job == nil || !isV3Job(job) {
+			return
+		}
+		if !funcutil.SliceSetEqual[string](job.GetVchannels(), job.GetReadyVchannels()) {
+			// wait for all channels to send signals
+			mlog.Info(c.ctx, "waiting for all channels to send signals",
+				mlog.Strings("vchannels", job.GetVchannels()),
+				mlog.Strings("readyVchannels", job.GetReadyVchannels()),
+				mlog.FieldJobID(job.GetJobID()))
+			return
+		}
+		beforeState := job.GetState()
+		handler := handlerFor(beforeState)
+		if handler == nil {
+			return
+		}
+		beforeRanges := JobIDRangesSet(job)
+
+		c.runHandler(job, handler)
+
+		after := c.importMeta.GetJob(c.ctx, jobID)
+		if after == nil {
+			return
+		}
+		afterState := after.GetState()
+		progressed := afterState != beforeState ||
+			(beforeState == internalpb.ImportJobState_AssigningIDRange && !beforeRanges && JobIDRangesSet(after))
+		if !progressed {
+			return
+		}
+		switch afterState {
+		case internalpb.ImportJobState_PreImporting,
+			internalpb.ImportJobState_Resharding,
+			internalpb.ImportJobState_Importing,
+			internalpb.ImportJobState_Completed:
+			return
+		}
+	}
+}
+
+// reserveDiskQuota runs the disk quota check while accounting for bytes already
+// reserved by other concurrent planImportV3 workers whose jobs have not yet
+// persisted RequestedDiskSize. Reservations are keyed by jobID and deduplicated
+// against persisted RequestedDiskSize so there is no double-counting window.
+func (c *importCheckerV3) reserveDiskQuota(ctx context.Context, job ImportJob, fragmentBytes int64) (int64, func(), error) {
+	c.quotaMu.Lock()
+	defer c.quotaMu.Unlock()
+
+	requestedDiskSize, err := checkImportDiskQuota(ctx, job, c.meta, c.importMeta, fragmentBytes, c.reservedByJob)
+	if err != nil || requestedDiskSize <= 0 {
+		return requestedDiskSize, func() {}, err
+	}
+	jobID := job.GetJobID()
+	c.reservedByJob[jobID] = diskQuotaReservation{
+		collectionID: job.GetCollectionID(),
+		bytes:        requestedDiskSize,
+	}
+	return requestedDiskSize, func() {
+		c.quotaMu.Lock()
+		delete(c.reservedByJob, jobID)
+		c.quotaMu.Unlock()
+	}, nil
 }
 
 // checkJob runs one state-machine tick for a single job: it resolves the
@@ -139,6 +318,10 @@ func (c *importCheckerV3) checkJob(job ImportJob) {
 		// for the whole retention window.
 		return
 	}
+	c.runHandler(job, handler)
+}
+
+func (c *importCheckerV3) runHandler(job ImportJob, handler importV3StateHandler) {
 	jc := newImportV3JobContext(c, job)
 	if err := handler.Handle(jc); err != nil {
 		jc.log.Warn(jc.ctx, "import v3 job state handle failed", mlog.String("state", job.GetState().String()), mlog.Err(err))
@@ -156,7 +339,7 @@ func (c *importCheckerV3) runGCLoop() {
 	defer ticker.Stop()
 	for {
 		select {
-		case <-c.closeChan:
+		case <-c.ctx.Done():
 			mlog.Info(c.ctx, "import checker v3 gc loop exited")
 			return
 		case <-ticker.C:
@@ -177,9 +360,13 @@ func (c *importCheckerV3) runGCLoop() {
 	}
 }
 
+// Close stops dispatching new work and cancels in-flight handler contexts.
+// Workers are deliberately not joined synchronously because a WAL broadcast
+// can park on the ctx-insensitive resource-key lock during shutdown (matching
+// the V2 checker's shutdown contract).
 func (c *importCheckerV3) Close() {
 	c.closeOnce.Do(func() {
-		close(c.closeChan)
+		c.cancel()
 	})
 }
 

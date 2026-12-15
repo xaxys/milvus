@@ -24,7 +24,6 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -51,7 +50,7 @@ func transformFrontierBounds(ctx context.Context, metadata *meta.Meta, imports b
 	// Read task pins before Segment metadata. A completed task has already
 	// persisted all Segment cursors, so its removal cannot create a gap.
 	if imports != nil {
-		for _, job := range imports.GetJobBy(ctx, bulkimport.WithCollectionID(collectionID), bulkimport.WithoutJobStates(internalpb.ImportJobState_Completed, internalpb.ImportJobState_Failed)) {
+		for _, job := range imports.GetActiveJobs(ctx, bulkimport.WithCollectionID(collectionID)) {
 			stored := job.(*bulkimport.Job)
 			for _, channel := range job.GetVchannels() {
 				start := stored.GetTransformCommitTimeticks()[channel]
@@ -111,7 +110,7 @@ func pendingTransformBounds(ctx context.Context, metadata *meta.Meta, imports bu
 		}
 	}
 	if imports != nil {
-		for _, job := range imports.GetJobBy(ctx, bulkimport.WithCollectionID(view.GetCollectionId()), bulkimport.WithoutJobStates(internalpb.ImportJobState_Completed, internalpb.ImportJobState_Failed)) {
+		for _, job := range imports.GetActiveJobs(ctx, bulkimport.WithCollectionID(view.GetCollectionId())) {
 			for _, channel := range job.GetVchannels() {
 				start := job.(*bulkimport.Job).GetTransformCommitTimeticks()[channel]
 				if start == 0 {
