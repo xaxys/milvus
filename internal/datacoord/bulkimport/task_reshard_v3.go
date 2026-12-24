@@ -38,10 +38,13 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/json"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	importcommon "github.com/milvus-io/milvus/internal/util/importutilv2/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -111,28 +114,19 @@ func (t *reshardTask) GetTaskState() taskcommon.State {
 }
 func (t *reshardTask) GetTaskNodeID() int64 { return t.GetNodeID() }
 func (t *reshardTask) GetTaskSlot() int64 {
-	if job := t.importMeta.GetJob(context.TODO(), t.GetJobID()); job != nil {
-		return reshardSlot(job, getImportV3Config())
-	}
-	return 1
+	p := t.task.Load()
+	return taskresource.MemorySlots(taskresource.Reshard(p.GetDecodedBytes(), p.GetSegmentTargetBytes(), p.GetSnapshotDeleteBytes()).Memory)
 }
 
 func (t *reshardTask) GetTaskVersion() int64 { return t.task.Load().GetRunId() }
 
-// GetTaskResource prices a reshard run on the same reshardmem working set the
-// slot charge is derived from (reshardWorkingSet), so the two never disagree.
-// A job that is gone is priced at the floor so the task can be retired; an
-// invalid fragment-size config is a transient answer, recomputed next round.
 func (t *reshardTask) GetTaskResource() taskcommon.Resource {
 	job := t.importMeta.GetJob(context.TODO(), t.GetJobID())
 	if job == nil {
 		return taskresource.Default()
 	}
-	workingSet, err := reshardWorkingSet(job, getImportV3Config())
-	if err != nil {
-		return taskresource.Default()
-	}
-	return taskresource.ImportV3(workingSet)
+	p := t.task.Load()
+	return taskresource.Reshard(p.GetDecodedBytes(), p.GetSegmentTargetBytes(), p.GetSnapshotDeleteBytes())
 }
 
 func (t *reshardTask) SetTaskTime(tt taskcommon.TimeType, tm time.Time) { t.times.SetTaskTime(tt, tm) }
@@ -208,19 +202,39 @@ func (t *reshardTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, 
 		return
 	}
 	cfg := getImportV3Config()
-	plan, err := reshardPlan(job, p, cfg)
+	var snapshotPlan *importv3pb.SnapshotImportPlan
+	if importutilv2.IsSnapshotSource(job.GetOptions()) {
+		var cm storage.ChunkManager
+		if t.meta != nil {
+			cm = t.meta.ChunkManager
+		}
+		var loadErr error
+		snapshotPlan, loadErr = resolveJobSnapshotPlan(context.TODO(), job, t.importMeta, cm)
+		if loadErr != nil {
+			mlog.Warn(context.TODO(), "failed to resolve snapshot import plan for reshard dispatch", WrapTaskLog(t, mlog.Err(loadErr))...)
+			if importcommon.IsTerminalImportV3Err(loadErr) {
+				t.Fail(loadErr.Error())
+			}
+			return
+		}
+	}
+	plan, err := reshardPlanWithSnapshot(job, p, cfg, snapshotPlan)
 	if err != nil {
 		t.Fail(err.Error())
 		return
 	}
 	req := &datapb.ReshardTaskRequest{
-		JobId: p.GetJobId(), TaskId: p.GetTaskId(), RunId: p.GetRunId(),
-		Slot: reshardSlot(job, cfg), StorageConfig: meta.CreateStorageConfig(),
-		PluginContext: meta.GetReadPluginContext(job.GetOptions()),
-		Plan:          plan,
+		ReadBasisBytes: taskresource.BoundedSegmentBasis(p.GetDecodedBytes(), p.GetSegmentTargetBytes()),
+		JobId:          p.GetJobId(), TaskId: p.GetTaskId(), RunId: p.GetRunId(),
+		Slot: t.GetTaskSlot(), StorageConfig: meta.CreateStorageConfig(),
+		Plan: plan,
 	}
 	if err := meta.WrapPluginContext(t.GetCollectionID(), job.GetSchema().GetProperties(), req); err != nil {
 		mlog.Warn(context.TODO(), "failed to prepare reshard task plugin context", WrapTaskLog(t, mlog.Err(err))...)
+		if merr.IsRetryableErr(err) || merr.IsCanceledOrTimeout(err) {
+			return
+		}
+		t.Fail(err.Error())
 		return
 	}
 	// PrepareRun: persist the intended run/node before the uncertain Create RPC.
@@ -331,7 +345,7 @@ func (t *reshardTask) acceptResult() error {
 	if err != nil {
 		return err
 	}
-	return validateReshardManifest(manifest)
+	return validateReshardManifest(manifest, p.GetRunId())
 }
 
 func (t *reshardTask) DropTaskOnWorker(cluster session.Cluster) {

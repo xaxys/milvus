@@ -16,12 +16,6 @@
 
 package bulkimport
 
-// This file owns the reshard stage: turning a job's source files into
-// ReshardTasks, plus the pure packing and slot-sizing helpers that stage
-// builds on. It is recovery-safe: files already covered by an existing task
-// are skipped, so a crash between task creation and the job-state write
-// replays cleanly.
-
 import (
 	"math"
 	"sort"
@@ -30,12 +24,18 @@ import (
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
-	"github.com/milvus-io/milvus/internal/util/importutilv2/reshardmem"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+// maxFilesPerReshardTask caps how many source files a single ReshardTask packs
+// so large multi-thousand-segment snapshots keep per-task RPC payloads and
+// scope bitmap pools bounded.
+const maxFilesPerReshardTask = 1024
 
 // createReshardTasks groups the not-yet-covered source files and creates one
 // ReshardTask per group, then advances the job to Resharding. The create-then-
@@ -43,13 +43,33 @@ import (
 // so a crash in between replays cleanly.
 func createReshardTasks(jc *importV3JobContext) error {
 	job := jc.job
-	files := job.GetFiles()
 	// Planning only validates that the schema yields a sort order; dispatch
 	// re-derives it from the frozen job schema.
 	if _, err := importutilv2.SortFieldIDs(job.GetSchema()); err != nil {
 		return err
 	}
-	covered, err := coveredSourceIDs(jc)
+
+	var (
+		files       []*internalpb.ImportFile
+		sizesByFile map[int64]sourceSizes
+		rowsByFile  map[int64]int64
+		isSnapshot  = importutilv2.IsSnapshotSource(job.GetOptions())
+	)
+	if isSnapshot {
+		var cm storage.ChunkManager
+		if jc.meta != nil {
+			cm = jc.meta.ChunkManager
+		}
+		plan, err := resolveJobSnapshotPlan(jc.ctx, job, jc.importMeta, cm)
+		if err != nil {
+			return err
+		}
+		files, sizesByFile, rowsByFile = snapshotPlanSources(plan)
+	} else {
+		files = job.GetFiles()
+	}
+
+	covered, err := coveredSourceIDsForFiles(jc, files)
 	if err != nil {
 		return err
 	}
@@ -61,7 +81,10 @@ func createReshardTasks(jc *importV3JobContext) error {
 	// grouping entirely so a covered-retry only advances the job state.
 	var missing [][]reshardSource
 	if len(missingFiles) > 0 {
-		missing, err = groupSources(jc, missingFiles)
+		if !isSnapshot {
+			sizesByFile = preImportV3Sizes(jc.importMeta.GetTaskByJob(jc.ctx, job.GetJobID(), WithType(PreImportTaskV3Type)))
+		}
+		missing, err = groupSourcesWithSizes(jc, missingFiles, sizesByFile, rowsByFile)
 		if err != nil {
 			return err
 		}
@@ -80,32 +103,104 @@ func createReshardTasks(jc *importV3JobContext) error {
 	return jc.transitionTo(internalpb.ImportJobState_Resharding)
 }
 
+func snapshotPlanSources(plan *importv3pb.SnapshotImportPlan) ([]*internalpb.ImportFile, map[int64]sourceSizes, map[int64]int64) {
+	entries := plan.GetEntries()
+	files := make([]*internalpb.ImportFile, len(entries))
+	sizes := make(map[int64]sourceSizes, len(entries))
+	rows := make(map[int64]int64, len(entries))
+	for i, entry := range entries {
+		f := entry.GetFile()
+		files[i] = f
+		sizes[f.GetId()] = sourceSizes{
+			packing: entry.GetPackingBytes(),
+			decoded: entry.GetDecodedBytes(),
+		}
+		rows[f.GetId()] = entry.GetNumRows()
+	}
+	return files, sizes, rows
+}
+
 func createTask(jc *importV3JobContext, taskID int64, sources []reshardSource) error {
 	job := jc.job
 	sourceIDs := lo.Map(sources, func(s reshardSource, _ int) int64 { return s.file.GetId() })
 	if _, err := importFragmentSizeBytes(getImportV3Config()); err != nil {
 		return err
 	}
+	target := GetSegmentMaxSize(job, jc.indexMeta)
+	decoded := sumDecodedBytes(sources, func(source reshardSource) int64 { return source.decoded })
+	var snapshotDeleteBytes int64
+	if importutilv2.IsSnapshotSource(job.GetOptions()) {
+		snapshotDeleteBytes = calcSnapshotReshardDeleteBytes(sources)
+	}
 	task := newReshardTask(&datapb.ReshardTask{
-		JobId:        job.GetJobID(),
-		TaskId:       taskID,
-		CollectionId: job.GetCollectionID(),
-		State:        datapb.ImportTaskStateV2_Pending,
-		RunId:        1,
-		NodeId:       meta.NullNodeID,
-		FileIds:      sourceIDs,
-		CreatedTime:  time.Now().Format(time.RFC3339),
+		SegmentTargetBytes:  target,
+		DecodedBytes:        decoded,
+		SnapshotDeleteBytes: snapshotDeleteBytes,
+		JobId:               job.GetJobID(),
+		TaskId:              taskID,
+		CollectionId:        job.GetCollectionID(),
+		State:               datapb.ImportTaskStateV2_Pending,
+		RunId:               1,
+		NodeId:              meta.NullNodeID,
+		FileIds:             sourceIDs,
+		CreatedTime:         time.Now().Format(time.RFC3339),
 	}, jc.importMeta, jc.meta, jc.alloc)
 	return jc.importMeta.AddTask(jc.ctx, task)
+}
+
+// calcSnapshotReshardDeleteBytes bounds the fixed delete/bitmap memory a
+// snapshot ReshardTask needs. Because Reshard reads one file (and, with shared
+// L0, one source scope) at a time, peak memory is one DeleteMerger map plus the
+// largest single scope's row bitmaps and V2 input descriptors.
+func calcSnapshotReshardDeleteBytes(sources []reshardSource) int64 {
+	deleteBudget := Params.DataNodeCfg.ImportDeleteBufferSize.GetAsInt64()
+	if deleteBudget <= 0 || len(sources) == 0 {
+		return 0
+	}
+	if !importutilv2.SnapshotSourceUsesSharedL0(sources[0].file.GetSnapshotSource()) {
+		return deleteBudget
+	}
+	type scopeKey struct {
+		channel     string
+		partitionID int64
+	}
+	type scopeStats struct {
+		rows    int64
+		v2Files int64
+	}
+	scopes := make(map[scopeKey]scopeStats)
+	for _, s := range sources {
+		src := s.file.GetSnapshotSource()
+		key := scopeKey{channel: src.GetSourceChannel(), partitionID: src.GetSourcePartitionId()}
+		st := scopes[key]
+		st.rows = meta.SaturatingAdd(st.rows, max(s.numRows, 0))
+		if src.GetV2Reference() != nil {
+			st.v2Files++
+		}
+		scopes[key] = st
+	}
+	maxBitmap := deleteBudget
+	for _, st := range scopes {
+		// 1 bit per row * 2x safety factor = rows/4, plus 64 KiB per V2 segment metadata.
+		estimated := meta.SaturatingAdd(st.rows/4, meta.SaturatingMul(st.v2Files, 64*1024))
+		if estimated > maxBitmap {
+			maxBitmap = estimated
+		}
+	}
+	return meta.SaturatingAdd(deleteBudget, maxBitmap)
 }
 
 // coveredSourceIDs returns the source file IDs already owned by the job's
 // ReshardTasks, validating the task set against the job's file list.
 func coveredSourceIDs(jc *importV3JobContext) (map[int64]struct{}, error) {
+	return coveredSourceIDsForFiles(jc, jc.job.GetFiles())
+}
+
+func coveredSourceIDsForFiles(jc *importV3JobContext, files []*internalpb.ImportFile) (map[int64]struct{}, error) {
 	job := jc.job
 	tasks := jc.importMeta.GetTaskByJob(jc.ctx, job.GetJobID(), WithType(ReshardTaskType))
-	jobFiles := make(map[int64]struct{}, len(job.GetFiles()))
-	for _, file := range job.GetFiles() {
+	jobFiles := make(map[int64]struct{}, len(files))
+	for _, file := range files {
 		jobFiles[file.GetId()] = struct{}{}
 	}
 	covered := make(map[int64]struct{}, len(jobFiles))
@@ -138,8 +233,10 @@ func coveredSourceIDs(jc *importV3JobContext) (map[int64]struct{}, error) {
 }
 
 type reshardSource struct {
-	file *internalpb.ImportFile
-	size int64
+	decoded int64
+	file    *internalpb.ImportFile
+	size    int64
+	numRows int64
 }
 
 // groupSources implements stable one-dimensional BFD. ImportFile is the atom:
@@ -148,22 +245,25 @@ type reshardSource struct {
 // ordinal. Only the grouped sources are returned; bin sizes are a transient
 // packing detail.
 //
-// The bin target mirrors RegroupImportFiles: one task holds at most one
-// segment's worth of data per (vchannel, partition) bucket, capped by
-// MaxSizeInMBPerImportTask. Import V3 never handles L0, so the segment target
-// comes straight from getExpectedSegmentSize.
-//
-// Source size comes from the job's PreImportTaskV3 stats (preImportV3PackingSizes):
-// per file, the decoded total_memory_size when the worker measured one, else the
-// physical file_size. Both are measured on the DataNode — the backup path sizes
-// its expanded insert+delta object list without reading any content — so
-// DataCoord makes no object-store call while packing.
+// Each destination gets two fragments, subject to MaxSizeInMBPerImportTask.
+// PreImport sizes (including metadata estimates and physical bytes) are packing
+// hints. Only fully measured decoded sizes also inform admission.
 func groupSources(jc *importV3JobContext, files []*internalpb.ImportFile) ([][]reshardSource, error) {
-	ctx, job := jc.ctx, jc.job
-	sizesByFile := preImportV3PackingSizes(jc.importMeta.GetTaskByJob(ctx, job.GetJobID(), WithType(PreImportTaskV3Type)))
+	sizesByFile := preImportV3Sizes(jc.importMeta.GetTaskByJob(jc.ctx, jc.job.GetJobID(), WithType(PreImportTaskV3Type)))
+	return groupSourcesWithSizes(jc, files, sizesByFile, nil)
+}
+
+func groupSourcesWithSizes(jc *importV3JobContext, files []*internalpb.ImportFile, sizesByFile map[int64]sourceSizes, rowsByFile map[int64]int64) ([][]reshardSource, error) {
+	job := jc.job
 	sources := make([]reshardSource, 0, len(files))
 	for _, file := range files {
-		sources = append(sources, reshardSource{file: file, size: sizesByFile[file.GetId()]})
+		sizes := sizesByFile[file.GetId()]
+		sources = append(sources, reshardSource{
+			file:    file,
+			size:    sizes.packing,
+			decoded: sizes.decoded,
+			numRows: rowsByFile[file.GetId()],
+		})
 	}
 	sort.SliceStable(sources, func(i, j int) bool {
 		return sources[i].size > sources[j].size
@@ -185,6 +285,9 @@ func groupSources(jc *importV3JobContext, files []*internalpb.ImportFile) ([][]r
 		bestRemaining := int64(math.MaxInt64)
 		if source.size <= target {
 			for i := range bins {
+				if len(bins[i].sources) >= maxFilesPerReshardTask {
+					continue
+				}
 				remaining := target - bins[i].size - source.size
 				if remaining >= 0 && remaining < bestRemaining {
 					best, bestRemaining = i, remaining
@@ -199,52 +302,4 @@ func groupSources(jc *importV3JobContext, files []*internalpb.ImportFile) ([][]r
 		bins[best].size += source.size
 	}
 	return lo.Map(bins, func(b bin, _ int) []reshardSource { return b.sources }), nil
-}
-
-func calculateImportV3Slots(workingSet, memoryPerSlot int64) int64 {
-	if memoryPerSlot <= 0 {
-		// A zero or negative slot size is a configuration error. Keep the slot
-		// helper total and fail closed instead of dividing by zero; paramtable
-		// startup validation is the primary guard for the real config value.
-		return 1
-	}
-	return max((workingSet+memoryPerSlot-1)/memoryPerSlot, 1)
-}
-
-// calculateReshardTaskSlot converts the shared reshard memory model
-// (importutilv2/reshardmem -- the single source of truth also used by the
-// DataNode runtime) into slots. The charge covers the GC-scaled resident set
-// including the structural overhead of shredded fragments (nFields is the
-// temporary schema's field count, the same schema the DataNode accounts
-// with), the prepare pipeline and one sort copy. The DataNode's per-bucket
-// tail cap bounds the resident accounting at min(buckets, cap) x F, and its
-// dynamic free-memory checkpoint spills below that ceiling whenever the real
-// process memory is tighter than the per-task budgets assumed.
-func calculateReshardTaskSlot(mem reshardmem.Model, memoryPerSlot, buckets, bucketCap, nFields int64) int64 {
-	return calculateImportV3Slots(mem.WorkingSet(buckets, bucketCap, nFields), memoryPerSlot)
-}
-
-// calculateImportTaskV3Slot charges the ImportTaskV3 (final merge) working set in
-// the node's own slot unit: the model's ImportWorkingSet -- one fragment reader
-// per merge input (2*ReadBuffer each, the buffer DataNode hands the reader via
-// storage.WithBufferSize), the merge's own output batch and final transform
-// (3*ReadBuffer, MergeExecutor.BatchSize == ImportBaseBufferSize), the segment
-// writer's buffer (writerBuffer, WriterSpec.V2.BufferSize) and the per-TEXT-column
-// LOB writer buffers (textWriterBuffer), all scaled by the same expansion factor
-// the reshard charge uses -- divided by the memory one node slot represents.
-//
-// The per-reader term is deliberately an over-estimate. The reader is handed
-// readBuffer, but its real footprint is bounded by milvus-storage's own
-// decode/batch caps (the api record batch reader prefetches decoded chunks up to
-// reader.record_batch_max_size, default 32 MiB), and the sum keeps growing with
-// fan-in even though a merge can never hold more input than the segment it is
-// building. Over-estimating keeps admission on the safe side, and measurements
-// show the wall-clock difference is small, so this is left as-is for now.
-//
-// TODO: cap the reader term by the segment target (getExpectedSegmentSize, which
-// Import V3 can use directly because it never handles L0) so a high fan-in stops
-// charging more than one segment's worth of readers; re-measure and only then
-// decide whether to keep this conservative over-estimate.
-func calculateImportTaskV3Slot(mem reshardmem.Model, memoryPerSlot, writerBuffer, textWriterBuffer int64, fanIn int) int64 {
-	return calculateImportV3Slots(mem.ImportWorkingSet(writerBuffer, textWriterBuffer, fanIn), memoryPerSlot)
 }

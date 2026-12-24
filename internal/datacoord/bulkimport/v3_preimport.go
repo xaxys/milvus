@@ -29,7 +29,9 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/importid"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -54,6 +56,31 @@ func importV3NeedsIDRanges(job ImportJob) bool {
 // are skipped, so a crash between task creation and the state write replays
 // cleanly.
 func createPreImportV3Tasks(jc *importV3JobContext) error {
+	if importutilv2.IsSnapshotSource(jc.job.GetOptions()) {
+		existing := jc.importMeta.GetTaskByJob(jc.ctx, jc.job.GetJobID(), WithType(PreImportTaskV3Type))
+		if len(existing) == 0 {
+			taskID, err := jc.alloc.AllocID(jc.ctx)
+			if err != nil {
+				return err
+			}
+			task := newPreImportTaskV3(&datapb.PreImportTaskV3{
+				SegmentTargetBytes: GetSegmentMaxSize(jc.job, jc.indexMeta),
+				JobId:              jc.job.GetJobID(),
+				TaskId:             taskID,
+				CollectionId:       jc.job.GetCollectionID(),
+				State:              datapb.ImportTaskStateV2_Pending,
+				RunId:              1,
+				CreatedTime:        time.Now().Format(time.RFC3339),
+			}, jc.importMeta, jc.meta)
+			if err := jc.importMeta.AddTask(jc.ctx, task); err != nil {
+				return err
+			}
+		}
+		if jc.job.GetState() == internalpb.ImportJobState_Pending {
+			return jc.transitionTo(internalpb.ImportJobState_PreImporting)
+		}
+		return nil
+	}
 	lacks := preImportV3LackFiles(jc)
 	if len(lacks) == 0 {
 		if jc.job.GetState() == internalpb.ImportJobState_Pending {
@@ -66,18 +93,20 @@ func createPreImportV3Tasks(jc *importV3JobContext) error {
 	if err != nil {
 		return err
 	}
+	target := GetSegmentMaxSize(jc.job, jc.indexMeta)
 	tasks := make([]ImportTask, 0, len(fileGroups))
 	for i, files := range fileGroups {
 		fileStats := lo.Map(files, func(f *internalpb.ImportFile, _ int) *datapb.ImportV3FileStats {
 			return &datapb.ImportV3FileStats{FileId: f.GetId()}
 		})
 		tasks = append(tasks, newPreImportTaskV3(&datapb.PreImportTaskV3{
-			JobId:        jc.job.GetJobID(),
-			TaskId:       idStart + int64(i),
-			CollectionId: jc.job.GetCollectionID(),
-			State:        datapb.ImportTaskStateV2_Pending,
-			FileStats:    fileStats,
-			CreatedTime:  time.Now().Format(time.RFC3339),
+			SegmentTargetBytes: target,
+			JobId:              jc.job.GetJobID(),
+			TaskId:             idStart + int64(i),
+			CollectionId:       jc.job.GetCollectionID(),
+			State:              datapb.ImportTaskStateV2_Pending,
+			FileStats:          fileStats,
+			CreatedTime:        time.Now().Format(time.RFC3339),
 		}, jc.importMeta))
 	}
 	for _, task := range tasks {
@@ -163,6 +192,16 @@ func ensurePreImportV3IDRanges(jc *importV3JobContext) {
 // here, so the PreImport stage latency is attributed to this single, correct
 // label.
 func finishPreImportV3(jc *importV3JobContext) error {
+	if importutilv2.IsSnapshotSource(jc.job.GetOptions()) {
+		var cm storage.ChunkManager
+		if jc.meta != nil {
+			cm = jc.meta.ChunkManager
+		}
+		if _, err := resolveJobSnapshotPlan(jc.ctx, jc.job, jc.importMeta, cm); err != nil {
+			return err
+		}
+		return createReshardTasks(jc)
+	}
 	tasks := jc.importMeta.GetTaskByJob(jc.ctx, jc.job.GetJobID(), WithType(PreImportTaskV3Type))
 
 	// Divergence gate: for every ranged file the local preimport count must equal
@@ -234,21 +273,28 @@ func preImportV3FileRows(ctx context.Context, job ImportJob, tasks []ImportTask,
 	}), true
 }
 
-// preImportV3PackingSizes returns the BFD packing size per file (summed from the
-// PreImportV3 task stats by fileID): the decoded total_memory_size when the
-// worker measured one, else the physical file_size. The ordinary worker reports
-// a decoded size (metadata estimate or scan); the backup worker reports a
-// size-only stat (file_size, zero rows) measured from its expanded object list.
-// Both are measured on the DataNode, so no object-store call happens here.
-func preImportV3PackingSizes(tasks []ImportTask) map[int64]int64 {
-	out := make(map[int64]int64)
+// Packing may use encoded bytes. Only a decoded measurement can reduce admission.
+type sourceSizes struct {
+	packing int64
+	decoded int64
+}
+
+func preImportV3Sizes(tasks []ImportTask) map[int64]sourceSizes {
+	out := make(map[int64]sourceSizes)
 	for _, t := range tasks {
 		for _, stat := range t.(*preImportV3Task).GetV3FileStats() {
 			size := stat.GetTotalMemorySize()
 			if size <= 0 {
 				size = stat.GetFileSize()
 			}
-			out[stat.GetFileId()] += size
+			sizes, seen := out[stat.GetFileId()]
+			sizes.packing += size
+			if stat.GetDecodedBytes() <= 0 || (seen && sizes.decoded == 0) {
+				sizes.decoded = 0
+			} else {
+				sizes.decoded += stat.GetDecodedBytes()
+			}
+			out[stat.GetFileId()] = sizes
 		}
 	}
 	return out

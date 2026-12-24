@@ -27,7 +27,9 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/json"
+	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	importcommon "github.com/milvus-io/milvus/internal/util/importutilv2/common"
+	"github.com/milvus-io/milvus/internal/util/importutilv2/parquet"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -47,18 +49,23 @@ var _ ImportTask = (*preImportV3Task)(nil)
 // hashing and carries no hashed bucket stats.
 type preImportV3Task struct {
 	task atomic.Pointer[datapb.PreImportTaskV3]
+	mode atomic.Pointer[preImportMode]
 
 	importMeta ImportMeta
+	meta       *meta.Meta
 	tr         *timerecord.TimeRecorder
 	times      *taskcommon.Times
 	retryTimes int64
 }
 
-func newPreImportTaskV3(p *datapb.PreImportTaskV3, importMeta ImportMeta) *preImportV3Task {
+func newPreImportTaskV3(p *datapb.PreImportTaskV3, importMeta ImportMeta, mt ...*meta.Meta) *preImportV3Task {
 	t := &preImportV3Task{
 		importMeta: importMeta,
 		tr:         newTaskRecorder("preimport v3 task", p.GetCreatedTime()),
 		times:      taskcommon.NewTimes(),
+	}
+	if len(mt) > 0 {
+		t.meta = mt[0]
 	}
 	t.task.Store(p)
 	return t
@@ -98,6 +105,14 @@ func (p *preImportV3Task) GetV3FileStats() []*datapb.ImportV3FileStats {
 	return p.task.Load().GetFileStats()
 }
 
+func (p *preImportV3Task) GetSnapshotPlanPath() string {
+	return p.task.Load().GetSnapshotPlanPath()
+}
+
+func (p *preImportV3Task) GetRunID() int64 {
+	return p.task.Load().GetRunId()
+}
+
 func (p *preImportV3Task) GetCreatedTime() string {
 	return p.task.Load().GetCreatedTime()
 }
@@ -114,25 +129,58 @@ func (p *preImportV3Task) GetTaskState() taskcommon.State {
 	return taskcommon.FromImportState(p.GetState())
 }
 
-// GetTaskSlot reports one slot. The count-only preimport reads only the
-// metadata of a parquet or numpy file (the footer or the header, bounded by
-// dataCoord.import.parquetFooterMaxSize) and, for a backup job, walks the object
-// list for sizes. A JSON or CSV file has no row count in its metadata and is
-// scanned through one read buffer (see GetTaskResource).
+// GetTaskSlot charges one legacy slot. Resource scheduling distinguishes
+// metadata reads from full scans in GetTaskResource.
 func (p *preImportV3Task) GetTaskSlot() int64 {
 	return 1
 }
 
-// GetTaskResource prices the count-only preimport at one base read buffer per
-// file, as the V2 preimport is priced. The worker counts every file of the task
-// at once, and a JSON or CSV file is scanned through a reader with a
-// dataNode.import.readBufferSizeInMB buffer. Parquet, numpy and backup files
-// hold no buffer, so they are over-priced; the price looks only at the task's
-// own file count, without resolving the files. A CSV reader checks its buffer
-// every few rows and can overshoot it; that is not modeled.
+// A pending scan has no decoded measurement. All files share one task budget.
 func (p *preImportV3Task) GetTaskResource() taskcommon.Resource {
-	base := Params.DataNodeCfg.ImportBaseBufferSize.GetAsInt64()
-	return taskresource.PreImport(int64(len(p.GetV3FileStats())) * base)
+	mode := p.resolveMode()
+	if mode.snapshot {
+		return taskresource.PreImportV3Snapshot()
+	}
+	if mode.metadataOnly {
+		if mode.hasParquet {
+			// The ranged GET and Arrow destination coexist during the copy.
+			return taskresource.PreImportV3Metadata(parquet.FooterMaxSize())
+		}
+		return taskresource.PreImportV3Metadata(0)
+	}
+	return taskresource.PreImportV3Scan(p.task.Load().GetSegmentTargetBytes())
+}
+
+type preImportMode struct {
+	metadataOnly, hasParquet, snapshot bool
+}
+
+// Resolve the frozen input files, independent of any statistics returned
+// by a previous attempt. Unresolved or mixed inputs keep the scan budget.
+func (p *preImportV3Task) resolveMode() preImportMode {
+	if mode := p.mode.Load(); mode != nil {
+		return *mode
+	}
+	if p.importMeta == nil {
+		return preImportMode{}
+	}
+	job := p.importMeta.GetJob(context.TODO(), p.GetJobID())
+	if job == nil {
+		return preImportMode{}
+	}
+	if importutilv2.IsSnapshotSource(job.GetOptions()) {
+		resolved := preImportMode{metadataOnly: true, snapshot: true}
+		p.mode.Store(&resolved)
+		return resolved
+	}
+	files := preImportV3Files(p, job)
+	if len(files) == 0 || len(files) != len(p.GetV3FileStats()) {
+		return preImportMode{}
+	}
+	metadataOnly, hasParquet := importutilv2.PreImportV3Metadata(files, job.GetOptions())
+	resolved := preImportMode{metadataOnly: metadataOnly, hasParquet: hasParquet}
+	p.mode.Store(&resolved)
+	return resolved
 }
 
 func (p *preImportV3Task) SetTaskTime(timeType taskcommon.TimeType, time time.Time) {
@@ -175,21 +223,35 @@ func (p *preImportV3Task) setNodeID(nodeID int64) {
 
 func (p *preImportV3Task) setV3FileStats(fileStats []*datapb.ImportV3FileStats) {
 	p.task.Load().FileStats = fileStats
+	p.mode.Store(nil)
+}
+
+func (p *preImportV3Task) setSnapshotPlanPath(planPath string) {
+	p.task.Load().SnapshotPlanPath = planPath
+}
+
+func (p *preImportV3Task) setRunID(runID int64) {
+	p.task.Load().RunId = runID
 }
 
 func (p *preImportV3Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
 	mlog.Info(context.TODO(), "processing pending preimport v3 task...", WrapTaskLog(p)...)
 	job := p.importMeta.GetJob(context.TODO(), p.GetJobID())
-	req, err := AssemblePreImportV3Request(p, job)
-	if err != nil {
-		// Request assembly validates source inventory and required writer context.
-		if updateErr := p.importMeta.UpdateJob(context.TODO(), p.GetJobID(),
-			UpdateJobState(internalpb.ImportJobState_Failed), UpdateJobReason(err.Error())); updateErr != nil {
-			mlog.Warn(context.TODO(), "failed to mark preimport v3 job failed after assemble error", WrapTaskLog(p, mlog.Err(updateErr))...)
-		}
+	if job == nil || job.GetState() == internalpb.ImportJobState_Failed || job.GetState() == internalpb.ImportJobState_Completed {
 		return
 	}
-	err = cluster.CreatePreImportV3(nodeID, req, p.GetTaskSlot(), resource)
+	req, err := AssemblePreImportV3Request(p, job)
+	if err != nil {
+		mlog.Warn(context.TODO(), "assemble preimport v3 request failed", WrapTaskLog(p, mlog.Err(err))...)
+		if merr.IsRetryableErr(err) || merr.IsCanceledOrTimeout(err) {
+			p.retryTimes++
+			return
+		}
+		p.Fail(err.Error())
+		return
+	}
+	req.ReadBasisBytes = taskresource.BoundedSegmentBasis(0, p.task.Load().GetSegmentTargetBytes())
+	err = cluster.CreatePreImportV3(nodeID, req, req.GetTaskSlot(), resource)
 	if err != nil {
 		mlog.Warn(context.TODO(), "preimport v3 failed", WrapTaskLog(p, mlog.Err(err))...)
 		// Raw transport errors are not terminal and retry; a deterministic
@@ -197,6 +259,9 @@ func (p *preImportV3Task) CreateTaskOnWorker(nodeID int64, cluster session.Clust
 		if importcommon.IsTerminalImportV3Err(err) {
 			p.Fail(err.Error())
 			return
+		}
+		if runID := p.GetRunID(); runID > 0 {
+			_ = p.importMeta.UpdateTask(context.TODO(), p.GetTaskID(), UpdateRunID(runID+1))
 		}
 		p.retryTimes++
 		return
@@ -223,7 +288,14 @@ func (p *preImportV3Task) QueryTaskOnWorker(cluster session.Cluster) {
 	}
 	resp, err := cluster.QueryPreImportV3(p.GetNodeID(), req)
 	if err != nil || resp.GetState() == datapb.ImportTaskStateV2_Retry {
-		updateErr := p.importMeta.UpdateTask(context.TODO(), p.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Pending))
+		retryActions := []UpdateAction{UpdateState(datapb.ImportTaskStateV2_Pending)}
+		if runID := p.GetRunID(); runID > 0 {
+			if p.GetNodeID() != meta.NullNodeID {
+				_ = cluster.DropPreImportV3(p.GetNodeID(), p.GetTaskID())
+			}
+			retryActions = append(retryActions, UpdateRunID(runID+1), UpdateNodeID(meta.NullNodeID))
+		}
+		updateErr := p.importMeta.UpdateTask(context.TODO(), p.GetTaskID(), retryActions...)
 		if updateErr != nil {
 			mlog.Warn(context.TODO(), "failed to update preimport v3 task state to pending", WrapTaskLog(p, mlog.Err(updateErr))...)
 		}
@@ -249,8 +321,43 @@ func (p *preImportV3Task) QueryTaskOnWorker(cluster session.Cluster) {
 		actions = append(actions, UpdateV3FileStats(resp.GetFileStats()))
 	}
 	if resp.GetState() == datapb.ImportTaskStateV2_Completed {
-		actions = append(actions, UpdateV3FileStats(resp.GetFileStats()))
-		actions = append(actions, UpdateState(datapb.ImportTaskStateV2_Completed))
+		job := p.importMeta.GetJob(context.TODO(), p.GetJobID())
+		if job != nil && importutilv2.IsSnapshotSource(job.GetOptions()) {
+			if job.GetState() == internalpb.ImportJobState_Failed || job.GetState() == internalpb.ImportJobState_Completed {
+				return
+			}
+			planPath := resp.GetSnapshotPlanPath()
+			if planPath == "" {
+				p.Fail("snapshot preimport v3 completed without a plan path")
+				return
+			}
+			if p.meta == nil || p.meta.ChunkManager == nil {
+				mlog.Warn(context.TODO(), "snapshot plan storage is unavailable, will retry acceptance", WrapTaskLog(p)...)
+				return
+			}
+			plan, loadErr := loadSnapshotImportPlan(context.TODO(), p.meta.ChunkManager, planPath)
+			if loadErr == nil {
+				loadErr = validateSnapshotImportPlan(plan, p.GetRunID())
+			}
+			if loadErr != nil {
+				if importcommon.IsTerminalImportV3Err(loadErr) {
+					p.Fail(loadErr.Error())
+					return
+				}
+				mlog.Warn(context.TODO(), "accept snapshot preimport v3 plan failed transiently, will retry", WrapTaskLog(p, mlog.Err(loadErr))...)
+				return
+			}
+			if j, ok := job.(*Job); ok {
+				j.setSnapshotPlan(plan)
+			}
+			actions = append(actions, UpdateSnapshotPlanPath(planPath), UpdateState(datapb.ImportTaskStateV2_Completed))
+		} else if resp.GetSnapshotPlanPath() != "" {
+			// Snapshot response arrived after the job was removed.
+			return
+		} else {
+			actions = append(actions, UpdateV3FileStats(resp.GetFileStats()))
+			actions = append(actions, UpdateState(datapb.ImportTaskStateV2_Completed))
+		}
 	}
 	if len(actions) > 0 {
 		err = p.importMeta.UpdateTask(context.TODO(), p.GetTaskID(), actions...)
@@ -294,10 +401,12 @@ func (p *preImportV3Task) GetTR() *timerecord.TimeRecorder {
 func (p *preImportV3Task) Clone() ImportTask {
 	cloned := &preImportV3Task{
 		importMeta: p.importMeta,
+		meta:       p.meta,
 		tr:         p.tr,
 		times:      p.times,
 	}
 	cloned.task.Store(typeutil.Clone(p.task.Load()))
+	cloned.mode.Store(p.mode.Load())
 	return cloned
 }
 

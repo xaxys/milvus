@@ -108,6 +108,7 @@ func allocate(p *planningContext, shardID qviews.ShardID, baseRows map[int64]int
 // shares immutable segment metadata; no native DataView protobuf is needed.
 func (r *allocationResult) materialize(p *planningContext, shardID qviews.ShardID) *qviews.QueryViewAtCoordBuilder {
 	assignments := make(map[int64]map[int64][]int64)
+	rows := make(map[int64]int64, len(r.entries))
 	manifests := make(map[int64]int64, len(r.entries))
 	for _, segment := range r.entries {
 		node := r.assignments[segment.SegmentID]
@@ -116,6 +117,9 @@ func (r *allocationResult) materialize(p *planningContext, shardID qviews.ShardI
 		}
 		assignments[node][segment.PartitionID] = append(assignments[node][segment.PartitionID], segment.SegmentID)
 		manifests[segment.SegmentID] = segment.ManifestVersion
+		if !segment.MissingRowCount {
+			rows[segment.SegmentID] = segment.RowNum
+		}
 	}
 	stats := make(map[int64]int64, len(r.shard.Partitions))
 	for _, partition := range r.shard.Partitions {
@@ -124,8 +128,11 @@ func (r *allocationResult) materialize(p *planningContext, shardID qviews.ShardI
 	dataVersion, _ := p.DataVersionForCollection(r.collectionID)
 	return qviews.NewQueryViewAtCoordBuilderFromMetadata(shardID, qviews.QueryViewBuilderMetadata{
 		CollectionID: r.collectionID, DataVersion: dataVersion,
+		MinimumHandoffDataVersion:   p.MinimumHandoffDataVersionForCollection(r.collectionID),
+		RequiredStreamingVersion:    r.shard.RequiredStreamingVersion,
 		SchemaVersion:               p.SchemaVersion(r.collectionID),
 		TransformStartAfterTimetick: r.shard.TransformStartAfterTimetick(),
+		SegmentRowCounts:            rows,
 		SegmentManifestVersions:     manifests, PartitionStatsVersions: stats,
 	}).SetAssignments(assignments).SetLoadInfoVersion(p.ConfigVersion(r.collectionID)).
 		SetPreparationPriority(p.preparationPriority(shardID))
@@ -151,20 +158,20 @@ func findReplica(cfg *loadmgr.LoadConfig, replicaID int64) *loadmgr.ReplicaAssig
 }
 
 // syntheticDataView constructs the minimal DataViewOfCollection the builder
-// needs from the native shard snapshot. Only DataVersion, CollectionId, and
+// needs from the native shard snapshot. Only collection identity, data version, handoff bound, and
 // the target shard are populated — the builder does not look at other shards.
 // The native structure is decoupled from the viewpb wire format, so the shard
 // is re-materialized as proto here at the builder boundary, retaining the
 // runtime transform frontier and the exact segment materialization metadata.
 func syntheticDataView(
-	cfg *loadmgr.LoadConfig,
-	dv qviews.DataVersion,
+	data *CollectionDataView,
 	shard *ShardDataView,
 ) *viewpb.DataViewOfCollection {
 	return &viewpb.DataViewOfCollection{
-		CollectionId: cfg.CollectionID,
-		DataVersion:  dv.IntoProto(),
-		Shards:       []*viewpb.DataViewOfShard{shardDataViewToProto(shard)},
+		CollectionId:              data.CollectionID,
+		DataVersion:               data.DataVersion.IntoProto(),
+		MinimumHandoffDataVersion: qviews.EffectiveHandoffMinimum(data.DataVersion, data.MinimumHandoffDataVersion).IntoProto(),
+		Shards:                    []*viewpb.DataViewOfShard{shardDataViewToProto(shard)},
 	}
 }
 
@@ -177,6 +184,7 @@ func shardDataViewToProto(shard *ShardDataView) *viewpb.DataViewOfShard {
 	}
 	protoShard := &viewpb.DataViewOfShard{
 		Vchannel:                             shard.VChannel,
+		RequiredStreamingVersion:             shard.RequiredStreamingVersion,
 		GrowingTransformStartAfterTimetick:   shard.GrowingTransformStartAfterTimetick,
 		CompactedTransformStartAfterTimetick: shard.CompactedTransformStartAfterTimetick,
 		Partitions:                           make([]*viewpb.DataViewOfPartition, 0, len(shard.Partitions)),

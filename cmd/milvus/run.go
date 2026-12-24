@@ -20,9 +20,13 @@ import (
 type run struct{}
 
 func (c *run) execute(args []string, flags *flag.FlagSet) {
+	_ = c.executeWithError(args, flags)
+}
+
+func (c *run) executeWithError(args []string, flags *flag.FlagSet) error {
 	if len(args) < 3 {
 		fmt.Fprintln(os.Stderr, getHelp())
-		return
+		return nil
 	}
 	flags.Usage = func() {
 		fmt.Fprintln(os.Stderr, getHelp())
@@ -45,12 +49,13 @@ func (c *run) execute(args []string, flags *flag.FlagSet) {
 	c.printBanner(flags.Output())
 	c.injectVariablesToEnv()
 	c.printHardwareInfo(flags.Output())
+	startServerCoverage()
 	lock, err := createPidFile(flags.Output(), filename, runtimeDir)
 	if err != nil {
 		panic(err)
 	}
 	defer removePidFile(lock)
-	roles.Run()
+	return roles.Run()
 }
 
 func (c *run) printBanner(w io.Writer) {

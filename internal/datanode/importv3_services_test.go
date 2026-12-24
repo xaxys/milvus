@@ -24,15 +24,19 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datanode/importv3"
 	"github.com/milvus-io/milvus/internal/datanode/index"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -190,6 +194,38 @@ func TestSubmitImportTaskV3ValidatesRequest(t *testing.T) {
 	status, err := node.submitImportTaskV3(ctx, validImportV3Request(), taskcommon.Resource{CPU: 1, Memory: 1})
 	require.NoError(t, err)
 	require.True(t, merr.Ok(status))
+}
+
+func TestSubmitImportTaskV3RegistersTargetOnly(t *testing.T) {
+	node, _ := newImportV3ServicesNode(t, false)
+	ctx := context.Background()
+	cipher := &importContextReceiver{}
+	patch := mockey.Mock(hookutil.GetCipher).Return(cipher).Build()
+	defer patch.UnPatch()
+
+	req := validImportV3Request()
+	req.Plan.CollectionId = 23
+	req.Plan.CollectionSchema.Properties = []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "17"}}
+	// Extra source keyset entry must be rejected because ImportTaskV3 only expects target.
+	req.PluginContext = []*commonpb.KeyValuePair{
+		{Key: hookutil.CipherConfigUnsafeEZK, Value: "17:c291cmNl"},
+		{Key: hookutil.CipherConfigUnsafeEZK, Value: "17:dGFyZ2V0"},
+	}
+	status, err := node.submitImportTaskV3(ctx, req, taskcommon.Resource{CPU: 1, Memory: 1})
+	require.NoError(t, err)
+	require.False(t, merr.Ok(status))
+	require.Contains(t, status.GetReason(), "unexpected cipher.ezk entries")
+	require.Empty(t, cipher.calls)
+
+	req.PluginContext = []*commonpb.KeyValuePair{
+		{Key: hookutil.CipherConfigUnsafeEZK, Value: "17:dGFyZ2V0"},
+	}
+	status, err = node.submitImportTaskV3(ctx, req, taskcommon.Resource{CPU: 1, Memory: 1})
+	require.NoError(t, err)
+	require.True(t, merr.Ok(status), status.GetReason())
+	require.Equal(t, []map[string]string{
+		{hookutil.CipherConfigCreateEZ: "17", hookutil.CipherConfigUnsafeEZK: "dGFyZ2V0"},
+	}, cipher.calls)
 }
 
 // TestSubmitImportV3WorkerTaskNotReady pins the not-initialized guard of the
@@ -352,4 +388,24 @@ func TestCreateTaskNormalizesLegacyV3PriceAtIngress(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestQueryPreImportV3SnapshotPlanPath(t *testing.T) {
+	node, scheduler := newImportV3ServicesNode(t, true)
+	node.lifetime = lifetime.NewLifetime(commonpb.StateCode_Healthy)
+	require.NoError(t, scheduler.Submit(&importV3FakeTask{
+		taskID: 77,
+		runID:  2,
+		slot:   1,
+		kind:   "preimport",
+		result: &importv3.SnapshotPreImportResult{PlanPath: "import_v3/10/preimport/77/2.pb"},
+	}))
+	waitImportV3State(t, scheduler, 77, 2, datapb.ImportTaskStateV2_Completed)
+
+	resp, err := node.QueryPreImportV3(context.Background(), &datapb.QueryPreImportV3Request{JobId: 10, TaskId: 77})
+	require.NoError(t, err)
+	require.True(t, merr.Ok(resp.GetStatus()))
+	require.Equal(t, datapb.ImportTaskStateV2_Completed, resp.GetState())
+	require.Equal(t, "import_v3/10/preimport/77/2.pb", resp.GetSnapshotPlanPath())
+	require.Empty(t, resp.GetFileStats())
 }

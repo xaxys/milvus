@@ -42,6 +42,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/tikv"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -186,6 +187,40 @@ func TestCatalogListCollectionsForRecoveryReturnsLegacyMigrationError(t *testing
 	assert.Nil(t, got)
 }
 
+func TestCatalogListCollectionsForRecoveryReportsCollectionIDsBeforeChildScans(t *testing.T) {
+	records := map[string][]byte{
+		CollectionMetaPrefix + "/50": marshalRecoveryProto(t, &pb.CollectionInfo{
+			ID: 50, DbId: util.DefaultDBID, Schema: &schemapb.CollectionSchema{Name: "legacy"}, State: pb.CollectionState_CollectionCreated,
+		}),
+		CollectionInfoMetaPrefix + "/1/100": marshalRecoveryProto(t, &pb.CollectionInfo{
+			ID: 100, DbId: 1, Schema: &schemapb.CollectionSchema{Name: "c100"}, State: pb.CollectionState_CollectionCreated,
+		}),
+		CollectionInfoMetaPrefix + "/1/200": marshalRecoveryProto(t, &pb.CollectionInfo{
+			ID: 200, DbId: 1, Schema: &schemapb.CollectionSchema{Name: "c200"}, State: pb.CollectionState_CollectionCreated,
+		}),
+		CollectionInfoMetaPrefix + "/1/999": []byte(tombstone()),
+		FieldMetaPrefix + "/100/11":         marshalRecoveryProto(t, &schemapb.FieldSchema{FieldID: 11, Name: "f100"}),
+	}
+	recorder := &recoveryWalkRecorder{calls: make(map[string]int)}
+	metaKV := newRecoveryMetaKV(t, records, recorder)
+	var reported [][]int64
+	childScansAtReport := -1
+	catalog := NewCatalog(metaKV, WithRecoveredCollectionIDs(func(collectionIDs []int64) {
+		reported = append(reported, collectionIDs)
+		recorder.mu.Lock()
+		childScansAtReport = recorder.calls[FieldMetaPrefix+"/"] + recorder.calls[PartitionMetaPrefix+"/"]
+		recorder.mu.Unlock()
+	})).(*Catalog)
+
+	collectionsByDB, err := catalog.ListCollectionsForRecovery(context.Background(), []int64{util.NonDBID, 1}, 0)
+	require.NoError(t, err)
+	require.Len(t, collectionsByDB[1], 2)
+	require.Len(t, reported, 1)
+	assert.ElementsMatch(t, []int64{50, 100, 200}, reported[0])
+	assert.Zero(t, childScansAtReport)
+	assert.Positive(t, recorder.calls[FieldMetaPrefix+"/"])
+}
+
 func TestCatalogListCollectionsForRecoveryRequiresPrefixWalker(t *testing.T) {
 	catalog := NewCatalog(mocks.NewTxnKV(t)).(*Catalog)
 
@@ -317,6 +352,17 @@ func (c *countingMetaKV) LoadWithPrefix(ctx context.Context, key string) ([]stri
 func (c *countingMetaKV) WalkWithPrefix(ctx context.Context, prefix string, paginationSize int, fn func([]byte, []byte) error) error {
 	c.walkWithPrefix.Add(1)
 	return c.MetaKv.WalkWithPrefix(ctx, prefix, paginationSize, fn)
+}
+
+type countingRangeMetaKV struct {
+	*countingMetaKV
+	walker     kv.RangeWalker
+	rangeWalks atomic.Int64
+}
+
+func (c *countingRangeMetaKV) WalkWithPrefixInRanges(ctx context.Context, prefix string, bounds []string, size int, fn func(int, []byte, []byte) error) error {
+	c.rangeWalks.Add(1)
+	return c.walker.WalkWithPrefixInRanges(ctx, prefix, bounds, size, fn)
 }
 
 func newTiKVRecoveryStore(t *testing.T) kv.MetaKv {
@@ -508,7 +554,13 @@ func TestCatalogListCollectionsForRecoveryMatchesPerDatabaseReads(t *testing.T) 
 				expected[dbID] = collections
 			}
 
-			batchCatalog := NewCatalog(batchStore).(*Catalog)
+			var ranged *countingRangeMetaKV
+			var batchKV kv.MetaKv = batchStore
+			if name == "etcd" {
+				ranged = &countingRangeMetaKV{countingMetaKV: batchStore, walker: batchStore.MetaKv.(kv.RangeWalker)}
+				batchKV = ranged
+			}
+			batchCatalog := NewCatalog(batchKV).(*Catalog)
 			actual, err := batchCatalog.ListCollectionsForRecovery(ctx, dbIDs, typeutil.MaxTimestamp)
 			require.NoError(t, err)
 
@@ -543,7 +595,69 @@ func TestCatalogListCollectionsForRecoveryMatchesPerDatabaseReads(t *testing.T) 
 
 			// One scan per prefix, and no per-database or per-collection reads.
 			assert.Zero(t, batchStore.loadWithPrefix.Load())
-			assert.EqualValues(t, 6, batchStore.walkWithPrefix.Load())
+			if ranged != nil {
+				assert.EqualValues(t, 4, ranged.rangeWalks.Load())
+				assert.EqualValues(t, 2, batchStore.walkWithPrefix.Load())
+			} else {
+				assert.EqualValues(t, 6, batchStore.walkWithPrefix.Load())
+			}
 		})
 	}
+}
+
+func TestListCollectionsForRecoveryRejectsLegacyNamespaceCollections(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+
+	marshalColl := func(dbID, collID int64, name string, state pb.CollectionState, enableNamespace bool) []byte {
+		data, err := proto.Marshal(&pb.CollectionInfo{
+			ID:    collID,
+			DbId:  dbID,
+			State: state,
+			Schema: &schemapb.CollectionSchema{
+				Name:            name,
+				EnableNamespace: enableNamespace,
+			},
+		})
+		require.NoError(t, err)
+		return data
+	}
+
+	t.Run("rejects active legacy namespace collections with unrecoverable summary error", func(t *testing.T) {
+		records := map[string][]byte{
+			fmt.Sprintf("%s/%d/%d", CollectionInfoMetaPrefix, util.DefaultDBID, 200): marshalColl(util.DefaultDBID, 200, "ns_coll_b", pb.CollectionState_CollectionCreated, true),
+			fmt.Sprintf("%s/%d/%d", CollectionInfoMetaPrefix, 2, 100):                marshalColl(2, 100, "ns_coll_a", pb.CollectionState_CollectionCreated, true),
+			fmt.Sprintf("%s/%d/%d", CollectionInfoMetaPrefix, util.DefaultDBID, 300): marshalColl(util.DefaultDBID, 300, "normal_coll", pb.CollectionState_CollectionCreated, false),
+			fmt.Sprintf("%s/%d/%d", CollectionInfoMetaPrefix, util.DefaultDBID, 400): marshalColl(util.DefaultDBID, 400, "dropped_ns", pb.CollectionState_CollectionDropped, true),
+			fmt.Sprintf("%s/%d/%d", CollectionInfoMetaPrefix, util.DefaultDBID, 500): marshalColl(util.DefaultDBID, 500, "dropping_ns", pb.CollectionState_CollectionDropping, true),
+		}
+		recorder := &recoveryWalkRecorder{calls: make(map[string]int)}
+		metaKV := newRecoveryMetaKV(t, records, recorder, false)
+		catalog := NewCatalog(metaKV).(*Catalog)
+
+		_, err := catalog.ListCollectionsForRecovery(ctx, []int64{util.NonDBID, util.DefaultDBID, 2}, typeutil.MaxTimestamp)
+		require.Error(t, err)
+		assert.False(t, retry.IsRecoverable(err))
+		assert.ErrorIs(t, err, merr.ErrServiceInternal)
+		assert.ErrorContains(t, err, "db=2/ns_coll_a(id=100), db=1/ns_coll_b(id=200)")
+		assert.ErrorContains(t, err, "downgrade to the previous Milvus version")
+		assert.NotContains(t, err.Error(), "dropped_ns")
+		assert.NotContains(t, err.Error(), "dropping_ns")
+		assert.NotContains(t, err.Error(), "normal_coll")
+	})
+
+	t.Run("ignores dropped and dropping legacy namespace collections", func(t *testing.T) {
+		records := map[string][]byte{
+			fmt.Sprintf("%s/%d/%d", CollectionInfoMetaPrefix, util.DefaultDBID, 400): marshalColl(util.DefaultDBID, 400, "dropped_ns", pb.CollectionState_CollectionDropped, true),
+			fmt.Sprintf("%s/%d/%d", CollectionInfoMetaPrefix, util.DefaultDBID, 500): marshalColl(util.DefaultDBID, 500, "dropping_ns", pb.CollectionState_CollectionDropping, true),
+			fmt.Sprintf("%s/%d/%d", CollectionInfoMetaPrefix, util.DefaultDBID, 600): marshalColl(util.DefaultDBID, 600, "normal_coll", pb.CollectionState_CollectionCreated, false),
+		}
+		recorder := &recoveryWalkRecorder{calls: make(map[string]int)}
+		metaKV := newRecoveryMetaKV(t, records, recorder, false)
+		catalog := NewCatalog(metaKV).(*Catalog)
+
+		colls, err := catalog.ListCollectionsForRecovery(ctx, []int64{util.DefaultDBID}, typeutil.MaxTimestamp)
+		require.NoError(t, err)
+		assert.Len(t, colls[util.DefaultDBID], 3)
+	})
 }

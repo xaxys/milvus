@@ -22,14 +22,17 @@ import (
 	"path"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -420,12 +423,23 @@ func TestParseForeignURIRejectsInvalidInputs(t *testing.T) {
 			name: "fragment",
 			uri:  "s3://bucket/root/object#credential",
 		},
+		{
+			name: "malformed uri with embedded credentials",
+			uri:  "s3://user:supersecret@host/%zz",
+		},
+		{
+			name: "malformed port with secret",
+			uri:  "s3://host:supersecret/bucket/object",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			_, _, _, err := ParseForeignURI(tt.uri)
 			require.Error(t, err)
+			assert.NotContains(t, err.Error(), "supersecret")
+			assert.NotContains(t, err.Error(), "user:pass")
+			assert.NotContains(t, err.Error(), "user:supersecret")
 		})
 	}
 }
@@ -856,4 +870,60 @@ func TestApplySnapshotExternalSpecAzureSourceSAS(t *testing.T) {
 		assert.Equal(t, "backup-account", cfg.AccessKeyID)
 		assert.Equal(t, "sv=2024-08-04&sig=abc", cfg.AzureSourceSAS)
 	})
+}
+
+func TestSnapshotSegmentVisitorRejectsTopLevelPathOutsideBundle(t *testing.T) {
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	metadata := &datapb.SnapshotMetadata{
+		FormatVersion:         int32(SnapshotFormatVersion),
+		SnapshotInfo:          &datapb.SnapshotInfo{Id: 1, CollectionId: 100, S3Location: "bundle/snapshots/100/metadata/1.json"},
+		Collection:            &datapb.CollectionDescription{},
+		Layout:                datapb.SnapshotLayout_SnapshotLayoutSelfContained,
+		ManifestList:          []string{"bundle/snapshots/100/manifests/1/1.avro"},
+		Storagev2ManifestList: []*datapb.StorageV2SegmentManifest{{SegmentId: 1, Manifest: "outside/native"}},
+	}
+	data, err := protojson.Marshal(metadata)
+	require.NoError(t, err)
+	defer mockey.Mock((*storage.LocalChunkManager).Read).Return(data, nil).Build().UnPatch()
+	_, err = NewSnapshotReader(cm).ReadSnapshot(context.Background(), metadata.SnapshotInfo.S3Location, false)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.ErrorContains(t, err, "outside snapshot data root")
+}
+
+func TestSnapshotExportMaxRequestBytesContract(t *testing.T) {
+	require.Equal(t, 1024*1024, SnapshotExportMaxRequestBytes)
+}
+
+func TestSnapshotExportInlineRange(t *testing.T) {
+	first := &datapb.StorageV2SegmentManifest{SegmentId: 3, Manifest: "c", SegmentMeta: &datapb.SnapshotSegmentMeta{}}
+	second := &datapb.StorageV2SegmentManifest{SegmentId: 4, Manifest: "d", SegmentMeta: &datapb.SnapshotSegmentMeta{}}
+	legacy := &datapb.StorageV2SegmentManifest{SegmentId: 2, Manifest: "b"}
+	snapshot := &SnapshotData{ManifestPaths: []string{"1.avro", "2.avro"}, StorageManifests: []*datapb.StorageV2SegmentManifest{first, legacy, second}}
+	require.EqualValues(t, 4, ExportSegmentCount(snapshot))
+	paths, mappings := snapshotformat.SliceSnapshotExportRange(snapshot.ManifestPaths, snapshot.StorageManifests, 1, 3)
+	require.Equal(t, []string{"2.avro"}, paths)
+	require.ElementsMatch(t, []*datapb.StorageV2SegmentManifest{legacy, first}, mappings)
+}
+
+func TestSnapshotExportInlineRejectsEmptyResult(t *testing.T) {
+	req := &datapb.SnapshotExportCopyRequest{TaskId: 17, SegmentEnd: 1}
+	result := &datapb.SnapshotExportCopyResponse{TaskId: 17, State: datapb.ImportTaskStateV2_Completed}
+	require.ErrorIs(t, ValidateSnapshotExportResult(req, result), merr.ErrDataIntegrity)
+	result.TotalFiles, result.CopiedFiles = 1, 1
+	require.NoError(t, ValidateSnapshotExportResult(req, result))
+}
+
+func TestSnapshotRebaseManifestPathKeepsFingerprintCompatibility(t *testing.T) {
+	source := packed.CommittedManifestPath("source/files/segment", 3, 117, "remote")
+	relocated := &datapb.SnapshotMetadata{
+		Storagev2ManifestList: []*datapb.StorageV2SegmentManifest{{SegmentId: 1, Manifest: source}},
+	}
+	require.NoError(t, RebaseSelfContainedSnapshotMetadata(relocated, "source", "dest"))
+	require.Equal(t, packed.MarshalManifestPath("dest/files/segment", 3), relocated.GetStoragev2ManifestList()[0].GetManifest())
+
+	sameRoot := &datapb.SnapshotMetadata{
+		Storagev2ManifestList: []*datapb.StorageV2SegmentManifest{{SegmentId: 1, Manifest: source}},
+	}
+	require.NoError(t, RebaseSelfContainedSnapshotMetadata(sameRoot, "source", "source"))
+	require.Equal(t, source, sameRoot.GetStoragev2ManifestList()[0].GetManifest())
 }

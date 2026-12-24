@@ -227,45 +227,39 @@ func (s *ImportServicesSuite) TestImportV2_AllocatorNilReturnsError() {
 	s.Contains(resp.GetStatus().GetReason(), "allocator not initialized")
 }
 
-func (s *ImportServicesSuite) TestImportV2_RejectsNativeListArrayBeforeAllocation() {
+// TestImportV2_AcceptsNativeListArray pins that no import kind rejects a
+// target with element-nullable struct sub-fields before allocation: file
+// imports read them and binlog imports (backup restore and snapshot-source)
+// fill absent ones from a stored sibling.
+func (s *ImportServicesSuite) TestImportV2_AcceptsNativeListArray() {
 	paramtable.Init()
 	for _, tc := range []struct {
 		name    string
 		options []*commonpb.KeyValuePair
-		// kind is the import kind named in the rejection of a native-list
-		// target; empty means the import reads native-list sub-fields.
-		kind string
 	}{
-		{"file", nil, ""},
-		{"backup", []*commonpb.KeyValuePair{{Key: "backup", Value: "true"}}, "binlog import (backup restore)"},
-		{"snapshot", []*commonpb.KeyValuePair{{Key: "backup", Value: "true"}, {Key: "source_type", Value: "snapshot"}}, "snapshot-source import"},
+		{"file", nil},
+		{"backup", []*commonpb.KeyValuePair{{Key: "backup", Value: "true"}}},
+		{"snapshot", []*commonpb.KeyValuePair{{Key: "backup", Value: "true"}, {Key: "source_type", Value: "snapshot"}}},
 	} {
-		for _, elementNullable := range []bool{false, true} {
-			s.Run(fmt.Sprintf("%s/element_nullable=%t", tc.name, elementNullable), func() {
-				server := &Server{}
-				server.stateCode.Store(commonpb.StateCode_Healthy)
-				options := append([]*commonpb.KeyValuePair{{Key: "timeout", Value: "300s"}}, tc.options...)
-				resp, err := server.ImportV2(context.Background(), &internalpb.ImportRequestInternal{
-					Schema: &schemapb.CollectionSchema{
-						Fields: []*schemapb.FieldSchema{{Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
-						StructArrayFields: []*schemapb.StructArrayFieldSchema{{Name: "s", Fields: []*schemapb.FieldSchema{{
-							Name: "arr", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
-							ElementNullable: elementNullable,
-						}}}},
-					},
-					Options: options,
-				})
-				s.Require().NoError(err)
-				if !elementNullable || tc.kind == "" {
-					s.ErrorIs(merr.Error(resp.GetStatus()), merr.ErrServiceUnavailable)
-					s.Contains(resp.GetStatus().GetReason(), "allocator not initialized")
-					return
-				}
-				s.ErrorIs(merr.Error(resp.GetStatus()), merr.ErrParameterInvalid)
-				s.Contains(resp.GetStatus().GetReason(),
-					tc.kind+" into a collection with element-nullable or nested Array field s.arr is not supported")
+		s.Run(tc.name, func() {
+			server := &Server{}
+			server.stateCode.Store(commonpb.StateCode_Healthy)
+			options := append([]*commonpb.KeyValuePair{{Key: "timeout", Value: "300s"}}, tc.options...)
+			resp, err := server.ImportV2(context.Background(), &internalpb.ImportRequestInternal{
+				Schema: &schemapb.CollectionSchema{
+					Fields: []*schemapb.FieldSchema{{Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
+					StructArrayFields: []*schemapb.StructArrayFieldSchema{{Name: "s", Fields: []*schemapb.FieldSchema{{
+						Name: "arr", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
+						ElementNullable: true,
+					}}}},
+				},
+				Options: options,
 			})
-		}
+			s.Require().NoError(err)
+			// The request passes schema admission and stops at the missing allocator.
+			s.ErrorIs(merr.Error(resp.GetStatus()), merr.ErrServiceUnavailable)
+			s.Contains(resp.GetStatus().GetReason(), "allocator not initialized")
+		})
 	}
 }
 
@@ -730,7 +724,7 @@ func (s *ImportServicesSuite) TestCreateImportJobFromAck() {
 	paramtable.Init()
 	type ackAllocator struct{ allocator.Allocator }
 	type ackHandler struct{ meta.Handler }
-	type ackCatalog struct{ metastore.DataCoordCatalog }
+	type ackCatalog struct{ metastore.GenericCatalog }
 
 	for _, tc := range []struct {
 		name    string
@@ -753,8 +747,6 @@ func (s *ImportServicesSuite) TestCreateImportJobFromAck() {
 		{"unsupported_version", nil},
 		{"unsupported_version_no_job_id", merr.ErrDataIntegrity},
 		{"native_list_array", nil},
-		{"native_list_array_backup", nil},
-		{"native_list_array_snapshot", nil},
 		{"external_valid", nil},
 	} {
 		s.Run(tc.name, func() {
@@ -801,22 +793,13 @@ func (s *ImportServicesSuite) TestCreateImportJobFromAck() {
 				body.Version = 99
 			case "unsupported_version_no_job_id":
 				body.Version, body.JobID = 99, 0
-			case "native_list_array", "native_list_array_backup", "native_list_array_snapshot":
+			case "native_list_array":
 				body.Schema.StructArrayFields = []*schemapb.StructArrayFieldSchema{{
 					Name: "s", Fields: []*schemapb.FieldSchema{{
 						Name: "arr", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
 						ElementNullable: true,
 					}},
 				}}
-				switch tc.name {
-				case "native_list_array_backup":
-					// The job fails before binlog listing: server.meta is nil here.
-					body.Options["backup"] = "true"
-				case "native_list_array_snapshot":
-					body.Options["backup"] = "true"
-					body.Options["source_type"] = "snapshot"
-					body.Files[0].Paths = []string{"s3://source/root/snapshots/1/metadata/2.json"}
-				}
 			}
 			params := paramtable.Get()
 			s.Require().NoError(params.Save(params.DataCoordCfg.EnableL0Import.Key, fmt.Sprint(tc.name == "l0_enabled")))
@@ -833,7 +816,8 @@ func (s *ImportServicesSuite) TestCreateImportJobFromAck() {
 			}).Build()
 			defer get.UnPatch()
 			var saved *datapb.ImportJob
-			save := mockey.Mock((*ackCatalog).SaveImportJob).To(func(_ *ackCatalog, _ context.Context, job *datapb.ImportJob) error {
+			save := mockey.Mock((*ackCatalog).Update).To(func(_ *ackCatalog, _ context.Context, actions ...metastore.UpdateAction) error {
+				job := actions[0].Entry.(*datapb.ImportJob)
 				if saveErr == nil {
 					saved = job
 				}
@@ -842,7 +826,7 @@ func (s *ImportServicesSuite) TestCreateImportJobFromAck() {
 			defer save.UnPatch()
 			server := &Server{
 				allocator: &ackAllocator{}, handler: &ackHandler{},
-				importMeta: &bulkimport.Meta{Jobs: make(map[int64]bulkimport.ImportJob), Catalog: &ackCatalog{}},
+				importMeta: bulkimport.NewMetaForTest(&ackCatalog{}),
 			}
 			server.stateCode.Store(commonpb.StateCode_Healthy)
 			server.ddl = newDDLCallbacks(server)
@@ -921,17 +905,6 @@ func (s *ImportServicesSuite) TestCreateImportJobFromAck() {
 			case "l0_disabled":
 				s.Equal(internalpb.ImportJobState_Failed, saved.State)
 				s.Contains(saved.Reason, "l0 import is disabled")
-				s.NotEqual(uint64(math.MaxUint64), saved.CleanupTs)
-			case "native_list_array_backup", "native_list_array_snapshot":
-				// Only binlog-sourced imports reject a native-list target; the
-				// rejection is persisted as a terminal job because ACK callbacks
-				// retry forever.
-				kind := "binlog import (backup restore)"
-				if tc.name == "native_list_array_snapshot" {
-					kind = "snapshot-source import"
-				}
-				s.Equal(internalpb.ImportJobState_Failed, saved.State)
-				s.Contains(saved.Reason, kind+" into a collection with element-nullable or nested Array field s.arr is not supported")
 				s.NotEqual(uint64(math.MaxUint64), saved.CleanupTs)
 			default:
 				s.Equal(internalpb.ImportJobState_Pending, saved.State)
@@ -1031,7 +1004,7 @@ func (s *ImportServicesSuite) TestImportV2_MessageVersionIsAuthoritative() {
 	server.stateCode.Store(commonpb.StateCode_Healthy)
 	server.ddl = newDDLCallbacks(server)
 	mockAllocator := allocator.NewMockAllocator(s.T())
-	mockAllocator.EXPECT().AllocN(mock.Anything).Return(int64(1000), int64(1001), nil).Times(5)
+	mockAllocator.EXPECT().AllocN(mock.Anything).Return(int64(1000), int64(1001), nil).Times(7)
 	server.allocator = mockAllocator
 
 	newReq := func(version internalpb.ImportVersion) *internalpb.ImportRequestInternal {
@@ -1049,6 +1022,7 @@ func (s *ImportServicesSuite) TestImportV2_MessageVersionIsAuthoritative() {
 
 	params := paramtable.Get()
 	defer params.Reset(params.DataCoordCfg.EnableImportV3.Key)
+	defer params.Reset(params.DataCoordCfg.EnableSnapshotImportV3.Key)
 
 	// Gate off: an unversioned request is normalized to V2, but an explicitly
 	// forwarded V3 message is honored anyway -- the message version is
@@ -1073,18 +1047,36 @@ func (s *ImportServicesSuite) TestImportV2_MessageVersionIsAuthoritative() {
 	s.Equal(int32(0), resp.GetStatus().GetCode())
 	s.Equal(internalpb.ImportVersion_ImportVersionV3, capturedVersion)
 
-	// A snapshot-sourced request stays on V2 even with the gate on: the V3
-	// pipeline has no snapshot source support, so routing one there would import
-	// the snapshot's rows without folding its L0 deletes.
+	// A snapshot-sourced request stays on V2 until EnableSnapshotImportV3 is
+	// also enabled so rolling upgrades from clusters with EnableImportV3=true
+	// do not dispatch snapshot V3 tasks to older DataNodes.
 	snapshotReq := newReq(internalpb.ImportVersion_ImportVersionUnspecified)
 	snapshotReq.Options = append(snapshotReq.Options,
 		&commonpb.KeyValuePair{Key: importutilv2.BackupFlag, Value: "true"},
 		&commonpb.KeyValuePair{Key: importutilv2.SourceType, Value: importutilv2.SourceTypeSnapshot})
+	params.Save(params.DataCoordCfg.EnableSnapshotImportV3.Key, "false")
 	resp, err = server.ImportV2(ctx, snapshotReq)
 	s.NoError(err)
 	s.Equal(int32(0), resp.GetStatus().GetCode())
 	s.Equal(internalpb.ImportVersion_ImportVersionV2, capturedVersion,
-		"snapshot import must never be routed to Import V3")
+		"snapshot import must stay on V2 when EnableSnapshotImportV3 is off")
+
+	// With both EnableImportV3 and EnableSnapshotImportV3 on, unversioned
+	// snapshot imports route to V3.
+	params.Save(params.DataCoordCfg.EnableSnapshotImportV3.Key, "true")
+	resp, err = server.ImportV2(ctx, snapshotReq)
+	s.NoError(err)
+	s.Equal(int32(0), resp.GetStatus().GetCode())
+	s.Equal(internalpb.ImportVersion_ImportVersionV3, capturedVersion,
+		"snapshot import must route to V3 when both gates are on")
+
+	// With EnableImportV3 off, EnableSnapshotImportV3 alone does not enable V3.
+	params.Save(params.DataCoordCfg.EnableImportV3.Key, "false")
+	resp, err = server.ImportV2(ctx, snapshotReq)
+	s.NoError(err)
+	s.Equal(int32(0), resp.GetStatus().GetCode())
+	s.Equal(internalpb.ImportVersion_ImportVersionV2, capturedVersion)
+	params.Save(params.DataCoordCfg.EnableImportV3.Key, "true")
 
 	resp, err = server.ImportV2(ctx, newReq(internalpb.ImportVersion_ImportVersionV2))
 	s.NoError(err)

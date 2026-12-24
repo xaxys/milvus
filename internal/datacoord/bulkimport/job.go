@@ -18,9 +18,9 @@ package bulkimport
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
-	"github.com/samber/lo"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -28,45 +28,100 @@ import (
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-type ImportJobFilter func(job ImportJob) bool
+type jobQuery struct {
+	versions      map[internalpb.ImportVersion]struct{}  // nil means any version
+	includeStates map[internalpb.ImportJobState]struct{} // nil means any state
+	excludeStates map[internalpb.ImportJobState]struct{}
+	predicates    []func(ImportJob) bool
+}
+
+func buildJobQuery(filters []ImportJobFilter) jobQuery {
+	var q jobQuery
+	for _, f := range filters {
+		if f != nil {
+			f(&q)
+		}
+	}
+	return q
+}
+
+func (q *jobQuery) matchKey(version internalpb.ImportVersion, state internalpb.ImportJobState) bool {
+	if q.versions != nil {
+		if _, ok := q.versions[version]; !ok {
+			return false
+		}
+	}
+	if q.includeStates != nil {
+		if _, ok := q.includeStates[state]; !ok {
+			return false
+		}
+	}
+	if _, excluded := q.excludeStates[state]; excluded {
+		return false
+	}
+	return true
+}
+
+func (q *jobQuery) matchPredicates(job ImportJob) bool {
+	for _, p := range q.predicates {
+		if !p(job) {
+			return false
+		}
+	}
+	return true
+}
+
+func intersectSet[T comparable](cur map[T]struct{}, values []T) map[T]struct{} {
+	next := make(map[T]struct{}, len(values))
+	for _, v := range values {
+		if cur == nil {
+			next[v] = struct{}{}
+		} else if _, ok := cur[v]; ok {
+			next[v] = struct{}{}
+		}
+	}
+	return next
+}
+
+type ImportJobFilter func(*jobQuery)
 
 func WithCollectionID(collectionID int64) ImportJobFilter {
-	return func(job ImportJob) bool {
-		return job.GetCollectionID() == collectionID
+	return func(q *jobQuery) {
+		q.predicates = append(q.predicates, func(job ImportJob) bool {
+			return job.GetCollectionID() == collectionID
+		})
 	}
 }
 
 func WithJobStates(states ...internalpb.ImportJobState) ImportJobFilter {
-	return func(job ImportJob) bool {
-		for _, state := range states {
-			if job.GetState() == state {
-				return true
-			}
-		}
-		return false
+	return func(q *jobQuery) {
+		q.includeStates = intersectSet(q.includeStates, states)
 	}
 }
 
 func WithJobVersions(versions ...internalpb.ImportVersion) ImportJobFilter {
-	return func(job ImportJob) bool {
-		return lo.Contains(versions, job.GetVersion())
+	return func(q *jobQuery) {
+		q.versions = intersectSet(q.versions, versions)
 	}
 }
 
 func WithoutJobStates(states ...internalpb.ImportJobState) ImportJobFilter {
-	return func(job ImportJob) bool {
-		for _, state := range states {
-			if job.GetState() == state {
-				return false
-			}
+	return func(q *jobQuery) {
+		if len(states) == 0 {
+			return
 		}
-		return true
+		if q.excludeStates == nil {
+			q.excludeStates = make(map[internalpb.ImportJobState]struct{}, len(states))
+		}
+		for _, state := range states {
+			q.excludeStates[state] = struct{}{}
+		}
 	}
 }
 
@@ -96,18 +151,22 @@ func UpdateJobState(state internalpb.ImportJobState) UpdateJobAction {
 				mlog.String("from", job.GetState().String()), mlog.String("to", state.String()))
 			return
 		}
-		job.(*Job).State = state
+		j := job.(*Job)
+		j.State = state
+		if state == internalpb.ImportJobState_Failed {
+			j.LogicalWriteBytes = 0
+		}
 		if state == internalpb.ImportJobState_Completed || state == internalpb.ImportJobState_Failed {
 			// Remove secret credentials while keeping structural storage.* keys so
 			// terminal external-storage jobs retain their external-source identity.
-			job.(*Job).Options = importutilv2.RemoveSourceStorageCredentials(job.GetOptions())
+			j.Options = importutilv2.RemoveSourceStorageCredentials(job.GetOptions())
 			// releases requested disk resource
-			job.(*Job).RequestedDiskSize = 0
+			j.RequestedDiskSize = 0
 			// set cleanup ts
 			dur := Params.DataCoordCfg.ImportTaskRetention.GetAsDuration(time.Second)
 			cleanupTime := time.Now().Add(dur)
 			cleanupTs := tsoutil.ComposeTSByTime(cleanupTime)
-			job.(*Job).CleanupTs = cleanupTs
+			j.CleanupTs = cleanupTs
 			mlog.Info(context.TODO(), "set import job cleanup ts", mlog.FieldJobID(job.GetJobID()),
 				mlog.Time("cleanupTime", cleanupTime), mlog.Uint64("cleanupTs", cleanupTs))
 		}
@@ -172,13 +231,15 @@ type ImportJob interface {
 	GetRequestedDiskSize() int64
 	GetCreateTime() string
 	GetCompleteTime() string
+	GetLogicalWriteBytes() int64
 	GetFiles() []*internalpb.ImportFile
 	GetSnapshotL0Sources() []*internalpb.SnapshotImportL0Source
 	GetOptions() []*commonpb.KeyValuePair
 	GetAutoCommit() bool
 	GetCommitByCoordinator() bool
 	GetCommitBroadcastStarted() bool
-	GetTR() *timerecord.TimeRecorder
+	StageElapsed() time.Duration
+	TotalElapsed() time.Duration
 	GetObjCleaned() bool
 	GetDataTs() uint64
 	GetVersion() internalpb.ImportVersion
@@ -188,7 +249,10 @@ type ImportJob interface {
 type Job struct {
 	*datapb.ImportJob
 
-	Tr *timerecord.TimeRecorder
+	// Immutable timestamps stamped on job creation/restore and advanced on a
+	// fresh clone when a persisted state transition commits in ImportMeta.
+	createdAt time.Time
+	updatedAt time.Time
 
 	// objCleaned records that this checker already removed the job's temporary
 	// import_v3 object prefix.
@@ -200,10 +264,40 @@ type Job struct {
 	// GC-owned field. Losing the flag in a clone only costs one repeated,
 	// idempotent delete. The GC goroutine is its only reader and writer.
 	objCleaned bool
+
+	// snapshotPlan caches the immutable SnapshotImportPlan loaded from object
+	// storage so ReshardTask dispatches avoid repeated object-store reads. The
+	// atomic holder is shared across Clone() so updates survive metadata clones,
+	// and cleared when terminal GC cleans the job's temporary objects.
+	snapshotPlan *atomic.Pointer[importv3pb.SnapshotImportPlan]
 }
 
-func (j *Job) GetTR() *timerecord.TimeRecorder {
-	return j.Tr
+// NewJob wraps a persisted or newly created ImportJob proto with initialized
+// immutable stage and total timing anchors.
+func NewJob(pb *datapb.ImportJob) *Job {
+	now := time.Now()
+	return &Job{
+		ImportJob:    pb,
+		createdAt:    now,
+		updatedAt:    now,
+		snapshotPlan: &atomic.Pointer[importv3pb.SnapshotImportPlan]{},
+	}
+}
+
+// StageElapsed returns the duration since the job entered its current state.
+func (j *Job) StageElapsed() time.Duration {
+	if j.updatedAt.IsZero() {
+		return 0
+	}
+	return time.Since(j.updatedAt)
+}
+
+// TotalElapsed returns the duration since the job was created or restored.
+func (j *Job) TotalElapsed() time.Duration {
+	if j.createdAt.IsZero() {
+		return 0
+	}
+	return time.Since(j.createdAt)
 }
 
 // GetObjCleaned reports whether this process already removed the job's
@@ -221,9 +315,32 @@ func (j *Job) markObjCleaned() {
 	j.objCleaned = true
 }
 
+func (j *Job) getSnapshotPlan() *importv3pb.SnapshotImportPlan {
+	if j == nil || j.snapshotPlan == nil {
+		return nil
+	}
+	return j.snapshotPlan.Load()
+}
+
+func (j *Job) setSnapshotPlan(plan *importv3pb.SnapshotImportPlan) {
+	if j == nil || j.snapshotPlan == nil {
+		return
+	}
+	j.snapshotPlan.Store(plan)
+}
+
+func (j *Job) clearSnapshotPlan() {
+	if j == nil || j.snapshotPlan == nil {
+		return
+	}
+	j.snapshotPlan.Store(nil)
+}
+
 func (j *Job) Clone() ImportJob {
 	return &Job{
-		ImportJob: proto.Clone(j.ImportJob).(*datapb.ImportJob),
-		Tr:        j.Tr,
+		ImportJob:    proto.Clone(j.ImportJob).(*datapb.ImportJob),
+		createdAt:    j.createdAt,
+		updatedAt:    j.updatedAt,
+		snapshotPlan: j.snapshotPlan,
 	}
 }

@@ -42,7 +42,6 @@ const (
 	FeatureSearchIterV2
 	FeatureRangeSearch
 	FeatureSearchByPrimaryKeys
-	FeatureNamespace
 	FeatureNotReturnAllMeta
 	FeatureDeprecatedTravelTimestamp
 	FeatureGroupSize
@@ -188,6 +187,7 @@ const (
 	FeatureQueryAggMin
 	FeatureQueryAggMax
 	FeatureQueryAggAvg
+	FeatureQueryAggPercentile
 	FeatureQueryOrderBy
 	FeatureSearchOrderBy
 	FeatureSearchAggregation
@@ -224,7 +224,6 @@ const (
 	FeatureScalarIndexInverted
 	FeatureScalarIndexRtree
 	FeatureScalarIndexNgram
-	FeatureScalarIndexJSONFlat
 	FeatureScalarIndexFmindex
 	FeatureFilterIndexDeclined
 	FeatureExprCacheHit
@@ -280,6 +279,9 @@ const (
 	// search chain it is a scan-stage transform, not a reranker, so it does
 	// not count under reranker=*.
 	FeatureQueryFunctionChains
+	// FeatureCalcDistance: a Query carrying the calc_distance query param,
+	// which adds a per-row distance/similarity output column.
+	FeatureCalcDistance
 	numFeatures // must be last
 )
 
@@ -296,7 +298,6 @@ var featureNames = [numFeatures]string{
 	FeatureSearchIterV2:              "search_iterator=v2",
 	FeatureRangeSearch:               "range_search",
 	FeatureSearchByPrimaryKeys:       "primary_key_search",
-	FeatureNamespace:                 "namespace",
 	FeatureNotReturnAllMeta:          "not_return_all_meta",
 	FeatureDeprecatedTravelTimestamp: "deprecated_travel_timestamp",
 	FeatureGroupSize:                 "group_size",
@@ -419,14 +420,15 @@ var featureNames = [numFeatures]string{
 	FeatureHybridSparseFullText:      "hybrid_search=sparse_vector+full_text_search",
 	FeatureHybridDenseSparseFullText: "hybrid_search=dense_vector+sparse_vector+full_text_search",
 
-	FeatureQueryAggCount:     "query_aggregation=count",
-	FeatureQueryAggSum:       "query_aggregation=sum",
-	FeatureQueryAggMin:       "query_aggregation=min",
-	FeatureQueryAggMax:       "query_aggregation=max",
-	FeatureQueryAggAvg:       "query_aggregation=avg",
-	FeatureQueryOrderBy:      "order_by",
-	FeatureSearchOrderBy:     "order_by_fields",
-	FeatureSearchAggregation: "search_aggregation",
+	FeatureQueryAggCount:      "query_aggregation=count",
+	FeatureQueryAggSum:        "query_aggregation=sum",
+	FeatureQueryAggMin:        "query_aggregation=min",
+	FeatureQueryAggMax:        "query_aggregation=max",
+	FeatureQueryAggAvg:        "query_aggregation=avg",
+	FeatureQueryAggPercentile: "query_aggregation=percentile",
+	FeatureQueryOrderBy:       "order_by",
+	FeatureSearchOrderBy:      "order_by_fields",
+	FeatureSearchAggregation:  "search_aggregation",
 
 	FeatureUpsertOverride:     "upsert_mode=override",
 	FeatureUpsertMerge:        "upsert_mode=merge",
@@ -454,7 +456,6 @@ var featureNames = [numFeatures]string{
 	FeatureScalarIndexInverted:      "scalar_index_type=INVERTED",
 	FeatureScalarIndexRtree:         "scalar_index_type=RTREE",
 	FeatureScalarIndexNgram:         "scalar_index_type=NGRAM",
-	FeatureScalarIndexJSONFlat:      "scalar_index_type=json_flat",
 	FeatureScalarIndexFmindex:       "scalar_index_type=FMINDEX",
 	FeatureFilterIndexDeclined:      "filter_index_declined",
 	FeatureExprCacheHit:             "expr_cache_hit",
@@ -500,6 +501,7 @@ var featureNames = [numFeatures]string{
 	FeatureSchemaChangeAlterFunction: "schema_change=alter_function",
 
 	FeatureQueryFunctionChains: "query_function_chains",
+	FeatureCalcDistance:        "calc_distance",
 }
 
 // Role is the node role that owns a counter. Every role's GetFeatureUsage
@@ -723,8 +725,7 @@ func RetrievalFamily(f Feature) int {
 	}
 }
 
-// QueryAggregationFeature maps an aggregation operator name as
-// agg.MatchAggregationExpression returns it to its counter.
+// QueryAggregationFeature maps a logical aggregate name to its counter.
 func QueryAggregationFeature(op string) (f Feature, ok bool) {
 	switch op {
 	case "count":
@@ -737,6 +738,8 @@ func QueryAggregationFeature(op string) (f Feature, ok bool) {
 		return FeatureQueryAggMax, true
 	case "avg":
 		return FeatureQueryAggAvg, true
+	case "percentile":
+		return FeatureQueryAggPercentile, true
 	default:
 		return 0, false
 	}

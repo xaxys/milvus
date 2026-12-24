@@ -26,7 +26,7 @@ Three DataNode worker kinds implement this:
 
 | Kind | Role |
 | --- | --- |
-| `preimport` | Count-only: exact per-file rows/size — ordinary imports decode, backup sizes its object list (no hashing) |
+| `preimport` | Count-only: exact per-file rows/size for ordinary imports, object-list sizing for backup imports, and single-pass expansion + metadata sizing + object-storage `SnapshotImportPlan` persistence for snapshot-sourced imports (no hashing) |
 | `reshard` | Read sources once, route to buckets, write sorted fragments + manifest |
 | `import` | Merge one segment plan's fragments into one formal segment |
 
@@ -50,11 +50,13 @@ Goals:
 
 - Parse each source exactly once; make the first read directly consumable.
 - Materialize bucket ownership into temporary data before task boundaries.
-- Bound task memory by a slot budget, spilling overflow to local disk.
+- Share one task budget across readers and output buckets.
 - Produce the final sorted segment in one pass, reusing Storage V2/V3,
   TEXT/LOB, BM25 and stats paths.
-- Cover JSON/CSV/Parquet/NumPy, backup/binlog, AutoID, explicit PK, partition
-  key, namespace, functions, and existing 2PC Import visibility.
+- Cover JSON/CSV/Parquet/NumPy, backup/binlog, snapshot-sourced imports
+  (StorageV2/StorageV3/mixed, Inline V3 metadata, shared L0 deletes, per-PChannel
+  end bounds, partition mapping, external storage, and CMEK), AutoID, explicit PK,
+  partition key, functions, and existing 2PC Import visibility.
 - Define retry, recovery, cancellation and rolling upgrade.
 
 Non-goals:
@@ -85,9 +87,17 @@ any state before Committing ─▶ Failed
 - **Ordinary imports** must know the exact per-file row count before Reshard can
   generate deterministic PK/RowID, so they first run a count-only preimport,
   then allocate and broadcast exact per-file ID ranges (`AssigningIDRange`).
-- **Backup imports** carry their own PK/RowID/timestamps and need no ranges, but
-  they run the same count-only preimport in a size-only mode (the DataNode sizes
-  each source's expanded object list without reading content) before Resharding.
+- **Backup and snapshot-sourced imports** carry their own PK/RowID/timestamps
+  and need no ranges, so they skip `AssigningIDRange`. Regular backup runs
+  `preimport` in size-only mode (summing object bytes without reading content).
+  Snapshot-sourced imports run a single `PreImportTaskV3` on a DataNode that
+  expands snapshot metadata (with bounded parallel Avro reads or zero Avro reads
+  for Inline V3 snapshots), extracts per-segment packing/decoded sizes from
+  `SegmentDescription` metadata, and persists an immutable `SnapshotImportPlan`
+  under `{root}/import_v3/{job}/preimport/{task}/{run}.pb`. Keeping the expanded
+  plan in object storage keeps etcd `ImportJob` constant-size (~2 KiB), removes
+  the 256 KiB catalog ceiling for multi-thousand-segment snapshots, and keeps
+  heavy source I/O off DataCoord.
 - A zero-row ordinary job short-circuits to `Completed` (auto-commit) or
   `Uncommitted`.
 - Job state machine (the handlers plus the single `ImportV3JobTransitTo` writer)
@@ -123,7 +133,9 @@ compatibility marker: `0`/absent and `2` mean ImportTaskV2, `3` means
 ReshardTask + ImportTaskV3. A direct request arrives unspecified (`0`; the proxy
 sets no version), and DataCoord resolves it **before broadcast** — V3 when
 `dataCoord.import.enableImportV3` evaluates to `true` (forced or auto-switched
-at `3.0.7`) and the job is not L0, otherwise V2 — so the broadcast ImportMsg carries
+at `3.0.7`) and the job is not L0 (and for snapshot-sourced imports, when
+`dataCoord.import.enableSnapshotImportV3` also evaluates to `true`, auto-switched
+at `3.1.0`), otherwise V2 — so the broadcast ImportMsg carries
 the resolved `2` or `3`. On
 the ACK callback (`createImportJobFromAck`), `3` maps to `ImportVersionV3`
 and `0`/absent/`2` map to `ImportVersionV2`. Request, WAL and job share the
@@ -152,24 +164,46 @@ neither is sorted, deduped or regenerated. `DataTs` comes from the broadcast
 max timetick, is stored on the job, and is reused by every run.
 
 Backup keeps source PK/RowID/timestamp and applies no ranges; the binlog reader
-retains its schema validation, time-range and deltalog filtering.
+retains its schema validation, time-range and deltalog filtering. Snapshot-sourced
+`ReshardTask`s additionally carry filtered task-scoped `snapshot_l0_sources` and
+coordinator-reserved `snapshot_delete_bytes` (added as `fixedBytes` in
+`taskresource.Reshard` without distorting `ReadBasisBytes`). On the DataNode,
+`sourceStream` processes snapshot files sequentially one `(SourceChannel,
+SourcePartitionId)` scope at a time: it prepares L0/local delete bitmaps via
+`ReaderFactory.PrepareSnapshotDeletes` (preserving per-PChannel `snapshot_pch_end_ts`
+bounds), routes each file's batches directly to its `TargetPartitionId` when
+`partition_mapping` is active, and releases the scope's bitmaps immediately before
+advancing to the next scope.
 
 ## Stage 0 — Count-only PreImport (`preimport`)
 
 Every import runs the count-only preimport: `importV3PreImportStage` groups
 not-yet-covered files (`FilesPerPreImportTask`) into count-only `PreImportTaskV3`
-tasks. An ordinary worker computes exact per-file rows and decoded size:
+tasks. An ordinary worker counts rows exactly and estimates decoded size.
 
-- Parquet/numpy read the exact count from file metadata (footer/header) bounded
-  by `dataCoord.import.parquetFooterMaxSize` (default 64 MiB);
-- JSON/CSV fall back to a scan.
+- Parquet reads the footer, bounded by `dataCoord.import.parquetFooterMaxSize`
+  (default 64 MiB).
+- NumPy reads the header.
+- JSON and CSV require a scan.
 
 A backup worker runs the same stage in a size-only mode: it expands each source's
 insert+delta object list and sums the object bytes, reading no content and
 reporting zero rows (a backup job keeps its own PK/RowID and needs no counts, and
 its physical size is filled as `file_size`).
 
-Both check `dataNode.import.maxImportFileSizeInGB` and never hash. On completion
+A snapshot-sourced worker runs a single `PreImportTaskV3` (with monotonic `run_id`
+fencing across retries): it reads snapshot metadata from source storage (reusing
+`SnapshotReader` with bounded parallel Avro reads), validates schema/encryption/
+partition mapping/per-PChannel bounds, assigns deterministic 1-based file IDs in
+ascending `segment_id` order, derives per-segment packing/decoded sizes directly
+from `SegmentDescription` metadata (`FieldLogicalSizes`, `Stats.InsertBinlogSize`,
+`Binlogs`, or row/manifest fallback without scanning rows or reading deltalogs),
+and writes `SnapshotImportPlan` to `{root}/import_v3/{job}/preimport/{task}/{run}.pb`.
+DataCoord validates that object before accepting `Completed`, caches the immutable
+plan on the in-memory job (reloading lazily on restart), and cleans the entire
+`import_v3/{job}/` prefix during terminal and orphan GC.
+
+Both check `dataNode.import.maxImportFileSizeInGB` (ordinary/backup) and never hash. On completion
 the job either parks in `AssigningIDRange` (primary allocates + broadcasts;
 secondary waits for replication) or, once ranges are present (or not needed),
 runs the shared tail: divergence gate → zero-row exit (ordinary only) →
@@ -207,16 +241,9 @@ re-derives the per-file reader type, the backup flag and every reader option
 path and the options, so no per-file source spec travels in the plan. The
 fragment schema (`importutilv2.FragmentSchema`), the segment schema
 (`typeutil.AppendSystemFields`) and the sort order (`importutilv2.SortFieldIDs`)
-are all derived on the DataNode; DataCoord calls the same helpers for slot
-sizing. Namespace collections in `partition_key` mode (the default) sort by
-`[partition key, PK]`. All other collections, including `namespace.mode=partition`,
-sort by `[PK]`. Int64 keys sort in ascending order, VarChar keys in ascending
-byte-lexicographic order, with no hidden tie-breakers.
-
-The task's slot is re-derived at dispatch (`reshardSlot`/`importSlot`), not
-persisted on the task record, from `reshardmem.Model.WorkingSet` at
-`reshardmem.MemoryPerSlot(dataNode.workerSlotUnit)`; the DataNode derives its
-runtime budget from the same model, so charge and enforcement cannot drift.
+are all derived on the DataNode. Fragments sort by primary key. Int64 keys
+sort in ascending order and VarChar keys in ascending byte-lexicographic
+order, with no hidden tie-breakers.
 
 ### Execution pipeline
 
@@ -224,8 +251,8 @@ runtime budget from the same model, so charge and enforcement cannot drift.
 source queue → single reader, sequential
  → prepare stage: parse / normalize / materialize RowID·AutoID / functions
  → route to BucketKey (vchannel, partition)
- → bounded per-bucket buffers
- → storage.Sort → one packed Parquet fragment (detached write pool)
+ → bounded per-bucket buffers, with local replay for overflowing buckets
+ → storage.Sort → one packed Parquet fragment (detached upload)
  → manifest-last
 ```
 
@@ -246,32 +273,8 @@ TEXT is stored as raw UTF-8 in fragments/intermediates; only the final writer
 produces manifest LOB references. The fragment schema and the segment schema
 (`typeutil.AppendSystemFields(collection_schema)`) are kept distinct on purpose.
 
-### Memory model and spill
-
-`importutilv2/reshardmem` is the single source of truth for the reshard memory
-contract. A run's peak = fixed IO overhead + pipeline copies + resident buckets
-+ detached fragment inputs + their structural overhead + one sort copy per
-in-flight write, scaled by `reshardMemoryExpansionFactor`. Key knobs:
-
-- `dataCoord.import.fragmentSizeInMB` (128) — per-bucket flush trigger and
-  fragment soft target.
-- `dataCoord.import.reshardResidentBucketCap` (16) — how many buckets' worth of
-  bytes stay resident; the run's resident ceiling is `min(buckets, cap) × F` and,
-  when it is crossed, the largest bucket streams to disk instead.
-- `dataCoord.import.reshardFlushConcurrency` (2) — detached fragment writes in
-  flight.
-- `dataCoord.import.reshardMemoryExpansionFactor` (1.65) — scales the whole live
-  footprint (GC headroom).
-
-A run never blocks on a global allocator. When a bucket reaches the fragment
-target it is detached to the flush pool (sort + encode + upload). Otherwise, if
-the run's resident ceiling is crossed, or if real free memory drops below the
-dynamic `CheckpointFloor` (flush spike + 10% system reserve), the largest
-bucket is appended to a run-local, fixed-shard **Arrow IPC spill log**
-(`dataNode.import.reshardSpillMaxStreams`, 128; buckets hash to one stream so a
-bucket's ranges stay in one file). The spill root is node-local under
-`import_v3_spill`, deliberately outside the durable `import_v3` prefix; startup
-`CleanImportV3Prefixes` wipes it.
+See [DataNode I/O budgets](20261209-datanode-io-optimization.md#import-and-reshard)
+for the read pipeline, bucket ownership and memory estimates.
 
 ### Fragment output
 
@@ -379,9 +382,8 @@ ordered fragment readers
   and the Go TEXT-decode segment reader has no FFI entry point for one, so an
   encrypted TEXT segment would be written but never read back. `TODO:`
   re-enable TEXT encryption once the read chain supports decryption.
-- Set `sorted=true` for `[PK]` order or `namespace_sorted=true` for
-  `[partition key, PK]` order. Importing goes straight to `IndexBuilding`
-  (no post-import Sorting).
+- Mark the output as sorted by primary key. Importing goes straight to
+  `IndexBuilding` without a separate sorting stage.
 - A lazy final writer means a plan that produces no rows creates no writer; the
   result is `ImportTaskV3Result{rows=0}` with no output.
 
@@ -466,7 +468,8 @@ coverage, then advance the job state; it never guesses progress via OSS LIST.
 │   ├── fragments/{channel_ordinal}/{partition_id}/{run}_{seq}.parquet
 │   └── manifests/{run}.pb
 └── import/{task}/        (no object-store intermediates)
-{localStorage}/import_v3_spill/{job}/{task}/{run}/...   (reshard spill, merge intermediates)
+{localStorage}/import_v3_spill/output-*.arrow         (temporary routing data)
+{localStorage}/import_v3_spill/{job}/{task}/{run}/...   (merge intermediates)
 ```
 
 Formal segments always use the existing `insert_log`/stats/manifest paths, never
@@ -503,7 +506,7 @@ and copy-job targets.
 
 V2 can deadlock when a collection schema is altered mid-import. V3 compares an
 **import-relevant projection** (field IDs/types/nullable/default/dynamic,
-PK/partition key/namespace, TEXT physical rules and resources, function
+PK/partition key, TEXT physical rules and resources, function
 type/inputs/outputs, relevant properties) between the frozen job schema and the
 current collection schema at Planning, at each result acceptance, and before
 IndexBuilding:
@@ -533,18 +536,13 @@ New knobs:
 | Config | Default | Role |
 | --- | --- | --- |
 | `dataCoord.import.enableImportV3` | `auto` | one-way V3 gate (`3.0.7`) |
-| `dataCoord.import.fragmentSizeInMB` | `128` | per-bucket fragment soft target |
+| `dataCoord.import.fragmentSizeInMB` | `128` | DataCoord source grouping input |
 | `dataCoord.import.fragmentMergeFanIn` | `128` | max direct merge fan-in, `[2,1024]` |
-| `dataCoord.import.reshardResidentBucketCap` | `16` | buckets kept fully resident before spilling |
-| `dataCoord.import.reshardFlushConcurrency` | `2` | detached fragment writes in flight |
-| `dataCoord.import.reshardMemoryExpansionFactor` | `1.65` | live-footprint expansion |
 | `dataCoord.import.parquetFooterMaxSize` | `67108864` | max footer read for count-only preimport |
-| `dataNode.import.reshardSpillMaxStreams` | `128` | reshard spill files (Arrow IPC) |
 
-Reused: `dataNode.import.readBufferSizeInMB` (base buffer),
-`dataNode.workerSlotUnit` / `indexNode.scheduler.buildParallel` (the node slot
-unit every charge is expressed in -- one slot is the 8 GiB worker memory unit
-divided by both, matching `CalculateNodeSlots`), `dataCoord.import.maxSizeInMBPerImportTask` (8192, reshard BFD
+Reused: `dataNode.workerSlotUnit` and `indexNode.scheduler.buildParallel` (legacy
+slots per 8 GiB are their product, scaled by `dataNode.standaloneSlotFactor`
+in Standalone mode), `dataCoord.import.maxSizeInMBPerImportTask` (8192, reshard BFD
 target cap), `dataNode.import.maxImportFileSizeInGB`, `dataCoord.import.taskRetention`,
 `dataCoord.gc.missingTolerance`.
 
