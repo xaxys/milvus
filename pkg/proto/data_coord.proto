@@ -840,6 +840,8 @@ enum CompactionType {
   BumpSchemaVersionCompaction = 12;
   // Coordinator restore task; workers execute the ordinary L0 delete plan.
   RestoreLevel0DeleteCompaction = 13;
+  // Coordinator import delete/upsert task; workers execute the ordinary L0 delete plan.
+  ImportLevel0DeleteCompaction = 14;
 }
 
 message CompactionStateRequest {
@@ -1206,6 +1208,7 @@ message PreImportRequest {
   repeated common.KeyValuePair plugin_context = 12;
   internal.SnapshotImportL0Source snapshot_l0_source = 13;
   int64 read_basis_bytes = 14; // Before applying the scheduler memory floor.
+  internal.WriteMode write_mode = 15;
 }
 
 message IDRange {
@@ -1634,6 +1637,7 @@ message ImportJob {
   // A timeout or rollback must not reclaim a job whose WAL append may have begun.
   bool commit_broadcast_started = 26;
   int64 logical_write_bytes = 27;
+  internal.WriteMode write_mode = 28;
 }
 
 enum ImportTaskStateV2 {
@@ -1780,6 +1784,26 @@ message ImportTaskV3 {
   repeated int64 old_segment_ids = 16;
   // Includes the row cap applied when packing this segment.
   int64 segment_target_bytes = 17;
+  // Ordered SST emitted by this task for downstream ReduceTask processing.
+  importv3.SSTDescriptor output_sst = 18;
+}
+
+message ReduceTask {
+  int64 job_id = 1;
+  int64 task_id = 2;
+  int64 collection_id = 3;
+  ImportTaskStateV2 state = 4;
+  string reason = 5;
+  int64 run_id = 6;
+  int64 node_id = 7;
+  int64 segment_id = 8;
+  IDRange log_range = 9;
+  string vchannel = 10;
+  int32 range_index = 11;
+  int32 total_ranges = 12;
+  string created_time = 13;
+  repeated int64 old_segment_ids = 14;
+  int64 segment_target_bytes = 15;
 }
 
 message ReshardTaskRequest {
@@ -1806,6 +1830,19 @@ message ImportTaskV3Request {
   int64 read_basis_bytes = 10; // Before applying the scheduler memory floor.
 }
 
+message ReduceTaskRequest {
+  int64 job_id = 1;
+  int64 task_id = 2;
+  int64 run_id = 3;
+  int64 segment_id = 4;
+  IDRange log_range = 5;
+  int64 slot = 6;
+  index.StorageConfig storage_config = 7;
+  repeated common.KeyValuePair plugin_context = 8;
+  importv3.ReduceTaskPlan plan = 9;
+  int64 read_basis_bytes = 10;
+}
+
 // ImportTaskV3Result is the result of one ImportTaskV3 run: the single segment
 // it produced and the metas acceptance needs. Named like the rest of the
 // ImportTaskV3 family rather than a generic segment type.
@@ -1817,6 +1854,7 @@ message ImportTaskV3Result {
   string manifest_path = 5;
   Statistics statistics = 6;
   repeated int64 expiration_quantiles = 7;
+  importv3.SSTDescriptor output_sst = 8;
 }
 
 message QueryReshardTaskRequest {
@@ -1857,6 +1895,25 @@ message QueryImportTaskV3Response {
 }
 
 message DropImportTaskV3Request {
+  int64 job_id = 1;
+  int64 task_id = 2;
+  int64 run_id = 3;
+}
+
+message QueryReduceTaskRequest {
+  int64 job_id = 1;
+  int64 task_id = 2;
+  int64 run_id = 3;
+}
+
+message QueryReduceTaskResponse {
+  common.Status status = 1;
+  ImportTaskStateV2 state = 2;
+  string reason = 3;
+  ImportTaskV3Result result = 4;
+}
+
+message DropReduceTaskRequest {
   int64 job_id = 1;
   int64 task_id = 2;
   int64 run_id = 3;

@@ -229,6 +229,7 @@ func (p *ComponentParam) versionGateItems() []*ParamItem {
 	return []*ParamItem{
 		&p.FunctionCfg.EnableWriteBeforeMaterialization,
 		&p.DataCoordCfg.EnableImportV3,
+		&p.DataCoordCfg.EnableImportDelete,
 		&p.DataCoordCfg.ImportEnableIDRangeMsg,
 		&p.DataCoordCfg.EnableArraySortIndex,
 		&p.DataCoordCfg.MultiScalarIndexEnable,
@@ -7232,6 +7233,7 @@ type dataCoordConfig struct {
 	WaitForIndex                    ParamItem `refreshable:"true"`
 	ImportInReplicatingCluster      ParamItem `refreshable:"true"`
 	EnableImportV3                  ParamItem `refreshable:"true"`
+	EnableImportDelete              ParamItem `refreshable:"true"`
 	EnableL0Import                  ParamItem `refreshable:"true"`
 	ImportPreAllocIDExpansionFactor ParamItem `refreshable:"true"`
 	ImportEnableIDRangeMsg          ParamItem `refreshable:"true"`
@@ -9003,6 +9005,26 @@ and can lower this freely; 10800 was the default before idempotency keys existed
 		},
 	}
 	p.EnableImportV3.Init(base.mgr)
+
+	p.EnableImportDelete = ParamItem{
+		Key:     "dataCoord.import.enableImportDelete",
+		Version: "3.1.0",
+		Doc: "One-way rollout gate for accepting import requests with write_mode=delete or write_mode=upsert. " +
+			"auto: switch on automatically once all online DataNodes, StreamingNodes, QueryNodes, and DataCoords reach the " +
+			"gate version and the stability window elapses; false: keep disabled during rolling upgrades from older releases; " +
+			"true: force enable and bypass the version gate.",
+		DefaultValue: "auto",
+		PanicIfEmpty: false,
+		Export:       true,
+		VersionGateSwitcher: &VersionGateSwitcher{
+			EnableAutoSwitchValue: "auto",
+			PreSwitchValue:        "false",
+			GateVersion:           "3.1.0",
+			TargetValue:           "true",
+			SwitchDelay:           1 * time.Minute,
+		},
+	}
+	p.EnableImportDelete.Init(base.mgr)
 
 	p.EnableL0Import = ParamItem{
 		Key:     "dataCoord.import.enableL0Import",

@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
+	"github.com/milvus-io/milvus/internal/util/importutilv2/importid"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -34,7 +35,7 @@ import (
 )
 
 // newPreimportV3TestSchema is a minimal schema with an explicit primary key, the
-// precondition for importV3NeedsIDRanges to report true.
+// precondition for importid.NeedsFileIDRanges to report true.
 func newPreimportV3TestSchema() *schemapb.CollectionSchema {
 	return &schemapb.CollectionSchema{
 		Fields: []*schemapb.FieldSchema{
@@ -55,21 +56,27 @@ func applyJobActions(actions ...UpdateJobAction) *Job {
 
 // TestImportV3NeedsIDRanges pins the V3 range-need predicate: an explicit- or
 // auto-PK ordinary job needs ranges, while a job without a resolvable PK or one
-// that carries its own PK/RowID (backup, L0) does not.
+// that carries its own PK/RowID (backup, L0, delete) does not.
 func TestImportV3NeedsIDRanges(t *testing.T) {
 	pkSchema := newPreimportV3TestSchema()
-	require.True(t, importV3NeedsIDRanges(&Job{ImportJob: &datapb.ImportJob{Schema: pkSchema}}))
+	require.True(t, importid.NeedsFileIDRanges(pkSchema, nil, internalpb.WriteMode_WRITE_MODE_APPEND))
 
-	require.False(t, importV3NeedsIDRanges(&Job{ImportJob: &datapb.ImportJob{
-		Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 1, DataType: schemapb.DataType_Int64}}},
-	}}), "a job without a resolvable primary key cannot be ranged")
+	require.False(t, importid.NeedsFileIDRanges(
+		&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 1, DataType: schemapb.DataType_Int64}}},
+		nil,
+		internalpb.WriteMode_WRITE_MODE_APPEND,
+	), "a job without a resolvable primary key cannot be ranged")
 
-	require.False(t, importV3NeedsIDRanges(&Job{ImportJob: &datapb.ImportJob{
-		Schema: pkSchema, Options: []*commonpb.KeyValuePair{{Key: importutilv2.BackupFlag, Value: "true"}},
-	}}), "a backup job carries its own PK/RowID")
-	require.False(t, importV3NeedsIDRanges(&Job{ImportJob: &datapb.ImportJob{
-		Schema: pkSchema, Options: []*commonpb.KeyValuePair{{Key: importutilv2.L0Import, Value: "true"}},
-	}}), "an L0 import has no rows to range")
+	require.False(t, importid.NeedsFileIDRanges(
+		pkSchema,
+		[]*commonpb.KeyValuePair{{Key: importutilv2.BackupFlag, Value: "true"}},
+		internalpb.WriteMode_WRITE_MODE_APPEND,
+	), "a backup job carries its own PK/RowID")
+	require.False(t, importid.NeedsFileIDRanges(
+		pkSchema,
+		[]*commonpb.KeyValuePair{{Key: importutilv2.L0Import, Value: "true"}},
+		internalpb.WriteMode_WRITE_MODE_APPEND,
+	), "an L0 import has no rows to range")
 }
 
 // TestFinishPreImportV3DivergenceFailsJob pins the cross-cluster divergence gate:
@@ -84,7 +91,7 @@ func TestFinishPreImportV3DivergenceFailsJob(t *testing.T) {
 		Schema: newPreimportV3TestSchema(),
 		Files:  []*internalpb.ImportFile{{Id: 7, IdRange: &commonpb.IDRange{Begin: 0, End: 5}}},
 	}}
-	require.True(t, importV3NeedsIDRanges(job))
+	require.True(t, importid.NeedsFileIDRanges(job.GetSchema(), job.GetOptions(), job.GetWriteMode()))
 
 	task := newPreImportTaskV3(&datapb.PreImportTaskV3{
 		JobId: 1, TaskId: 10, CollectionId: 2, State: datapb.ImportTaskStateV2_Completed,
@@ -116,7 +123,7 @@ func TestFinishPreImportV3BackupZeroRowsFallsThroughToReshard(t *testing.T) {
 		Options: []*commonpb.KeyValuePair{{Key: importutilv2.BackupFlag, Value: "true"}},
 		Files:   []*internalpb.ImportFile{{Id: 1, Paths: []string{"insert", "delta"}}},
 	}}
-	require.False(t, importV3NeedsIDRanges(job), "a backup job needs no ranges")
+	require.False(t, importid.NeedsFileIDRanges(job.GetSchema(), job.GetOptions(), job.GetWriteMode()), "a backup job needs no ranges")
 
 	preimport := newPreImportTaskV3(&datapb.PreImportTaskV3{
 		JobId: 1, TaskId: 10, CollectionId: 2, State: datapb.ImportTaskStateV2_Completed,
@@ -156,7 +163,7 @@ func TestFinishPreImportV3ZeroRowsOrdinaryTakesEmptyExit(t *testing.T) {
 		Schema: newPreimportV3TestSchema(),
 		Files:  []*internalpb.ImportFile{{Id: 1, Paths: []string{"a.json"}}},
 	}}
-	require.True(t, importV3NeedsIDRanges(job))
+	require.True(t, importid.NeedsFileIDRanges(job.GetSchema(), job.GetOptions(), job.GetWriteMode()))
 
 	preimport := newPreImportTaskV3(&datapb.PreImportTaskV3{
 		JobId: 1, TaskId: 10, CollectionId: 2, State: datapb.ImportTaskStateV2_Completed,

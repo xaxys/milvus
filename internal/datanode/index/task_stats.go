@@ -305,7 +305,10 @@ func (st *statsTask) sort(ctx context.Context, build *util.FieldIndexBuild, colu
 	defer rr.Close()
 
 	rrs := []storage.RecordReader{rr}
-	numValidRows, _, err := storage.Sort(uint64(writeBytes), st.req.GetSchema(), rrs, srw, predicate, []int64{pkField.FieldID}, columns.Capture(st.req.GetSchema()))
+	numValidRows, _, err := storage.Sort(uint64(writeBytes), st.req.GetSchema(), rrs, srw, []int64{pkField.FieldID}, storage.SortOptions{
+		Predicate: predicate,
+		OnReady:   columns.Capture(st.req.GetSchema()),
+	})
 	if err != nil {
 		log.Warn(ctx, "sort failed", mlog.FieldTaskID(st.req.GetTaskID()), mlog.Err(err))
 		return err

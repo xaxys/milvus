@@ -178,6 +178,10 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 	// the stagedSegmentToGroup reverse index (F4: the change_group_id field is
 	// not yet on SegmentInfo).
 	m.groupMu.RLock()
+	if stored := m.segmentChangeGroups[g.GroupID]; stored != nil && stored.State == model.SegmentChangeStateCommitted {
+		m.groupMu.RUnlock()
+		return nil
+	}
 	loadable := make([]dataview.LoadableSegment, 0, len(g.NewSegmentIDs))
 	retired := append([]int64(nil), g.SupersededSegmentIDs...)
 	for _, id := range g.NewSegmentIDs {
@@ -242,22 +246,31 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 		abortView  func()
 	)
 	if m.DataViewManager != nil {
-		view, commitView, abortView, err = m.DataViewManager.PublishChange(ctx, dataview.ChangeGroupDataViewEvent{
-			CollectionID:         g.CollectionID,
-			NewSegments:          loadable,
-			PreserveHandoffBase:  g.Source.PreservesLogicalData(),
-			SupersededSegmentIDs: retired,
-		})
-		if err != nil {
-			// Monotonicity conflict: the manifest version was pushed higher by a
-			// concurrent L0 and re-read lower. Back to the caller; the inspector
-			// re-reads and retries.
-			return err
-		}
-		if view == nil {
-			// No consumer to publish into; the caller marks the group ABORTED
-			// and reclaims the members.
-			return ErrSegmentChangeGroupCollectionDropped
+		if m.IsDataViewPublicationDeferred != nil && m.IsDataViewPublicationDeferred(ctx, g.CollectionID) {
+			// An in-flight DELETE/UPSERT commit holds the collection broadcast lock
+			// and publishes a single recomputed DataView at completion. Commit both
+			// concurrent compaction groups (unblocking SegmentChangeL0Channels so
+			// Phase-1 ImportLevel0DeleteCompaction targets the newly compacted
+			// segments) and the import's own staged groups into SegmentMeta without
+			// an intermediate DataView snapshot.
+		} else {
+			view, commitView, abortView, err = m.DataViewManager.PublishChange(ctx, dataview.ChangeGroupDataViewEvent{
+				CollectionID:         g.CollectionID,
+				NewSegments:          loadable,
+				PreserveHandoffBase:  g.Source.PreservesLogicalData(),
+				SupersededSegmentIDs: retired,
+			})
+			if err != nil {
+				// Monotonicity conflict: the manifest version was pushed higher by a
+				// concurrent L0 and re-read lower. Back to the caller; the inspector
+				// re-reads and retries.
+				return err
+			}
+			if view == nil {
+				// No consumer to publish into; the caller marks the group ABORTED
+				// and reclaims the members.
+				return ErrSegmentChangeGroupCollectionDropped
+			}
 		}
 	}
 

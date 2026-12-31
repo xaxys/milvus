@@ -200,12 +200,46 @@ struct RuntimeResourceState {
     int64_t row_count{0};
 };
 
+struct HistoricalDeletedState {
+    using Entry = std::pair<Timestamp, int32_t>;
+
+    std::vector<Entry> entries;
+    BitsetType all_mask;
+    int64_t deleted_count{0};
+    Timestamp min_ts{MAX_TIMESTAMP};
+    Timestamp max_ts{0};
+    size_t mem_bytes{0};
+
+    HistoricalDeletedState() = default;
+    ~HistoricalDeletedState();
+    HistoricalDeletedState(const HistoricalDeletedState&) = delete;
+    HistoricalDeletedState&
+    operator=(const HistoricalDeletedState&) = delete;
+
+    static std::shared_ptr<HistoricalDeletedState>
+    MergeEntries(const std::shared_ptr<const HistoricalDeletedState>& prev,
+                 std::vector<Entry> new_entries,
+                 size_t row_count);
+
+    void
+    SyncCharge();
+
+    void
+    Query(BitsetTypeView& bitset,
+          int64_t insert_barrier,
+          Timestamp query_ts) const;
+
+ private:
+    int64_t charged_bytes_{0};
+};
+
 struct PublishedSegmentState {
     exec::ExprCacheGenerationPtr expr_cache_generation =
         std::make_shared<exec::ExprCacheGeneration>();
     SealedFieldLayoutPtr fields;
     std::shared_ptr<const SegmentLoadInfo> load_info;
     std::shared_ptr<const RuntimeResourceState> runtime;
+    std::shared_ptr<const HistoricalDeletedState> historical_deletes;
     Timestamp commit_ts{0};
     bool use_take_for_output{false};
     bool system_field_ready{false};
@@ -243,9 +277,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
     ~ChunkedSegmentSealedImpl() override;
 
-    // A read-only segment facade retaining the current column/index state.
-    // The caller must retain the source segment until this facade is released:
-    // deletes still use its shared record and PK lookup callback.
+    // A read-only segment facade retaining the current column, index, and
+    // historical-delete state. The caller must retain the source segment until
+    // this facade is released: online deletes still share its streaming
+    // DeletedRecord.
     std::unique_ptr<ChunkedSegmentSealedImpl>
     PinReadState() const;
 
@@ -1631,7 +1666,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         }
         AssertInfo(!read_state_fork_,
                    "read-state reopen cannot change the physical row domain");
-        deleted_record_->set_sealed_row_count(row_count);
+        stream_deleted_record_->set_sealed_row_count(row_count);
         runtime.row_count = row_count;
     }
 
@@ -2635,12 +2670,21 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const ChunkedSegmentSealedImpl& source,
         std::shared_ptr<const PublishedSegmentState> state);
 
+    void
+    SearchPkForDelete(
+        const std::vector<PkType>& pks,
+        const Timestamp* timestamps,
+        const std::function<void(const SegOffset offset, const Timestamp ts)>&
+            callback) const;
+
     // Private read-state forks can prepare an exact schema independently of
     // the source segment's monotonic WAL/schema progression.
     bool read_state_fork_ = false;
 
-    // deleted pks
-    std::shared_ptr<DeletedRecord<true>> deleted_record_;
+    // Shared online streaming deletes (Delete / StreamPush) visible across the
+    // physical segment and all live ReadState forks. Snapshot-isolated
+    // historical deletes live inside PublishedSegmentState::historical_deletes.
+    std::shared_ptr<DeletedRecord<true>> stream_deleted_record_;
 
     LoadFieldDataInfo field_data_info_;
 

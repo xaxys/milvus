@@ -54,6 +54,29 @@ func (m *Meta) SegmentChangeL0Channels(copyCollectionIDs []int64) typeutil.Set[s
 	return channels
 }
 
+// SegmentChangeSupersedingChannels returns channels with nonterminal groups
+// that replace existing segments.
+func (m *Meta) SegmentChangeSupersedingChannels() typeutil.Set[string] {
+	channels := typeutil.NewSet[string]()
+	m.groupMu.RLock()
+	defer m.groupMu.RUnlock()
+	for _, g := range m.segmentChangeGroups {
+		if g.IsTerminal() || len(g.SupersededSegmentIDs) == 0 {
+			continue
+		}
+		if g.VChannel != "" {
+			channels.Insert(g.VChannel)
+			continue
+		}
+		for _, id := range g.SupersededSegmentIDs {
+			if seg := m.Segments.GetSegment(id); seg != nil {
+				channels.Insert(seg.GetInsertChannel())
+			}
+		}
+	}
+	return channels
+}
+
 // Compaction plan IDs come from the global allocator, so reusing the plan ID
 // as group ID gives retries a durable identity, including empty-output tasks.
 // Inspect this identity before consulting the opt-in flag or parent health.

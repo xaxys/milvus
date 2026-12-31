@@ -19,6 +19,7 @@ package bulkimport
 import (
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
@@ -30,6 +31,7 @@ const (
 	ReshardTaskType     TaskType = 2
 	ImportTaskV3Type    TaskType = 3
 	PreImportTaskV3Type TaskType = 4
+	ReduceTaskType      TaskType = 5
 )
 
 var ImportTaskTypeName = map[TaskType]string{
@@ -38,6 +40,7 @@ var ImportTaskTypeName = map[TaskType]string{
 	2: "ReshardTask",
 	3: "ImportTaskV3",
 	4: "PreImportTaskV3",
+	5: "ReduceTask",
 }
 
 func (t TaskType) String() string {
@@ -115,6 +118,10 @@ type taskStatsSegmentIDsSetter interface {
 	setStatsSegmentIDs([]UniqueID)
 }
 
+type taskOutputSSTSetter interface {
+	setOutputSST(*importv3pb.SSTDescriptor)
+}
+
 // Compile-time assertions documenting which task types implement which
 // UpdateAction setters. When adding a task type, add it to the corresponding
 // assertion group instead of touching every Update* function.
@@ -124,11 +131,13 @@ var (
 	_ taskStateSetter           = (*reshardTask)(nil)
 	_ taskStateSetter           = (*importTaskV3)(nil)
 	_ taskStateSetter           = (*preImportV3Task)(nil)
+	_ taskStateSetter           = (*reduceTask)(nil)
 	_ taskReasonSetter          = (*PreImportTask)(nil)
 	_ taskReasonSetter          = (*Task)(nil)
 	_ taskReasonSetter          = (*reshardTask)(nil)
 	_ taskReasonSetter          = (*importTaskV3)(nil)
 	_ taskReasonSetter          = (*preImportV3Task)(nil)
+	_ taskReasonSetter          = (*reduceTask)(nil)
 	_ taskCompleteTimeSetter    = (*PreImportTask)(nil)
 	_ taskCompleteTimeSetter    = (*Task)(nil)
 	_ taskCompleteTimeSetter    = (*preImportV3Task)(nil)
@@ -138,15 +147,21 @@ var (
 	_ taskNodeIDSetter          = (*reshardTask)(nil)
 	_ taskNodeIDSetter          = (*importTaskV3)(nil)
 	_ taskNodeIDSetter          = (*preImportV3Task)(nil)
+	_ taskNodeIDSetter          = (*reduceTask)(nil)
 	_ taskRunIDSetter           = (*reshardTask)(nil)
 	_ taskRunIDSetter           = (*importTaskV3)(nil)
+	_ taskRunIDSetter           = (*reduceTask)(nil)
 	_ taskLogRangeSetter        = (*importTaskV3)(nil)
+	_ taskLogRangeSetter        = (*reduceTask)(nil)
 	_ taskFileStatsSetter       = (*PreImportTask)(nil)
 	_ taskV3FileStatsSetter     = (*preImportV3Task)(nil)
 	_ taskSegmentIDsSetter      = (*Task)(nil)
 	_ taskSegmentIDsSetter      = (*importTaskV3)(nil)
+	_ taskSegmentIDsSetter      = (*reduceTask)(nil)
 	_ taskOldSegmentIDsSetter   = (*importTaskV3)(nil)
+	_ taskOldSegmentIDsSetter   = (*reduceTask)(nil)
 	_ taskStatsSegmentIDsSetter = (*Task)(nil)
+	_ taskOutputSSTSetter       = (*importTaskV3)(nil)
 )
 
 func UpdateState(state datapb.ImportTaskStateV2) UpdateAction {
@@ -233,6 +248,14 @@ func UpdateStatsSegmentIDs(segmentIDs []UniqueID) UpdateAction {
 	return func(t ImportTask) {
 		if setter, ok := t.(taskStatsSegmentIDsSetter); ok {
 			setter.setStatsSegmentIDs(segmentIDs)
+		}
+	}
+}
+
+func UpdateOutputSST(desc *importv3pb.SSTDescriptor) UpdateAction {
+	return func(t ImportTask) {
+		if setter, ok := t.(taskOutputSSTSetter); ok {
+			setter.setOutputSST(desc)
 		}
 	}
 }

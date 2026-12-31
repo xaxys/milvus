@@ -141,6 +141,27 @@ func isIllegalJobTransition(job ImportJob, state internalpb.ImportJobState) bool
 		(UnfailableJobStates.Contain(job.GetState()) || job.GetCommitBroadcastStarted())
 }
 
+func cleanTerminalJob(j *Job, state internalpb.ImportJobState) {
+	j.State = state
+	if state == internalpb.ImportJobState_Failed {
+		j.LogicalWriteBytes = 0
+	}
+	if state == internalpb.ImportJobState_Completed || state == internalpb.ImportJobState_Failed {
+		// Remove secret credentials while keeping structural storage.* keys so
+		// terminal external-storage jobs retain their external-source identity.
+		j.Options = importutilv2.RemoveSourceStorageCredentials(j.GetOptions())
+		// releases requested disk resource
+		j.RequestedDiskSize = 0
+		// set cleanup ts
+		dur := Params.DataCoordCfg.ImportTaskRetention.GetAsDuration(time.Second)
+		cleanupTime := time.Now().Add(dur)
+		cleanupTs := tsoutil.ComposeTSByTime(cleanupTime)
+		j.CleanupTs = cleanupTs
+		mlog.Info(context.TODO(), "set import job cleanup ts", mlog.FieldJobID(j.GetJobID()),
+			mlog.Time("cleanupTime", cleanupTime), mlog.Uint64("cleanupTs", cleanupTs))
+	}
+}
+
 func UpdateJobState(state internalpb.ImportJobState) UpdateJobAction {
 	return func(job ImportJob) {
 		if isIllegalJobTransition(job, state) {
@@ -149,25 +170,7 @@ func UpdateJobState(state internalpb.ImportJobState) UpdateJobAction {
 				mlog.String("from", job.GetState().String()), mlog.String("to", state.String()))
 			return
 		}
-		j := job.(*Job)
-		j.State = state
-		if state == internalpb.ImportJobState_Failed {
-			j.LogicalWriteBytes = 0
-		}
-		if state == internalpb.ImportJobState_Completed || state == internalpb.ImportJobState_Failed {
-			// Remove secret credentials while keeping structural storage.* keys so
-			// terminal external-storage jobs retain their external-source identity.
-			j.Options = importutilv2.RemoveSourceStorageCredentials(job.GetOptions())
-			// releases requested disk resource
-			j.RequestedDiskSize = 0
-			// set cleanup ts
-			dur := Params.DataCoordCfg.ImportTaskRetention.GetAsDuration(time.Second)
-			cleanupTime := time.Now().Add(dur)
-			cleanupTs := tsoutil.ComposeTSByTime(cleanupTime)
-			j.CleanupTs = cleanupTs
-			mlog.Info(context.TODO(), "set import job cleanup ts", mlog.FieldJobID(job.GetJobID()),
-				mlog.Time("cleanupTime", cleanupTime), mlog.Uint64("cleanupTs", cleanupTs))
-		}
+		cleanTerminalJob(job.(*Job), state)
 	}
 }
 
@@ -241,6 +244,7 @@ type ImportJob interface {
 	GetObjCleaned() bool
 	GetDataTs() uint64
 	GetVersion() internalpb.ImportVersion
+	GetWriteMode() internalpb.WriteMode
 	Clone() ImportJob
 }
 

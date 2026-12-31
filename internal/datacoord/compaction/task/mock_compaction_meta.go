@@ -1003,6 +1003,53 @@ func (_c *MockCompactionMeta_SegmentChangeL0Channels_Call) RunAndReturn(run func
 	return _c
 }
 
+// SegmentChangeSupersedingChannels provides a mock function with no fields
+func (_m *MockCompactionMeta) SegmentChangeSupersedingChannels() typeutil.Set[string] {
+	ret := _m.Called()
+
+	if len(ret) == 0 {
+		panic("no return value specified for SegmentChangeSupersedingChannels")
+	}
+
+	var r0 typeutil.Set[string]
+	if rf, ok := ret.Get(0).(func() typeutil.Set[string]); ok {
+		r0 = rf()
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(typeutil.Set[string])
+		}
+	}
+
+	return r0
+}
+
+// MockCompactionMeta_SegmentChangeSupersedingChannels_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SegmentChangeSupersedingChannels'
+type MockCompactionMeta_SegmentChangeSupersedingChannels_Call struct {
+	*mock.Call
+}
+
+// SegmentChangeSupersedingChannels is a helper method to define mock.On call
+func (_e *MockCompactionMeta_Expecter) SegmentChangeSupersedingChannels() *MockCompactionMeta_SegmentChangeSupersedingChannels_Call {
+	return &MockCompactionMeta_SegmentChangeSupersedingChannels_Call{Call: _e.mock.On("SegmentChangeSupersedingChannels")}
+}
+
+func (_c *MockCompactionMeta_SegmentChangeSupersedingChannels_Call) Run(run func()) *MockCompactionMeta_SegmentChangeSupersedingChannels_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run()
+	})
+	return _c
+}
+
+func (_c *MockCompactionMeta_SegmentChangeSupersedingChannels_Call) Return(_a0 typeutil.Set[string]) *MockCompactionMeta_SegmentChangeSupersedingChannels_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockCompactionMeta_SegmentChangeSupersedingChannels_Call) RunAndReturn(run func() typeutil.Set[string]) *MockCompactionMeta_SegmentChangeSupersedingChannels_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // SelectSegments provides a mock function with given fields: ctx, filters
 func (_m *MockCompactionMeta) SelectSegments(ctx context.Context, filters ...meta.SegmentFilter) []*meta.SegmentInfo {
 	_va := make([]interface{}, len(filters))

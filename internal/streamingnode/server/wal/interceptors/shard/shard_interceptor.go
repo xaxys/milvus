@@ -58,6 +58,7 @@ func (impl *shardInterceptor) initOpTable() {
 		message.MessageTypeFlushAll:           impl.handleFlushAllMessage,
 		message.MessageTypeAlterWAL:           impl.handleFlushAllMessage,
 		message.MessageTypeTruncateCollection: impl.handleTruncateCollectionMessage,
+		message.MessageTypeCommitImport:       impl.handleCommitImportMessage,
 	}
 }
 
@@ -355,6 +356,25 @@ func (impl *shardInterceptor) handleCreateSnapshotMessage(ctx context.Context, m
 	header := message.MustAsMutableCreateSnapshotMessageV2(msg).Header()
 	if _, err := impl.shardManager.FlushAndFenceSegmentAllocUntil(header.GetCollectionId(), msg.TimeTick()); err != nil {
 		return nil, status.NewUnrecoverableError(err.Error())
+	}
+	return appendOp(ctx, msg)
+}
+
+// handleCommitImportMessage seals active growing segments when flush is
+// requested so all rows older than T_commit are persisted before delete/upsert
+// L0 compaction selects target segments. A missing collection means DropCollection
+// overtook the commit and is treated as having no growing segments to seal.
+func (impl *shardInterceptor) handleCommitImportMessage(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
+	header := message.MustAsMutableCommitImportMessageV2(msg).Header()
+	if header.GetFlush() {
+		if _, err := impl.shardManager.FlushAndFenceSegmentAllocUntil(header.GetCollectionId(), msg.TimeTick()); err != nil {
+			if !errors.Is(err, shards.ErrCollectionNotFound) {
+				return nil, status.NewUnrecoverableError(err.Error())
+			}
+			impl.shardManager.Logger().Warn(ctx, "collection not found when sealing growing segments for CommitImport, ignored",
+				mlog.FieldCollectionID(header.GetCollectionId()),
+				mlog.FieldJobID(header.GetJobId()))
+		}
 	}
 	return appendOp(ctx, msg)
 }

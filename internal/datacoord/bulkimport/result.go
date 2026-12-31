@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -69,7 +70,10 @@ func validateReshardManifest(manifest *importv3pb.ReshardManifest) error {
 	seen := make(map[string]struct{}, len(manifest.GetFragments()))
 	for _, fragment := range manifest.GetFragments() {
 		// Older manifests may omit logical bytes; preserve those tasks during recovery.
-		if fragment == nil || fragment.GetPath() == "" || fragment.GetRows() < 0 || fragment.GetLogicalBytes() < 0 || fragment.GetVchannelIndex() < 0 || fragment.GetPartitionId() <= 0 {
+		// Delete reshard fragments target AllPartitionsID (-1) when not scoped to one partition.
+		if fragment == nil || fragment.GetPath() == "" || fragment.GetRows() < 0 ||
+			fragment.GetLogicalBytes() < 0 || fragment.GetVchannelIndex() < 0 ||
+			(fragment.GetPartitionId() <= 0 && fragment.GetPartitionId() != common.AllPartitionsID) {
 			return merr.WrapErrDataIntegrityMsg("invalid reshard fragment descriptor")
 		}
 		if _, ok := seen[fragment.GetPath()]; ok {

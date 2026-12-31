@@ -30,6 +30,8 @@ import "C"
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 	"unsafe"
@@ -375,12 +377,14 @@ type LocalSegment struct {
 	rowNum          *atomic.Int64
 	insertCount     *atomic.Int64
 
-	deltaMut           sync.Mutex
-	lastDeltaTimestamp *atomic.Uint64
-	fields             *typeutil.ConcurrentMap[int64, *FieldInfo]
-	fieldIndexes       *typeutil.ConcurrentMap[int64, *IndexedFieldInfo] // indexID -> IndexedFieldInfo
-	fieldJSONStats     map[int64]*querypb.JsonStatsInfo
-	fieldJSONStatsMu   sync.RWMutex
+	deltaMut             sync.Mutex
+	readStateMu          sync.Mutex
+	streamDeltaTimestamp atomic.Uint64
+	deltaState           deltaLoadState
+	fields               *typeutil.ConcurrentMap[int64, *FieldInfo]
+	fieldIndexes         *typeutil.ConcurrentMap[int64, *IndexedFieldInfo] // indexID -> IndexedFieldInfo
+	fieldJSONStats       map[int64]*querypb.JsonStatsInfo
+	fieldJSONStatsMu     sync.RWMutex
 }
 
 // NewSegment expects sealed load metadata from PrepareSegmentLoadInfo.
@@ -429,15 +433,14 @@ func NewSegment(ctx context.Context,
 	logger.Debug(ctx, "create segment done")
 
 	segment := &LocalSegment{
-		baseSegment:        base,
-		manager:            manager,
-		ptrLock:            locker,
-		ptr:                C.CSegmentInterface(csegment.RawPointer()),
-		csegment:           csegment,
-		lastDeltaTimestamp: atomic.NewUint64(0),
-		fields:             typeutil.NewConcurrentMap[int64, *FieldInfo](),
-		fieldIndexes:       typeutil.NewConcurrentMap[int64, *IndexedFieldInfo](),
-		fieldJSONStats:     make(map[int64]*querypb.JsonStatsInfo),
+		baseSegment:    base,
+		manager:        manager,
+		ptrLock:        locker,
+		ptr:            C.CSegmentInterface(csegment.RawPointer()),
+		csegment:       csegment,
+		fields:         typeutil.NewConcurrentMap[int64, *FieldInfo](),
+		fieldIndexes:   typeutil.NewConcurrentMap[int64, *IndexedFieldInfo](),
+		fieldJSONStats: make(map[int64]*querypb.JsonStatsInfo),
 
 		memSize:         atomic.NewInt64(-1),
 		binlogSize:      atomic.NewInt64(0),
@@ -552,32 +555,83 @@ func (s *LocalSegment) MemSize() int64 {
 	return memSize
 }
 
-func (s *LocalSegment) LastDeltaTimestamp() uint64 {
-	return s.lastDeltaTimestamp.Load()
+// deltaLoadState tracks historical deltalog watermark and manifest delta paths
+// as a zero-value-safe embedded struct shared by LocalSegment and sealedReadState.
+type deltaLoadState struct {
+	lastDeltaTimestamp atomic.Uint64
+	mu                 sync.Mutex
+	loadedPaths        map[string]struct{}
 }
 
-// advanceLastDeltaTimestamp moves lastDeltaTimestamp forward to max(current, max(tss)).
-// Historical delete loading uses this watermark to skip files already applied.
-// Timestamps in a batch can arrive out of order.
-func (s *LocalSegment) advanceLastDeltaTimestamp(tss []typeutil.Timestamp) {
+func advanceAtomicTimestamp(dst *atomic.Uint64, tss []typeutil.Timestamp) {
 	if len(tss) == 0 {
 		return
 	}
-	maxTs := tss[0]
-	for _, t := range tss[1:] {
-		if t > maxTs {
-			maxTs = t
-		}
-	}
+	maxTs := slices.Max(tss)
 	for {
-		cur := s.lastDeltaTimestamp.Load()
-		if maxTs <= cur {
-			return
-		}
-		if s.lastDeltaTimestamp.CompareAndSwap(cur, maxTs) {
+		cur := dst.Load()
+		if maxTs <= cur || dst.CompareAndSwap(cur, maxTs) {
 			return
 		}
 	}
+}
+
+func (d *deltaLoadState) LastTimestamp() uint64 {
+	return d.lastDeltaTimestamp.Load()
+}
+
+func (d *deltaLoadState) advanceTimestamp(tss []typeutil.Timestamp) {
+	advanceAtomicTimestamp(&d.lastDeltaTimestamp, tss)
+}
+
+func (d *deltaLoadState) hasLoadedPath(path string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, ok := d.loadedPaths[path]
+	return ok
+}
+
+func (d *deltaLoadState) recordLoadedPaths(paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.loadedPaths == nil {
+		d.loadedPaths = make(map[string]struct{}, len(paths))
+	}
+	for _, p := range paths {
+		if p != "" {
+			d.loadedPaths[p] = struct{}{}
+		}
+	}
+}
+
+func (d *deltaLoadState) copyFrom(src *deltaLoadState) {
+	ts := src.LastTimestamp()
+	src.mu.Lock()
+	paths := maps.Clone(src.loadedPaths)
+	src.mu.Unlock()
+	d.mu.Lock()
+	d.loadedPaths = paths
+	d.lastDeltaTimestamp.Store(ts)
+	d.mu.Unlock()
+}
+
+func (d *deltaLoadState) reset() {
+	d.mu.Lock()
+	d.loadedPaths = nil
+	d.lastDeltaTimestamp.Store(0)
+	d.mu.Unlock()
+}
+
+func (s *LocalSegment) LastDeltaTimestamp() uint64 {
+	return max(s.streamDeltaTimestamp.Load(), s.deltaState.LastTimestamp())
+}
+
+// advanceLastDeltaTimestamp moves the streaming delta watermark forward to max(current, max(tss)).
+func (s *LocalSegment) advanceLastDeltaTimestamp(tss []typeutil.Timestamp) {
+	advanceAtomicTimestamp(&s.streamDeltaTimestamp, tss)
 }
 
 func (s *LocalSegment) GetIndexByID(indexID int64) *IndexedFieldInfo {
@@ -997,6 +1051,17 @@ func (s *LocalSegment) LoadFieldData(ctx context.Context, fieldID int64, rowCoun
 }
 
 func (s *LocalSegment) LoadDeltaData(ctx context.Context, deltaData *storage.DeltaData) error {
+	if err := s.loadDeltaDataToTarget(ctx, segcore.CSegmentInterface(s.ptr), true, deltaData); err != nil {
+		return err
+	}
+	if deltaData.DeleteRowCount() > 0 {
+		s.rowNum.Store(-1)
+		s.deltaState.advanceTimestamp(deltaData.DeleteTimestamps())
+	}
+	return nil
+}
+
+func (s *LocalSegment) loadDeltaDataToTarget(ctx context.Context, target segcore.CSegmentInterface, lockBase bool, deltaData *storage.DeltaData) error {
 	if deltaData.DeleteRowCount() == 0 {
 		return nil
 	}
@@ -1015,8 +1080,10 @@ func (s *LocalSegment) LoadDeltaData(ctx context.Context, deltaData *storage.Del
 		mlog.FieldSegmentID(s.ID()),
 	)
 
-	s.deltaMut.Lock()
-	defer s.deltaMut.Unlock()
+	if lockBase {
+		s.deltaMut.Lock()
+		defer s.deltaMut.Unlock()
+	}
 
 	// See comment in Delete(): segcore dedups at (PK, ts) level, and tss is
 	// NOT sorted across L0 segments (BufferForwarder appends in iteration
@@ -1055,7 +1122,7 @@ func (s *LocalSegment) LoadDeltaData(ctx context.Context, deltaData *storage.Del
 				"Sync",
 			).Observe(float64(time.Since(start).Milliseconds()))
 		}()
-		status = C.LoadDeletedRecord(s.ptr, loadInfo)
+		status = C.LoadDeletedRecord(C.CSegmentInterface(target), loadInfo)
 		return nil, nil
 	}).Await()
 
@@ -1065,9 +1132,6 @@ func (s *LocalSegment) LoadDeltaData(ctx context.Context, deltaData *storage.Del
 		mlog.FieldSegmentID(s.ID())); err != nil {
 		return err
 	}
-
-	s.rowNum.Store(-1)
-	s.advanceLastDeltaTimestamp(tss)
 
 	log.Info(ctx, "load deleted record done",
 		mlog.Int64("rowNum", rowNum),
@@ -1222,6 +1286,7 @@ func (s *LocalSegment) ReleaseSegmentData() {
 		C.ClearSegmentData(s.ptr)
 		return nil, nil
 	}).Await()
+	s.deltaState.reset()
 	for _, indexInfo := range s.Indexes() {
 		indexInfo.IsLoaded = false
 	}

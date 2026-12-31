@@ -202,6 +202,12 @@ func TestImportV3VersionGate(t *testing.T) {
 	assertBoolVersionGate(t, params, &params.DataCoordCfg.EnableImportV3, "3.0.7", time.Minute)
 }
 
+func TestImportDeleteVersionGate(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true)))
+	assertBoolVersionGate(t, params, &params.DataCoordCfg.EnableImportDelete, "3.1.0", time.Minute)
+}
+
 func TestMultiScalarIndexEnableVersionGate(t *testing.T) {
 	params := &ComponentParam{}
 	params.Init(NewBaseTable(SkipRemote(true)))

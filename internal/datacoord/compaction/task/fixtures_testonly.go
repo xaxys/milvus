@@ -45,6 +45,7 @@ func NewDefaultMockCompactionMeta(t *testing.T) *MockCompactionMeta {
 	m.EXPECT().RecomputeCompactionDataView(mock.Anything, mock.Anything).Return().Maybe()
 	m.EXPECT().UnpublishedSegmentMembers(mock.Anything, mock.Anything).Return(typeutil.NewUniqueSet()).Maybe()
 	m.EXPECT().SegmentChangeL0Channels(mock.Anything).Return(typeutil.NewSet[string]()).Maybe()
+	m.EXPECT().SegmentChangeSupersedingChannels().Return(typeutil.NewSet[string]()).Maybe()
 	m.EXPECT().ReserveGroupSort(mock.Anything).Return(false).Maybe()
 	return m
 }

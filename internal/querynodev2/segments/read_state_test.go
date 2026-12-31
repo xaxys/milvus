@@ -29,8 +29,8 @@ func prepareReadStateForTest(ctx context.Context, local *LocalSegment, reuse Rea
 	if err != nil {
 		return nil, err
 	}
-	return local.prepareReadState(ctx, reuse, prepared, collection, func(native segcore.CSegment, prepared *querypb.SegmentLoadInfo) error {
-		return native.Reopen(ctx, &segcore.ReopenRequest{LoadInfo: prepared, Collection: collection.GetCCollection(), LoadFields: collection.loadFields.Collect(), FieldHints: collection.fieldHints})
+	return local.prepareReadState(ctx, reuse, prepared, collection, func(read *sealedReadState, prepared *querypb.SegmentLoadInfo) error {
+		return read.native.Reopen(ctx, &segcore.ReopenRequest{LoadInfo: prepared, Collection: collection.GetCCollection(), LoadFields: collection.loadFields.Collect(), FieldHints: collection.fieldHints})
 	})
 }
 

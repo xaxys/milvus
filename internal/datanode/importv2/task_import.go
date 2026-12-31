@@ -207,7 +207,7 @@ func (t *ImportTask) Execute() []*conc.Future[any] {
 		// the source cluster if the job is replicated -- log it so the rolling-upgrade
 		// window is greppable instead of silent.
 		cur := importid.NewFileIDRange(file)
-		if cur == nil && importid.NeedsFileIDRanges(t.GetSchema(), req.GetOptions()) {
+		if cur == nil && importid.NeedsFileIDRanges(t.GetSchema(), req.GetOptions(), internalpb.WriteMode_WRITE_MODE_APPEND) {
 			mlog.Warn(t.ctx, "no per-file range on an import file, falling back to the local allocator",
 				WrapLogFields(t, mlog.String("file", file.String()))...)
 		}

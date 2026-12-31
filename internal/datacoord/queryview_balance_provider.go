@@ -31,15 +31,23 @@ func (s *Server) RefreshDataView(ctx context.Context, collectionID int64) (*view
 	return version, nil
 }
 
-func (s *Server) refreshImportDataView(ctx context.Context, collectionID int64) (dataview.DataViewRef, error) {
+func (s *Server) recomputeDataViewRef(
+	ctx context.Context,
+	collectionID int64,
+	projection func(context.Context, int64, *viewpb.DataViewOfCollection) ([]dataview.LoadableSegment, error),
+) (dataview.DataViewRef, error) {
 	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
 		return nil, err
 	}
-	ref, err := s.dataViewManager.RecomputeNowWithRef(ctx, collectionID, s.meta.LoadableProjection)
+	ref, err := s.dataViewManager.RecomputeNowWithRef(ctx, collectionID, projection)
 	if err != nil || ref != nil {
 		return ref, err
 	}
 	return nil, s.missingDataViewError(ctx, collectionID)
+}
+
+func (s *Server) refreshImportDataView(ctx context.Context, collectionID int64) (dataview.DataViewRef, error) {
+	return s.recomputeDataViewRef(ctx, collectionID, s.meta.LoadableProjectionUnfenced)
 }
 
 func (s *Server) missingDataViewError(ctx context.Context, collectionID int64) error {
@@ -68,5 +76,5 @@ func (s *Server) refreshBroadcastDataView(ctx context.Context, collectionID int6
 	if !s.meta.GetCollection(collectionID).IsCreated() {
 		return nil, merr.WrapErrServiceNotReadyMsg("waiting for collection %d publication before pinning DataView", collectionID)
 	}
-	return s.refreshImportDataView(ctx, collectionID)
+	return s.recomputeDataViewRef(ctx, collectionID, s.meta.LoadableProjection)
 }

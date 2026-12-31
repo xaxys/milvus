@@ -97,16 +97,25 @@ func prepareImportV3JobGC(jc *importV3JobContext) bool {
 			ready = false
 			continue
 		}
-		if jc.job.GetState() == internalpb.ImportJobState_Failed && task.GetType() == ImportTaskV3Type {
-			v3 := task.(*importTaskV3).task.Load()
-			segmentIDs := []int64(nil)
-			if segmentID := v3.GetSegmentId(); segmentID != 0 {
-				segmentIDs = append(segmentIDs, segmentID)
+		if jc.job.GetState() == internalpb.ImportJobState_Failed {
+			var segmentIDs []int64
+			switch task.GetType() {
+			case ImportTaskV3Type:
+				v3 := task.(*importTaskV3).task.Load()
+				if v3.GetSegmentId() != 0 {
+					segmentIDs = append(segmentIDs, v3.GetSegmentId())
+				}
+				segmentIDs = append(segmentIDs, v3.GetOldSegmentIds()...)
+			case ReduceTaskType:
+				rt := task.(*reduceTask).task.Load()
+				if rt.GetSegmentId() != 0 {
+					segmentIDs = append(segmentIDs, rt.GetSegmentId())
+				}
+				segmentIDs = append(segmentIDs, rt.GetOldSegmentIds()...)
 			}
 			// The superseded segments of earlier runs are dropped here too, so a
 			// failed job never leaves a retry's old segment behind. The drop is
 			// idempotent (missing/dropped ids are skipped).
-			segmentIDs = append(segmentIDs, v3.GetOldSegmentIds()...)
 			if len(segmentIDs) > 0 {
 				if err := jc.meta.UpdateSegmentsInfo(jc.ctx, dropImportV3Segments(segmentIDs)); err != nil {
 					jc.log.Warn(jc.ctx, "drop import v3 segments during failed job GC", WrapTaskLog(task, mlog.Err(err))...)

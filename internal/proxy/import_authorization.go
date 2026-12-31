@@ -68,17 +68,36 @@ func (node *Proxy) resolveImportResource(ctx context.Context, collectionID int64
 	}, nil
 }
 
-// authorizedImportJobResource returns the current collection after checking Import.
+var defaultImportPrivileges = []string{commonpb.ObjectPrivilege_PrivilegeImport.String()}
+
+func requiredImportPrivileges(writeMode internalpb.WriteMode) []string {
+	switch writeMode {
+	case internalpb.WriteMode_WRITE_MODE_DELETE:
+		return []string{
+			commonpb.ObjectPrivilege_PrivilegeImport.String(),
+			commonpb.ObjectPrivilege_PrivilegeDelete.String(),
+		}
+	case internalpb.WriteMode_WRITE_MODE_UPSERT:
+		return []string{
+			commonpb.ObjectPrivilege_PrivilegeImport.String(),
+			commonpb.ObjectPrivilege_PrivilegeUpsert.String(),
+		}
+	default:
+		return defaultImportPrivileges
+	}
+}
+
+// authorizedImportJobResource returns the current collection after checking privileges.
 // A nil resource with no error means the target disappeared and this caller
-// has instance-wide Import privileges on the retained job.
-func (node *Proxy) authorizedImportJobResource(ctx context.Context, collectionID int64) (*importResource, error) {
-	subject, err := importSubject(ctx)
+// has instance-wide privileges on the retained job.
+func (node *Proxy) authorizedImportJobResource(ctx context.Context, collectionID int64, privileges []string) (*importResource, error) {
+	subject, err := importSubject(ctx, privileges)
 	if err != nil {
 		return nil, err
 	}
 	resource, err := node.resolveImportResource(ctx, collectionID)
 	if err == nil {
-		err = node.authorizeImportResource(ctx, collectionID, resource, subject)
+		err = node.authorizeImportResource(ctx, collectionID, resource, subject, privileges)
 	}
 	if errors.IsAny(err, merr.ErrCollectionNotFound, merr.ErrDatabaseNotFound) {
 		if subject.bypass {
@@ -100,11 +119,11 @@ func (node *Proxy) authorizeImportMutation(ctx context.Context, jobID int64) err
 	if err := merr.CheckRPCCall(snapshot, err); err != nil {
 		return err
 	}
-	_, err = node.authorizedImportJobResource(ctx, snapshot.GetCollectionId())
+	_, err = node.authorizedImportJobResource(ctx, snapshot.GetCollectionId(), requiredImportPrivileges(snapshot.GetWriteMode()))
 	return err
 }
 
-func importSubject(ctx context.Context) (rbacSubject, error) {
+func importSubject(ctx context.Context, privileges []string) (rbacSubject, error) {
 	if authorizationDisabled() {
 		return rbacSubject{bypass: true}, nil
 	}
@@ -112,30 +131,47 @@ func importSubject(ctx context.Context) (rbacSubject, error) {
 	if err != nil || subject.bypass {
 		return subject, err
 	}
-	subject.bypass, err = privilege.HasGlobalCollectionPrivilege(subject.roleNames, commonpb.ObjectPrivilege_PrivilegeImport.String())
-	return subject, err
-}
-
-func (r *importResource) authorize(subject rbacSubject) error {
-	// The name is already canonical. Resolving it as an alias again through
-	// a potentially stale cache could change the resource being authorized.
-	for _, role := range subject.roleNames {
-		allowed, err := isRolePermitted(role, r.dbName, commonpb.ObjectType_Collection.String(), r.collectionName, commonpb.ObjectPrivilege_PrivilegeImport.String())
+	subject.bypass = true
+	for _, priv := range privileges {
+		hasGlobal, err := privilege.HasGlobalCollectionPrivilege(subject.roleNames, priv)
 		if err != nil {
-			return err
+			return rbacSubject{}, err
 		}
-		if allowed {
-			return nil
+		if !hasGlobal {
+			subject.bypass = false
+			break
 		}
 	}
-	return importPrivilegeDenied()
+	return subject, nil
 }
 
-func (node *Proxy) authorizeImportResource(ctx context.Context, collectionID int64, resource *importResource, subject rbacSubject) error {
+func (r *importResource) authorize(subject rbacSubject, privileges []string) error {
+	// The name is already canonical. Resolving it as an alias again through
+	// a potentially stale cache could change the resource being authorized.
+	for _, priv := range privileges {
+		permitted := false
+		for _, role := range subject.roleNames {
+			allowed, err := isRolePermitted(role, r.dbName, commonpb.ObjectType_Collection.String(), r.collectionName, priv)
+			if err != nil {
+				return err
+			}
+			if allowed {
+				permitted = true
+				break
+			}
+		}
+		if !permitted {
+			return importPrivilegeDenied()
+		}
+	}
+	return nil
+}
+
+func (node *Proxy) authorizeImportResource(ctx context.Context, collectionID int64, resource *importResource, subject rbacSubject, privileges []string) error {
 	if subject.bypass {
 		return nil
 	}
-	if err := resource.authorize(subject); err != nil {
+	if err := resource.authorize(subject, privileges); err != nil {
 		return err
 	}
 	if !resource.revisionKnown {
@@ -164,7 +200,7 @@ func (node *Proxy) filterImportJobs(ctx context.Context, dbName string, collecti
 	if len(resp.GetCollectionIds()) != n || len(resp.GetCollectionNames()) != n || len(resp.GetStates()) != n || len(resp.GetReasons()) != n || len(resp.GetProgresses()) != n {
 		return nil, merr.WrapErrServiceUnavailable("import job response lacks aligned resource identities")
 	}
-	subject, err := importSubject(ctx)
+	subject, err := importSubject(ctx, defaultImportPrivileges)
 	if err != nil {
 		return nil, err
 	}
@@ -210,7 +246,7 @@ func (node *Proxy) filterImportJobs(ctx context.Context, dbName string, collecti
 		if !ok {
 			d.resource, d.err = node.resolveImportResource(ctx, id)
 			if d.err == nil && d.resource.dbName == dbName {
-				d.err = node.authorizeImportResource(ctx, id, d.resource, subject)
+				d.err = node.authorizeImportResource(ctx, id, d.resource, subject, defaultImportPrivileges)
 			}
 			decisions[id] = d
 		}

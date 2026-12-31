@@ -82,7 +82,7 @@ func writeFragment(spec *writeSpec, vchannelOrdinal, partitionOrdinal int, input
 			_ = writer.Close()
 		}
 	}()
-	rows, timings, err := storage.Sort(uint64(spec.writers.Share), spec.fragmentSchema, input.readers, writer, nil, spec.sortFields, nil)
+	rows, timings, err := storage.Sort(uint64(spec.writers.Share), spec.fragmentSchema, input.readers, writer, spec.sortFields, storage.SortOptions{})
 	if err != nil {
 		return nil, err
 	}

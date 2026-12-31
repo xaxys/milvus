@@ -477,6 +477,7 @@ enum ImportJobState {
   AssigningIDRange = 10;
   Planning = 11;
   Resharding = 12;
+  Reducing = 13;
 }
 
 // Immutable, coordinator-expanded input for typed snapshot jobs.
@@ -551,6 +552,12 @@ enum ImportVersion {
   ImportVersionV3 = 3; // count-only preimport + ReshardTask + ImportTaskV3
 }
 
+enum WriteMode {
+  WRITE_MODE_APPEND = 0;
+  WRITE_MODE_DELETE = 1;
+  WRITE_MODE_UPSERT = 2;
+}
+
 message ImportRequestInternal {
   int64 dbID = 1 [deprecated=true];
   int64 collectionID = 2;
@@ -567,6 +574,7 @@ message ImportRequestInternal {
   // Internal import execution version. Direct requests may leave
   // ImportVersionUnspecified for DataCoord to select V2 or V3.
   ImportVersion version = 13;
+  WriteMode write_mode = 14;
 }
 
 message ImportRequest {
@@ -575,6 +583,7 @@ message ImportRequest {
   string partition_name = 3;
   repeated ImportFile files = 4;
   repeated common.KeyValuePair options = 5;
+  WriteMode write_mode = 6;
 }
 
 message ImportResponse {
@@ -612,6 +621,7 @@ message GetImportProgressResponse {
   // Persisted job identity. Names alone cannot identify the authorization resource.
   int64 collection_id = 11;
   int64 logical_write_bytes = 12;
+  WriteMode write_mode = 13;
 }
 
 message ListImportsRequestInternal {

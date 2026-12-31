@@ -1009,3 +1009,146 @@ func TestPrimaryKeyColumnNeverSkippedEvenWhenAllIndexesHaveRawData(t *testing.T)
 	// PK (400) is NEVER skipped.
 	require.EqualValues(t, 400, withPKFinal.MemoryBytes-baseFinal.MemoryBytes)
 }
+
+func TestSealedHistoricalDeltaResourceCaps(t *testing.T) {
+	paramtable.Init()
+	schema := &schemapb.CollectionSchema{
+		Name: "delta_cap_test",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		},
+	}
+	const (
+		numRows    = int64(1_000_000)
+		window16MB = int64(16 << 20)
+	)
+	windowParam := &paramtable.Get().QueryNodeCfg.LoadFieldDataReadWindowSizeBytes
+	oldWindow := windowParam.SwapTempValue(strconv.FormatInt(window16MB, 10))
+	defer windowParam.SwapTempValue(oldWindow)
+
+	t.Run("small V3 deltalog remains unchanged", func(t *testing.T) {
+		const smallDelta = int64(3 << 20) // 3 MiB < 20 * 1M (~19.07 MiB)
+		info := &querypb.SegmentLoadInfo{
+			SegmentID:      1,
+			Level:          datapb.SegmentLevel_L1,
+			NumOfRows:      numRows,
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   "manifest",
+			Stats: &datapb.Statistics{
+				DeleteNumRows:   100_000,
+				DeltaBinlogSize: smallDelta,
+			},
+		}
+		finalUsage, err := EstimateSegmentFinalResource(context.Background(), schema, info, SegmentFinalEstimateOptions{DeltaDataExpansionFactor: 3}, nil)
+		require.NoError(t, err)
+		require.EqualValues(t, smallDelta, finalUsage.MemoryBytes)
+		require.EqualValues(t, 2*smallDelta, EstimateDeltaLoadingBytesSince(schema, info, 3, 0))
+		require.EqualValues(t, 2*smallDelta, EstimateAncillaryLoadingResource(schema, info, new(uint64), 3).MemoryBytes)
+	})
+
+	t.Run("huge V3 deltalog caps final and windowed loading including pathless summary placeholders", func(t *testing.T) {
+		const hugeDelta = int64(1500 << 20) // 1.5 GiB -> raw_2 = 3.0 GiB
+		wantFinal := uint64(numRows) * 20
+		wantLoading := uint64(window16MB)*10 + uint64(numRows)*40
+		for _, withPathlessSummary := range []bool{false, true} {
+			info := &querypb.SegmentLoadInfo{
+				SegmentID:      2,
+				Level:          datapb.SegmentLevel_L1,
+				NumOfRows:      numRows,
+				StorageVersion: storage.StorageV3,
+				ManifestPath:   "manifest",
+				Stats: &datapb.Statistics{
+					DeleteNumRows:   10_000_000,
+					DeltaBinlogSize: hugeDelta,
+				},
+			}
+			if withPathlessSummary {
+				// DataCoord applyL0Deltalogs keeps pathless summary entries on V3 segments.
+				info.Deltalogs = []*datapb.FieldBinlog{{
+					Binlogs: []*datapb.Binlog{{LogID: 9001, EntriesNum: 10_000_000, MemorySize: hugeDelta}},
+				}}
+			}
+			finalUsage, err := EstimateSegmentFinalResource(context.Background(), schema, info, SegmentFinalEstimateOptions{DeltaDataExpansionFactor: 3}, nil)
+			require.NoError(t, err)
+			require.EqualValues(t, wantFinal, finalUsage.MemoryBytes)
+			require.EqualValues(t, wantLoading, EstimateDeltaLoadingBytesSince(schema, info, 3, 0))
+			require.EqualValues(t, wantLoading, EstimateAncillaryLoadingResource(schema, info, new(uint64), 3).MemoryBytes)
+		}
+	})
+
+	t.Run("V1 explicit deltalogs cap final but leave loading uncapped", func(t *testing.T) {
+		const hugeDelta = int64(500 << 20)
+		wantFinal := uint64(numRows) * 20
+		wantRawLoading := 2 * uint64(hugeDelta)
+
+		v1Info := &querypb.SegmentLoadInfo{
+			SegmentID: 3,
+			Level:     datapb.SegmentLevel_L1,
+			NumOfRows: numRows,
+			Deltalogs: []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{{LogPath: "delta_log/1/2/3/9001", EntriesNum: 5_000_000, MemorySize: hugeDelta}},
+			}},
+		}
+		finalUsage, err := EstimateSegmentFinalResource(context.Background(), schema, v1Info, SegmentFinalEstimateOptions{DeltaDataExpansionFactor: 3}, nil)
+		require.NoError(t, err)
+		require.EqualValues(t, wantFinal, finalUsage.MemoryBytes)
+		require.EqualValues(t, wantRawLoading, EstimateDeltaLoadingBytesSince(schema, v1Info, 3, 0))
+
+		// Explicit file paths attached onto a manifest-bearing descriptor also stay uncapped during loading.
+		hybridInfo := proto.Clone(v1Info).(*querypb.SegmentLoadInfo)
+		hybridInfo.StorageVersion = storage.StorageV3
+		hybridInfo.ManifestPath = "manifest"
+		require.EqualValues(t, wantRawLoading, EstimateDeltaLoadingBytesSince(schema, hybridInfo, 3, 0))
+	})
+
+	t.Run("L0 segments are never capped for final or loading", func(t *testing.T) {
+		const hugeDelta = int64(500 << 20)
+		l0Info := &querypb.SegmentLoadInfo{
+			SegmentID:      4,
+			Level:          datapb.SegmentLevel_L0,
+			NumOfRows:      numRows,
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   "manifest",
+			Stats: &datapb.Statistics{
+				DeleteNumRows:   5_000_000,
+				DeltaBinlogSize: hugeDelta,
+			},
+		}
+		finalUsage, err := EstimateSegmentFinalResource(context.Background(), schema, l0Info, SegmentFinalEstimateOptions{DeltaDataExpansionFactor: 3}, nil)
+		require.NoError(t, err)
+		require.EqualValues(t, uint64(hugeDelta), finalUsage.MemoryBytes)
+		require.EqualValues(t, 2*uint64(hugeDelta), EstimateDeltaLoadingBytesSince(schema, l0Info, 3, 0))
+	})
+
+	t.Run("zero rows non-positive window and uint64 overflow fall back to raw", func(t *testing.T) {
+		const rawDelta = int64(500 << 20)
+		zeroRowInfo := &querypb.SegmentLoadInfo{
+			SegmentID:      5,
+			Level:          datapb.SegmentLevel_L1,
+			NumOfRows:      0,
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   "manifest",
+			Stats:          &datapb.Statistics{DeltaBinlogSize: rawDelta},
+		}
+		finalZero, err := EstimateSegmentFinalResource(context.Background(), schema, zeroRowInfo, SegmentFinalEstimateOptions{}, nil)
+		require.NoError(t, err)
+		require.EqualValues(t, uint64(rawDelta), finalZero.MemoryBytes)
+		require.EqualValues(t, 2*uint64(rawDelta), EstimateDeltaLoadingBytesSince(schema, zeroRowInfo, 3, 0))
+
+		validInfo := proto.Clone(zeroRowInfo).(*querypb.SegmentLoadInfo)
+		validInfo.NumOfRows = numRows
+		for _, w := range []int64{0, -1, math.MaxInt64} {
+			prev := windowParam.SwapTempValue(strconv.FormatInt(w, 10))
+			require.EqualValues(t, 2*uint64(rawDelta), EstimateDeltaLoadingBytesSince(schema, validInfo, 3, 0))
+			windowParam.SwapTempValue(prev)
+		}
+
+		// Row multiplication overflow (20 * math.MaxInt64 and 40 * math.MaxInt64 > math.MaxUint64).
+		overflowRowsInfo := proto.Clone(validInfo).(*querypb.SegmentLoadInfo)
+		overflowRowsInfo.NumOfRows = math.MaxInt64
+		finalOverflow, err := EstimateSegmentFinalResource(context.Background(), schema, overflowRowsInfo, SegmentFinalEstimateOptions{}, nil)
+		require.NoError(t, err)
+		require.EqualValues(t, uint64(rawDelta), finalOverflow.MemoryBytes)
+		require.EqualValues(t, 2*uint64(rawDelta), EstimateDeltaLoadingBytesSince(schema, overflowRowsInfo, 3, 0))
+	})
+}

@@ -135,15 +135,54 @@ func reshardPlan(job ImportJob, p *datapb.ReshardTask, cfg importV3Config) (*imp
 	if err != nil {
 		return nil, err
 	}
+	sourceSchema := job.GetSchema()
+	var fieldIDs []int64
+	final := false
+	switch job.GetWriteMode() {
+	case internalpb.WriteMode_WRITE_MODE_DELETE:
+		pkField, err := typeutil.GetPrimaryFieldSchema(job.GetSchema())
+		if err != nil {
+			return nil, err
+		}
+		fieldIDs = []int64{pkField.GetFieldID()}
+		final = true
+	case internalpb.WriteMode_WRITE_MODE_UPSERT:
+		sourceSchema, err = importutilv2.UpsertExplicitPKSchema(job.GetSchema())
+		if err != nil {
+			return nil, err
+		}
+	}
 	return &importv3pb.ReshardTaskPlan{
 		CollectionId:     job.GetCollectionID(),
-		CollectionSchema: job.GetSchema(),
+		CollectionSchema: sourceSchema,
 		Vchannels:        append([]string(nil), job.GetVchannels()...),
 		PartitionIds:     append([]int64(nil), job.GetPartitionIDs()...),
 		Files:            append([]*internalpb.ImportFile(nil), files...),
 		Options:          append([]*commonpb.KeyValuePair(nil), job.GetOptions()...),
 		FragmentSize:     fragmentSize,
+		FieldIds:         fieldIDs,
+		Final:            final,
 	}, nil
+}
+
+func importV3EmitsL1Segment(job ImportJob) bool {
+	return job.GetWriteMode() != internalpb.WriteMode_WRITE_MODE_DELETE
+}
+
+func importV3EmitsSST(job ImportJob) bool {
+	return job.GetWriteMode() == internalpb.WriteMode_WRITE_MODE_DELETE ||
+		job.GetWriteMode() == internalpb.WriteMode_WRITE_MODE_UPSERT
+}
+
+func importV3DuplicateKeyPolicy(mode internalpb.WriteMode) importv3pb.DuplicateKeyPolicy {
+	switch mode {
+	case internalpb.WriteMode_WRITE_MODE_UPSERT:
+		return importv3pb.DuplicateKeyPolicy_DUPLICATE_KEY_REJECT
+	case internalpb.WriteMode_WRITE_MODE_DELETE:
+		return importv3pb.DuplicateKeyPolicy_DUPLICATE_KEY_DEDUP
+	default:
+		return importv3pb.DuplicateKeyPolicy_DUPLICATE_KEY_ALLOW
+	}
 }
 
 // importPlan derives the execution plan from durable records and the current writer settings.
@@ -151,7 +190,22 @@ func importPlan(job ImportJob, p *datapb.ImportTaskV3, cfg importV3Config) (*imp
 	if p.GetRows() <= 0 {
 		return nil, merr.WrapErrImportSysFailedMsg("import v3 task %d has no planned rows", p.GetTaskId())
 	}
-	backup := importutilv2.IsBackup(job.GetOptions())
+	fanIn := getImportV3FanIn(cfg.fragmentMergeFanIn, len(p.GetFragments()))
+	plan := &importv3pb.ImportTaskPlan{
+		PartitionId:        p.GetPartitionId(),
+		Fragments:          p.GetFragments(),
+		Rows:               p.GetRows(),
+		FanIn:              int32(fanIn),
+		CollectionSchema:   job.GetSchema(),
+		CollectionId:       job.GetCollectionID(),
+		DuplicateKeyPolicy: importV3DuplicateKeyPolicy(job.GetWriteMode()),
+	}
+	if importV3EmitsSST(job) {
+		plan.SstWriter = &importv3pb.SSTWriterSpec{EmitAnchors: true}
+	}
+	if !importV3EmitsL1Segment(job) {
+		return plan, nil
+	}
 	segmentSchema := typeutil.AppendSystemFields(job.GetSchema())
 	if err := validateImportV3StorageVersion(segmentSchema, cfg.storageVersion); err != nil {
 		return nil, err
@@ -160,18 +214,10 @@ func importPlan(job ImportJob, p *datapb.ImportTaskV3, cfg importV3Config) (*imp
 	if err != nil {
 		return nil, err
 	}
-	fanIn := getImportV3FanIn(cfg.fragmentMergeFanIn, len(p.GetFragments()))
-	return &importv3pb.ImportTaskPlan{
-		PartitionId:      p.GetPartitionId(),
-		Fragments:        p.GetFragments(),
-		Rows:             p.GetRows(),
-		FanIn:            int32(fanIn),
-		Writer:           spec,
-		CollectionSchema: job.GetSchema(),
-		DataTs:           job.GetDataTs(),
-		CollectionId:     job.GetCollectionID(),
-		Backup:           backup,
-	}, nil
+	plan.Writer = spec
+	plan.DataTs = job.GetDataTs()
+	plan.Backup = importutilv2.IsBackup(job.GetOptions())
+	return plan, nil
 }
 
 // validateImportV3StorageVersion fails a TEXT collection when the given storage

@@ -14,6 +14,12 @@ import "internal.proto";
 import "plan.proto";
 import "schema.proto";
 
+enum DuplicateKeyPolicy {
+  DUPLICATE_KEY_ALLOW = 0;
+  DUPLICATE_KEY_DEDUP = 1;
+  DUPLICATE_KEY_REJECT = 2;
+}
+
 message ReshardTaskPlan {
   int64 collection_id = 1;
   schema.CollectionSchema collection_schema = 2;
@@ -23,6 +29,11 @@ message ReshardTaskPlan {
   repeated common.KeyValuePair options = 7;
   int64 fragment_size = 8;
   plan.Expr rls_check_predicate = 10;
+  // Optional projected field IDs. Empty selects all user fields.
+  repeated int64 field_ids = 11;
+  // True when reshard fragments are the final L0 delete input, skipping RowID
+  // allocation and function output materialization.
+  bool final = 12;
 }
 
 message FragmentDescriptor {
@@ -43,6 +54,22 @@ message FragmentRef {
   int64 rows = 2;
   // Normalized decoded bytes from the reshard manifest, retained for admission.
   int64 logical_bytes = 3;
+}
+
+// SSTDescriptor describes one ordered SST emitted by an ImportTaskV3 and
+// consumed by downstream ReduceTask processing.
+message SSTDescriptor {
+  string path = 1;
+  int64 rows = 2;
+  int64 pk_logical_bytes = 3;
+  int64 compressed_bytes = 4;
+  bytes min_key = 5;
+  bytes max_key = 6;
+}
+
+// SSTWriterSpec configures optional ordered SST emission on an ImportTaskPlan.
+message SSTWriterSpec {
+  bool emit_anchors = 1;
 }
 
 message ColumnGroupSpec {
@@ -89,4 +116,26 @@ message ImportTaskPlan {
   // already carry every function output column; ordinary fragments carry them
   // because Reshard computed them.
   bool backup = 12;
+  DuplicateKeyPolicy duplicate_key_policy = 13;
+  // Optional ordered SST side output. When writer is nil, the task emits only
+  // this SST without creating an L1 segment.
+  SSTWriterSpec sst_writer = 14;
+}
+
+// ReduceTaskPlan is the complete execution input of one ReduceTask run. It is
+// built at dispatch from the ImportJob and completed ImportTaskV3 SST outputs,
+// and travels inside ReduceTaskRequest; it is never persisted.
+message ReduceTaskPlan {
+  int64 collection_id = 1;
+  int64 partition_id = 2;
+  schema.CollectionSchema collection_schema = 3;
+  repeated SSTDescriptor inputs = 4;
+  DuplicateKeyPolicy duplicate_key_policy = 5;
+  // Deterministic key-range slice index in [0, total_ranges) derived by the
+  // worker from the input SSTs' embedded anchors when total_ranges > 1.
+  int32 range_index = 6;
+  int32 total_ranges = 7;
+  // True when this reduce task writes one StorageV3 L0 delta segment from the
+  // merged primary keys in its assigned key range.
+  bool emit_l0 = 8;
 }

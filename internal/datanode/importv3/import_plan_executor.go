@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	flushio "github.com/milvus-io/milvus/internal/flushcommon/io"
+	"github.com/milvus-io/milvus/internal/pkindex/sst"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -82,41 +83,54 @@ func executeImportPlan(
 			attribute.Int64("segment_id", req.GetSegmentId()),
 		))
 	defer span.End()
-	fragmentSchema := importutilv2.FragmentSchema(plan.GetCollectionSchema(), plan.GetBackup())
-	segmentSchema := typeutil.AppendSystemFields(plan.GetCollectionSchema())
-	sortFields, err := importutilv2.SortFieldIDs(plan.GetCollectionSchema())
-	if err != nil {
-		return nil, err
+	emitL1 := plan.GetWriter() != nil
+	sstSpec := plan.GetSstWriter()
+	emitSST := sstSpec != nil
+	if !emitL1 && !emitSST {
+		return nil, merr.WrapErrImportSysFailedMsg("ImportTaskV3 plan has neither writer nor sst_writer")
 	}
-	logAllocator := allocator.NewLocalAllocator(req.GetLogRange().GetBegin(), req.GetLogRange().GetEnd())
-	writerSpec := plan.GetWriter()
-	segmentID := req.GetSegmentId()
-	// Reshard uses the source context only to read original backup data and
-	// writes fragments with the target collection's context. pluginContext is
-	// the target context used below to read those fragments. The final writer uses that same target snapshot.
-	writerOptions, err := buildImportV3WriterOptions(
-		req.GetStorageConfig(),
-		plan.GetCollectionId(),
-		plan.GetPartitionId(),
-		plan.GetRows(),
-		segmentSchema,
-		writerSpec,
+	var (
+		fragmentSchema *schemapb.CollectionSchema
+		segmentSchema  *schemapb.CollectionSchema
+		pkField        *schemapb.FieldSchema
+		sortFields     []int64
+		err            error
 	)
-	if err != nil {
-		return nil, err
+	if !emitL1 {
+		fragmentSchema, err = importutilv2.DeletePKOnlySchema(plan.GetCollectionSchema())
+		if err != nil {
+			return nil, err
+		}
+		pkField = fragmentSchema.GetFields()[0]
+		sortFields, err = importutilv2.SortFieldIDs(fragmentSchema)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		fragmentSchema = importutilv2.FragmentSchema(plan.GetCollectionSchema(), plan.GetBackup())
+		// Reshard uses the source context only to read original backup data and
+		// writes fragments with the target collection's context. pluginContext is
+		// the target context used below to read those fragments. The final writer uses that same target snapshot.
+		segmentSchema = typeutil.AppendSystemFields(plan.GetCollectionSchema())
+		sortFields, err = importutilv2.SortFieldIDs(plan.GetCollectionSchema())
+		if err != nil {
+			return nil, err
+		}
+		if emitSST {
+			pkField, err = typeutil.GetPrimaryFieldSchema(plan.GetCollectionSchema())
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
-	// The packed/manifest writer uploads its stats blobs (PK stats, BM25) through
-	// the BlobsWriter callback, so it needs an uploader even for StorageV2/V3;
-	// without it the writer dereferences a nil callback on the first stats write.
-	writerOptions = append(writerOptions, storage.WithPluginContext(pluginContext), storage.WithUploader(flushio.NewBinlogIO(cm).Upload))
+	segmentID := req.GetSegmentId()
 	fragments := plan.GetFragments()
 	basis := taskcost.ImportReadBasis(req.GetReadBasisBytes(), memoryBudget)
 	// Intermediate and final passes run serially, with one output at a time.
 	budget := taskcost.NewBudget(basis)
 	writeBytes := budget.WriteBufferBytes(1)
-	writerOptions = append(writerOptions, storage.WithBufferSize(writeBytes))
 	// Only one fan-in group is open at a time, including on intermediate passes.
-	perReaderBudget := budget.ReadBatchBytes(min(len(fragments), int(plan.GetFanIn())))
+	perReaderBudget := budget.ReadBatchBytes(max(1, min(len(fragments), int(plan.GetFanIn()))))
 	sources := make([]Source, 0, len(fragments))
 	for _, ref := range fragments {
 		source, err := SourceFromFragment(
@@ -131,30 +145,118 @@ func executeImportPlan(
 		}
 		sources = append(sources, source)
 	}
-	var writer storage.BinlogRecordWriter
-	finalWriter := func(_ context.Context) (storage.RecordWriter, error) {
-		if writer != nil {
-			return writer, nil
+
+	var (
+		writer         storage.BinlogRecordWriter
+		sstWriter      *pkSSTRecordWriter
+		finalWriter    func(context.Context) (storage.RecordWriter, error)
+		finalDecorator func(storage.RecordWriter) storage.RecordWriter
+		dupPolicy      storage.DuplicateKeyPolicy
+		tieBreakers    []int64
+	)
+	switch plan.GetDuplicateKeyPolicy() {
+	case importv3pb.DuplicateKeyPolicy_DUPLICATE_KEY_DEDUP:
+		dupPolicy = storage.DuplicateKeyDedup
+		tieBreakers = []int64{common.TimeStampField, common.RowIDField}
+	case importv3pb.DuplicateKeyPolicy_DUPLICATE_KEY_REJECT:
+		dupPolicy = storage.DuplicateKeyReject
+	}
+	sstLocalDir := importV3PKSSTLocalDir(req.GetJobId(), req.GetTaskId(), req.GetRunId())
+	if emitSST {
+		defer func() {
+			_ = os.RemoveAll(sstLocalDir)
+		}()
+	}
+	sstRemoteKey := buildImportPKSSTPath(req.GetStorageConfig().GetRootPath(), req.GetJobId(), req.GetTaskId(), req.GetRunId())
+
+	if !emitL1 {
+		finalWriter = func(_ context.Context) (storage.RecordWriter, error) {
+			if sstWriter != nil {
+				return sstWriter, nil
+			}
+			sstWriter, err = newPKSSTRecordWriter(
+				ctx,
+				cm,
+				nil,
+				pkField,
+				sstSpec.GetEmitAnchors(),
+				sstLocalDir,
+				sstRemoteKey,
+				sst.ID(req.GetRunId()),
+			)
+			return sstWriter, err
 		}
-		writer, err = storage.NewBinlogRecordWriter(
-			ctx,
+	} else {
+		logAllocator := allocator.NewLocalAllocator(req.GetLogRange().GetBegin(), req.GetLogRange().GetEnd())
+		writerOptions, optErr := buildImportV3WriterOptions(
+			req.GetStorageConfig(),
 			plan.GetCollectionId(),
 			plan.GetPartitionId(),
-			segmentID,
-			segmentSchema,
-			logAllocator,
-			uint64(paramtable.Get().DataNodeCfg.BinLogMaxSize.GetAsInt64()),
 			plan.GetRows(),
-			writerOptions...)
-		return writer, err
-	}
-	executor := &MergeExecutor{
-		FanIn: int(plan.GetFanIn()), BatchSize: uint64(writeBytes),
-		Schema: fragmentSchema, SortFields: sortFields,
-		FinalWriter: func(output storage.RecordWriter) storage.RecordWriter {
+			segmentSchema,
+			plan.GetWriter(),
+		)
+		if optErr != nil {
+			return nil, optErr
+		}
+		// The packed/manifest writer uploads its stats blobs (PK stats, BM25) through
+		// the BlobsWriter callback, so it needs an uploader even for StorageV2/V3;
+		// without it the writer dereferences a nil callback on the first stats write.
+		writerOptions = append(writerOptions, storage.WithPluginContext(pluginContext), storage.WithUploader(flushio.NewBinlogIO(cm).Upload), storage.WithBufferSize(writeBytes))
+		finalWriter = func(_ context.Context) (storage.RecordWriter, error) {
+			if writer != nil {
+				if sstWriter != nil {
+					return sstWriter, nil
+				}
+				return writer, nil
+			}
+			writer, err = storage.NewBinlogRecordWriter(
+				ctx,
+				plan.GetCollectionId(),
+				plan.GetPartitionId(),
+				segmentID,
+				segmentSchema,
+				logAllocator,
+				uint64(paramtable.Get().DataNodeCfg.BinLogMaxSize.GetAsInt64()),
+				plan.GetRows(),
+				writerOptions...)
+			if err != nil {
+				return nil, err
+			}
+			if emitSST {
+				sstWriter, err = newPKSSTRecordWriter(
+					ctx,
+					cm,
+					writer,
+					pkField,
+					sstSpec.GetEmitAnchors(),
+					sstLocalDir,
+					sstRemoteKey,
+					sst.ID(req.GetRunId()),
+				)
+				if err != nil {
+					_ = writer.Close()
+					writer = nil
+					return nil, err
+				}
+				return sstWriter, nil
+			}
+			return writer, nil
+		}
+		finalDecorator = func(output storage.RecordWriter) storage.RecordWriter {
 			return newImportV3FinalWriter(ctx, output, fragmentSchema, segmentSchema, plan.GetDataTs(), plan.GetBackup())
-		},
-		Intermediate: newImportV3IntermediateFactory(req, 0, fragmentSchema, budget),
+		}
+	}
+
+	executor := &MergeExecutor{
+		FanIn:                   int(plan.GetFanIn()),
+		BatchSize:               uint64(writeBytes),
+		Schema:                  fragmentSchema,
+		SortFields:              sortFields,
+		DuplicateKeyPolicy:      dupPolicy,
+		DedupTieBreakerFieldIDs: tieBreakers,
+		FinalWriter:             finalDecorator,
+		Intermediate:            newImportV3IntermediateFactory(req, 0, fragmentSchema, budget),
 	}
 	// The merge intermediates live on local disk; drop them with the task.
 	defer func() {
@@ -163,6 +265,18 @@ func executeImportPlan(
 	rows, err := executor.Execute(ctx, sources, finalWriter)
 	if err != nil {
 		return nil, err
+	}
+	if !emitL1 {
+		if rows == 0 {
+			return []*datapb.ImportTaskV3Result{{Rows: 0}}, nil
+		}
+		if sstWriter == nil || sstWriter.rows != rows || sstWriter.Descriptor() == nil {
+			return nil, merr.WrapErrDataIntegrityMsg("ImportTaskV3 PK SST writer/result mismatch: rows=%d", rows)
+		}
+		return []*datapb.ImportTaskV3Result{{
+			Rows:      rows,
+			OutputSst: sstWriter.Descriptor(),
+		}}, nil
 	}
 	segmentResult := &datapb.ImportTaskV3Result{Rows: rows}
 	if writer != nil {
@@ -192,6 +306,12 @@ func executeImportPlan(
 		}
 		if writer.GetRowNum() != rows {
 			return nil, merr.WrapErrDataIntegrityMsg("ImportTaskV3 writer/result row mismatch: writer=%d result=%d", writer.GetRowNum(), rows)
+		}
+		if emitSST {
+			if sstWriter == nil || sstWriter.rows != rows || sstWriter.Descriptor() == nil {
+				return nil, merr.WrapErrDataIntegrityMsg("ImportTaskV3 PK SST writer/result mismatch: rows=%d", rows)
+			}
+			segmentResult.OutputSst = sstWriter.Descriptor()
 		}
 	} else if rows != 0 {
 		return nil, merr.WrapErrDataIntegrityMsg("ImportTaskV3 kept rows without materializing a writer: %d", rows)

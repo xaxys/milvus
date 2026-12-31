@@ -1175,8 +1175,9 @@ TEST(test_chunk_segment, SealedReadsRetainPreparingSchema) {
     EXPECT_EQ(read->get_real_count(), 15);
     EXPECT_FALSE(retired.expired());
 
-    // Historical replay after a streaming delete must be included immediately,
-    // even if a timestamped query bitmap snapshot predates the replay.
+    // Historical replay on physical after pinning `read` updates physical and
+    // newly pinned forks immediately, while keeping the older `read` snapshot
+    // isolated from post-pin historical deltalogs.
     auto next = MakeSearchResult({1});
     read->TestFillTargetEntry(&plan, next);
     proto::schema::IDs historical;
@@ -1186,15 +1187,140 @@ TEST(test_chunk_segment, SealedReadsRetainPreparingSchema) {
     physical->LoadDeletedRecord(replay);
     physical->LoadDeletedRecord(replay);
     EXPECT_EQ(physical->get_real_count(), 14);
-    EXPECT_EQ(read->get_real_count(), 14);
+    EXPECT_EQ(read->get_real_count(), 15);
+    auto reopened = physical->PinReadState();
+    EXPECT_EQ(reopened->get_real_count(), 14);
 
     physical->ClearData();
     EXPECT_EQ(physical->get_real_count(), 0);
-    EXPECT_EQ(read->get_real_count(), 14);
+    EXPECT_EQ(read->get_real_count(), 15);
+    EXPECT_EQ(reopened->get_real_count(), 14);
     segment.reset();
     EXPECT_FALSE(retired.expired());  // the retained read still owns its layout
     read.reset();
+    EXPECT_FALSE(retired.expired());
+    reopened.reset();
     EXPECT_TRUE(retired.expired());
+}
+
+TEST(test_chunk_segment,
+     PinReadStateIsolatesHistoricalDeletesWhileSharingStreamDeletes) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto vector = schema->AddDebugField(
+        "vector", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
+    schema->set_primary_field_id(pk);
+
+    auto segment = CreateColdVectorOutputSegment(schema, vector, 16);
+    auto* physical =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(physical, nullptr);
+
+    query::Plan plan(schema);
+    plan.target_entries_ = {pk};
+    auto rows = MakeSearchResult({0, 1, 2, 3});
+    physical->TestFillTargetEntry(&plan, rows);
+    const auto& pk_values =
+        rows.output_fields_data_.at(pk)->scalars().long_data();
+
+    const Timestamp base_ts = physical->get_max_timestamp() + 100;
+
+    // Initial historical delete of row 0 before V_old is pinned.
+    proto::schema::IDs hist0;
+    hist0.mutable_int_id()->add_data(pk_values.data(0));
+    Timestamp ts0 = base_ts;
+    physical->LoadDeletedRecord(LoadDeletedRecordInfo{&ts0, &hist0, 1});
+
+    auto v_old = physical->PinReadState();
+    EXPECT_EQ(v_old->get_real_count(), 15);
+
+    // Fork V_new from V_old and load two chunks of new historical deletes (row 1, row 2).
+    auto v_new = v_old->PinReadState();
+    proto::schema::IDs hist1;
+    hist1.mutable_int_id()->add_data(pk_values.data(1));
+    Timestamp ts1 = base_ts + 10;
+    v_new->LoadDeletedRecord(LoadDeletedRecordInfo{&ts1, &hist1, 1});
+
+    proto::schema::IDs hist2;
+    hist2.mutable_int_id()->add_data(pk_values.data(2));
+    Timestamp ts2 = base_ts + 20;
+    v_new->LoadDeletedRecord(LoadDeletedRecordInfo{&ts2, &hist2, 1});
+
+    // V_old must NOT see V_new's new historical _delta deletes, preventing 0-row
+    // visibility gaps while V_new prepares accompanying upsert segments.
+    EXPECT_EQ(v_old->get_real_count(), 15);
+    EXPECT_EQ(v_new->get_real_count(), 13);
+
+    BitsetType old_mask(16, false);
+    BitsetTypeView old_view(old_mask);
+    static_cast<const segcore::SegmentInternalInterface*>(v_old.get())
+        ->mask_with_delete(old_view, 16, ts2 + 100);
+    EXPECT_TRUE(old_mask[0]);
+    EXPECT_FALSE(old_mask[1]);
+    EXPECT_FALSE(old_mask[2]);
+
+    BitsetType new_mask(16, false);
+    BitsetTypeView new_view(new_mask);
+    static_cast<const segcore::SegmentInternalInterface*>(v_new.get())
+        ->mask_with_delete(new_view, 16, ts2 + 100);
+    EXPECT_TRUE(new_mask[0]);
+    EXPECT_TRUE(new_mask[1]);
+    EXPECT_TRUE(new_mask[2]);
+
+    // Online streaming Delete (row 3 + duplicate row 1) must be visible to both
+    // V_old and V_new immediately without double-counting row 1 in V_new.
+    proto::schema::IDs stream_ids;
+    stream_ids.mutable_int_id()->add_data(pk_values.data(1));
+    stream_ids.mutable_int_id()->add_data(pk_values.data(3));
+    Timestamp stream_ts[2] = {ts2 + 30, ts2 + 30};
+    ASSERT_TRUE(physical->Delete(2, &stream_ids, stream_ts).ok());
+
+    EXPECT_EQ(v_old->get_real_count(), 13);  // rows 0, 1, 3 deleted
+    EXPECT_EQ(v_new->get_real_count(), 12);  // rows 0, 1, 2, 3 deleted
+
+    // Adopting V_new promotes its historical deletes onto physical while still
+    // keeping V_old isolated until V_old retires.
+    physical->AdoptReadState(*v_new);
+    EXPECT_EQ(physical->get_real_count(), 12);
+    EXPECT_EQ(v_old->get_real_count(), 13);
+
+    // Multi-chunk merging (>8 chunks plus duplicate offsets) preserves exact
+    // MVCC min(delete_ts) in a single flat deduplicated snapshot bounded by
+    // <= row_count entries inside PublishedSegmentState::historical_deletes.
+    auto all_rows =
+        MakeSearchResult({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14});
+    physical->TestFillTargetEntry(&plan, all_rows);
+    const auto& all_pks =
+        all_rows.output_fields_data_.at(pk)->scalars().long_data();
+    for (int i = 4; i <= 13; ++i) {
+        proto::schema::IDs chunk;
+        chunk.mutable_int_id()->add_data(all_pks.data(i));
+        Timestamp chunk_ts = base_ts + 100 + static_cast<Timestamp>(i * 10);
+        v_new->LoadDeletedRecord(LoadDeletedRecordInfo{&chunk_ts, &chunk, 1});
+    }
+    // Duplicate delete for row 6 at a later timestamp must not increase entry
+    // count or overwrite its earliest MVCC delete timestamp (base_ts + 160).
+    {
+        proto::schema::IDs dup_chunk;
+        dup_chunk.mutable_int_id()->add_data(all_pks.data(6));
+        Timestamp dup_ts = base_ts + 999;
+        v_new->LoadDeletedRecord(LoadDeletedRecordInfo{&dup_ts, &dup_chunk, 1});
+    }
+    const auto snap = v_new->TestGetPublishedStateSnapshot();
+    ASSERT_NE(snap->historical_deletes, nullptr);
+    EXPECT_EQ(snap->historical_deletes->entries.size(),
+              static_cast<size_t>(snap->historical_deletes->deleted_count));
+    EXPECT_EQ(snap->historical_deletes->deleted_count, 13);
+
+    BitsetType mvcc_mid(16, false);
+    BitsetTypeView mvcc_mid_view(mvcc_mid);
+    static_cast<const segcore::SegmentInternalInterface*>(v_new.get())
+        ->mask_with_delete(mvcc_mid_view, 16, base_ts + 160);
+    EXPECT_TRUE(mvcc_mid[6]);
+    EXPECT_FALSE(mvcc_mid[7]);
+
+    EXPECT_EQ(v_old->get_real_count(), 13);
+    EXPECT_EQ(v_new->get_real_count(), 2);
 }
 
 TEST(test_chunk_segment, ReadStateForkPreparesEarlierSchemaIndependently) {

@@ -128,16 +128,31 @@ func (t *L0CompactionTask) GetTaskVersion() int64 {
 	return int64(t.GetTaskProto().GetRetryTimes())
 }
 
+func (t *L0CompactionTask) isCoordinatorDrivenL0() bool {
+	typ := t.GetTaskProto().GetType()
+	return typ == datapb.CompactionType_RestoreLevel0DeleteCompaction ||
+		typ == datapb.CompactionType_ImportLevel0DeleteCompaction
+}
+
 func (t *L0CompactionTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
 	log := mlog.With(mlog.Int64("triggerID", t.GetTaskProto().GetTriggerID()), mlog.FieldNodeID(t.GetTaskProto().GetNodeID()))
-	if t.restoreMutationApplied() {
+	if t.isCoordinatorDrivenL0() && t.l0MutationApplied() {
 		if err := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_meta_saved)); err != nil {
-			log.Warn(t.context(), "retrying restored delete completion metadata", mlog.Err(err))
+			log.Warn(t.context(), "retrying applied L0 delete completion metadata", mlog.Err(err))
 		}
 		return
 	}
 	plan, err := t.BuildCompactionRequest()
 	if err != nil {
+		if errors.Is(err, merr.ErrSegmentNotFound) && t.l0MutationApplied() {
+			if t.GetTaskProto().GetType() != datapb.CompactionType_ImportLevel0DeleteCompaction {
+				t.meta.RecomputeCompactionDataView(context.TODO(), t.GetTaskProto().GetCollectionID())
+			}
+			if saveErr := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_meta_saved)); saveErr != nil {
+				log.Warn(t.context(), "retrying applied L0 delete completion metadata", mlog.Err(saveErr))
+			}
+			return
+		}
 		log.Warn(context.TODO(), "l0CompactionTask failed to build compaction request", mlog.Err(err))
 		err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(err.Error()))
 		if err != nil {
@@ -196,6 +211,14 @@ func (t *L0CompactionTask) CreateTaskOnWorker(nodeID int64, cluster session.Clus
 
 func (t *L0CompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 	log := mlog.With(mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.FieldNodeID(t.GetTaskProto().GetNodeID()))
+	if t.isCoordinatorDrivenL0() && t.l0MutationApplied() {
+		if saveErr := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_meta_saved)); saveErr != nil {
+			log.Warn(t.context(), "l0CompactionTask failed to advance applied task to meta_saved", mlog.Err(saveErr))
+			return
+		}
+		t.processMetaSaved()
+		return
+	}
 	result, err := cluster.QueryCompaction(t.GetTaskProto().GetNodeID(), &datapb.CompactionStateRequest{
 		PlanID: t.GetTaskProto().GetPlanID(),
 	})
@@ -537,7 +560,7 @@ func (t *L0CompactionTask) SaveSegmentMeta(outputSegs []*datapb.CompactionSegmen
 		return err
 	}
 	if t.GetTaskProto().GetType() == datapb.CompactionType_RestoreLevel0DeleteCompaction {
-		if t.restoreMutationApplied() {
+		if t.l0MutationApplied() {
 			return nil
 		}
 		targets, err := t.restoreTargets()
@@ -611,25 +634,18 @@ func (t *L0CompactionTask) SaveSegmentMeta(outputSegs []*datapb.CompactionSegmen
 		if err := t.commitL0V3DeltalogsBatch(ctx, v3Deltalogs, operators...); err != nil {
 			return err
 		}
-		// The L0 SegmentMeta mutation is committed (deltalogs + manifest recorded);
-		// the DataView snapshot is reconciled asynchronously from SegmentMeta.
-		{
-			mt := t.meta
-			mt.RecomputeCompactionDataView(context.TODO(), t.GetTaskProto().GetCollectionID())
+		// Import L0 compaction defers DataView publication until every channel's
+		// deletes and any staged upsert L1 groups are committed together.
+		if t.GetTaskProto().GetType() != datapb.CompactionType_ImportLevel0DeleteCompaction {
+			t.meta.RecomputeCompactionDataView(context.TODO(), t.GetTaskProto().GetCollectionID())
 		}
 		return nil
 	}
 	if err := t.meta.UpdateSegmentsInfo(ctx, operators...); err != nil {
 		return err
 	}
-	// The L0 SegmentMeta mutation is committed (deltalogs + manifest recorded);
-	// the DataView snapshot is reconciled asynchronously from SegmentMeta. The
-	// recompute observes the new Manifest version, so the DataView advances
-	// compact_version even though membership is unchanged (L0 is a hard
-	// trigger: a Manifest-version change has no dedicated counter).
-	{
-		mt := t.meta
-		mt.RecomputeCompactionDataView(context.TODO(), t.GetTaskProto().GetCollectionID())
+	if t.GetTaskProto().GetType() != datapb.CompactionType_ImportLevel0DeleteCompaction {
+		t.meta.RecomputeCompactionDataView(context.TODO(), t.GetTaskProto().GetCollectionID())
 	}
 	return nil
 }

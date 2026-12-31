@@ -307,6 +307,25 @@ func extractCollectionFenceID(msg message.BasicMessage) (int64, bool) {
 			return 0, true
 		}
 		return collectionID, true
+	case message.MessageTypeCommitImport:
+		var header *message.CommitImportMessageHeader
+		if immutable, ok := msg.(message.ImmutableMessage); ok {
+			commitMsg, err := message.AsImmutableCommitImportMessageV2(immutable)
+			if err != nil {
+				return 0, true
+			}
+			header = commitMsg.Header()
+		} else {
+			commitMsg, err := message.AsMutableCommitImportMessageV2(msg.(message.MutableMessage))
+			if err != nil {
+				return 0, true
+			}
+			header = commitMsg.Header()
+		}
+		if !header.GetFlush() {
+			return 0, false
+		}
+		return header.GetCollectionId(), true
 	default:
 		return 0, false
 	}

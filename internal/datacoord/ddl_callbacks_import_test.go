@@ -168,7 +168,7 @@ func TestBroadcastSnapshotImportMappedPartitions(t *testing.T) {
 	opts := append(bulkimport.SnapshotImportTestOptions(), &commonpb.KeyValuePair{Key: importutilv2.PartitionMapping, Value: `{"A":"X","B":"Y"}`})
 	_, _, err := newDDLCallbacks(s).BroadcastImport(ctx, 100, []int64{200, 100},
 		[]*internalpb.ImportFile{{Paths: []string{"s3://source/root/snapshots/1/metadata/2.json"}}}, opts, 1000, []string{"target_v1"}, "",
-		internalpb.ImportVersion_ImportVersionV2)
+		internalpb.ImportVersion_ImportVersionV2, internalpb.WriteMode_WRITE_MODE_APPEND)
 	require.NoError(t, err)
 	require.True(t, called)
 	require.True(t, api.CloseCalled.Load())
@@ -204,7 +204,7 @@ func TestBroadcastSnapshotImportMultipleTargetPartitions(t *testing.T) {
 	_, duplicated, err := newDDLCallbacks(server).BroadcastImport(ctx, 100, partitionIDs,
 		[]*internalpb.ImportFile{{Paths: []string{"s3://source/root/snapshots/1/metadata/2.json"}}},
 		bulkimport.SnapshotImportTestOptions(), 1000, []string{"target_v1"}, "",
-		internalpb.ImportVersion_ImportVersionV2)
+		internalpb.ImportVersion_ImportVersionV2, internalpb.WriteMode_WRITE_MODE_APPEND)
 	require.NoError(t, err)
 	require.False(t, duplicated)
 	require.Equal(t, partitionIDs, received)
@@ -218,7 +218,7 @@ func TestBroadcastSnapshotImportMultipleTargetPartitions(t *testing.T) {
 	_, _, err = newDDLCallbacks(server).BroadcastImport(ctx, 100, partitionIDs,
 		[]*internalpb.ImportFile{{Paths: []string{"s3://source/root/snapshots/1/metadata/2.json"}}},
 		bulkimport.SnapshotImportTestOptions(), 1000, []string{"target_v1"}, "",
-		internalpb.ImportVersion_ImportVersionV2)
+		internalpb.ImportVersion_ImportVersionV2, internalpb.WriteMode_WRITE_MODE_APPEND)
 	require.ErrorContains(t, err, "lost its shared L0 inventory")
 	require.Nil(t, received, "invalid source plans must fail before broadcast")
 }
@@ -278,7 +278,7 @@ func TestBroadcastImportBoundaryFailures(t *testing.T) {
 				&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: schema})
 			_, _, err := newDDLCallbacks(s).BroadcastImport(context.Background(), 100, []int64{10}, files,
 				opts, 1, []string{"v1"}, "",
-				internalpb.ImportVersion_ImportVersionV2)
+				internalpb.ImportVersion_ImportVersionV2, internalpb.WriteMode_WRITE_MODE_APPEND)
 			if stage == "auto_id" {
 				require.NoError(t, err)
 				require.Equal(t, 1, transport.Times())
@@ -344,7 +344,7 @@ func TestBroadcastSnapshotImportNormalizesEZK(t *testing.T) {
 			_, _, err := newDDLCallbacks(server).BroadcastImport(ctx, 100, []int64{10},
 				[]*internalpb.ImportFile{{Paths: []string{"s3://source/root/snapshots/1/metadata/2.json"}}},
 				options, 1000, []string{"target_v1"}, "",
-				internalpb.ImportVersion_ImportVersionV2)
+				internalpb.ImportVersion_ImportVersionV2, internalpb.WriteMode_WRITE_MODE_APPEND)
 			require.NoError(t, err)
 			require.Equal(t, "false", received[importutilv2.AutoCommitKey])
 			require.Equal(t, importutilv2.SourceTypeSnapshot, received[importutilv2.SourceType])
@@ -389,7 +389,7 @@ func TestBroadcastImportRejectsEZKWithoutCipherPlugin(t *testing.T) {
 		_, _, err := newDDLCallbacks(server).BroadcastImport(ctx, 100, []int64{10},
 			[]*internalpb.ImportFile{{Id: 1, Paths: []string{"backup/insert_log"}}},
 			options, 1000, []string{"target_v1"}, "",
-			internalpb.ImportVersion_ImportVersionV2)
+			internalpb.ImportVersion_ImportVersionV2, internalpb.WriteMode_WRITE_MODE_APPEND)
 		require.ErrorIs(t, err, merr.ErrOperationNotSupported)
 		require.False(t, merr.IsRetryableErr(err))
 		require.Zero(t, transport.Times(), "rejected ezk import must not reach the WAL")
@@ -408,7 +408,7 @@ func TestBroadcastImportRejectsEZKWithoutCipherPlugin(t *testing.T) {
 		_, _, err := newDDLCallbacks(server).BroadcastImport(ctx, 100, []int64{10},
 			[]*internalpb.ImportFile{{Id: 1, Paths: []string{"backup/insert_log"}}},
 			options, 1000, []string{"target_v1"}, "",
-			internalpb.ImportVersion_ImportVersionV2)
+			internalpb.ImportVersion_ImportVersionV2, internalpb.WriteMode_WRITE_MODE_APPEND)
 		require.NoError(t, err)
 		require.Equal(t, 1, transport.Times())
 	})
@@ -431,7 +431,7 @@ func TestBroadcastImportRejectsEZKWithoutCipherPlugin(t *testing.T) {
 		_, _, err := newDDLCallbacks(server).BroadcastImport(ctx, 100, []int64{10},
 			[]*internalpb.ImportFile{{Paths: []string{"s3://source/root/snapshots/1/metadata/2.json"}}},
 			options, 1000, []string{"target_v1"}, "",
-			internalpb.ImportVersion_ImportVersionV2)
+			internalpb.ImportVersion_ImportVersionV2, internalpb.WriteMode_WRITE_MODE_APPEND)
 		require.ErrorIs(t, err, merr.ErrOperationNotSupported)
 		require.False(t, merr.IsRetryableErr(err))
 		require.Zero(t, transport.Times(), "rejected encrypted snapshot import must not reach the WAL")
@@ -712,6 +712,7 @@ func (s *ImportCallbacksSuite) TestBroadcastImport_ValidationFailsReturnsError()
 		[]string{"v1"},
 		"",
 		internalpb.ImportVersion_ImportVersionV2,
+		internalpb.WriteMode_WRITE_MODE_APPEND,
 	)
 
 	s.Error(err)
@@ -757,6 +758,7 @@ func (s *ImportCallbacksSuite) TestBroadcastImport_DescribeCollectionFailsReturn
 		[]string{"v1"},
 		"",
 		internalpb.ImportVersion_ImportVersionV2,
+		internalpb.WriteMode_WRITE_MODE_APPEND,
 	)
 
 	s.Error(err)
@@ -808,6 +810,7 @@ func (s *ImportCallbacksSuite) TestBroadcastImport_StartBroadcastFailsReturnsErr
 		[]string{"v1"},
 		"",
 		internalpb.ImportVersion_ImportVersionV2,
+		internalpb.WriteMode_WRITE_MODE_APPEND,
 	)
 
 	s.Error(err)
@@ -863,6 +866,7 @@ func (s *ImportCallbacksSuite) TestBroadcastImport_CollectionDroppedUnderLockRet
 		[]string{"v1"},
 		"",
 		internalpb.ImportVersion_ImportVersionV2,
+		internalpb.WriteMode_WRITE_MODE_APPEND,
 	)
 
 	s.Error(err)
@@ -916,6 +920,7 @@ func (s *ImportCallbacksSuite) TestBroadcastImport_BroadcastFailsReturnsError() 
 		[]string{"v1"},
 		"",
 		internalpb.ImportVersion_ImportVersionV2,
+		internalpb.WriteMode_WRITE_MODE_APPEND,
 	)
 
 	s.Error(err)
@@ -977,6 +982,7 @@ func (s *ImportCallbacksSuite) TestBroadcastImport_SuccessWithValidInput() {
 		[]string{"v1"},
 		"",
 		internalpb.ImportVersion_ImportVersionV2,
+		internalpb.WriteMode_WRITE_MODE_APPEND,
 	)
 
 	s.NoError(err)
@@ -1020,6 +1026,7 @@ func newTestImportMeta(t *testing.T) (bulkimport.ImportMeta, *mocks.GenericCatal
 	catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
 	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
 	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ReduceTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
 	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil).Maybe()
 

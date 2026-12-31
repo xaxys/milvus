@@ -942,6 +942,12 @@ func (node *DataNode) CreateTask(ctx context.Context, request *workerpb.CreateTa
 			return invalidTaskPayload("ImportV3", err), nil
 		}
 		return node.submitImportTaskV3(ctx, req, resource)
+	case taskcommon.Reduce:
+		req := &datapb.ReduceTaskRequest{}
+		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
+			return invalidTaskPayload("Reduce", err), nil
+		}
+		return node.submitReduceTask(ctx, req, resource)
 	case taskcommon.Compaction:
 		req := &datapb.CompactionPlan{}
 		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
@@ -1121,6 +1127,8 @@ func (node *DataNode) QueryTask(ctx context.Context, request *workerpb.QueryTask
 		return node.queryImportV3WorkerTask(ctx, taskID, reqProperties.GetTaskVersion(), taskcommon.Reshard)
 	case taskcommon.ImportV3:
 		return node.queryImportV3WorkerTask(ctx, taskID, reqProperties.GetTaskVersion(), taskcommon.ImportV3)
+	case taskcommon.Reduce:
+		return node.queryImportV3WorkerTask(ctx, taskID, reqProperties.GetTaskVersion(), taskcommon.Reduce)
 	case taskcommon.Compaction:
 		resp, err := node.GetCompactionState(ctx, &datapb.CompactionStateRequest{PlanID: taskID})
 		if err != nil {
@@ -1271,7 +1279,7 @@ func (node *DataNode) DropTask(ctx context.Context, request *workerpb.DropTaskRe
 		return node.DropImport(ctx, &datapb.DropImportRequest{TaskID: taskID})
 	case taskcommon.PreImportV3:
 		return node.dropPreImportTaskV3(taskID)
-	case taskcommon.Reshard, taskcommon.ImportV3:
+	case taskcommon.Reshard, taskcommon.ImportV3, taskcommon.Reduce:
 		return node.dropImportV3WorkerTask(taskID, properties.GetTaskVersion())
 	case taskcommon.SnapshotExportCopy:
 		clusterID, err := properties.GetClusterID()

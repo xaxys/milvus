@@ -689,6 +689,16 @@ func (r *oracleRuntime) applyLiveMessage(ctx context.Context, msg message.Immuta
 			}
 		}
 		r.mu.Unlock()
+	case message.MessageTypeCommitImport:
+		if message.MustAsImmutableCommitImportMessageV2(msg).Header().GetFlush() {
+			r.mu.Lock()
+			for id, segment := range r.growingStore.segments {
+				if segment.createTimeTick < msg.TimeTick() {
+					r.growingStore.markFlushed(id)
+				}
+			}
+			r.mu.Unlock()
+		}
 	case message.MessageTypeFlush:
 		r.mu.Lock()
 		r.growingStore.markFlushed(message.MustAsImmutableFlushMessageV2(msg).Header().GetSegmentId())

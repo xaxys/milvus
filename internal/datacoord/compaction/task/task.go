@@ -49,9 +49,11 @@ type CompactionTask interface {
 	SaveTaskMeta() error
 }
 
-// IsL0Compaction includes restore materialization using the ordinary L0 executor.
+// IsL0Compaction includes restore and import delete materialization using the ordinary L0 executor.
 func IsL0Compaction(typ datapb.CompactionType) bool {
-	return typ == datapb.CompactionType_Level0DeleteCompaction || typ == datapb.CompactionType_RestoreLevel0DeleteCompaction
+	return typ == datapb.CompactionType_Level0DeleteCompaction ||
+		typ == datapb.CompactionType_RestoreLevel0DeleteCompaction ||
+		typ == datapb.CompactionType_ImportLevel0DeleteCompaction
 }
 
 type compactionTaskOpt func(task *datapb.CompactionTask)

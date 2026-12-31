@@ -518,12 +518,12 @@ func NeedsIDRanges(job ImportJob) bool {
 	// has no local-allocator fallback. The V2 path keeps the version gate.
 	switch job.GetVersion() {
 	case internalpb.ImportVersion_ImportVersionV2:
-		return idRangeMsgEnabled() && importid.NeedsFileIDRanges(job.GetSchema(), job.GetOptions())
+		return idRangeMsgEnabled() && importid.NeedsFileIDRanges(job.GetSchema(), job.GetOptions(), job.GetWriteMode())
 	case internalpb.ImportVersion_ImportVersionV3:
-		return importid.NeedsFileIDRanges(job.GetSchema(), job.GetOptions())
+		return importid.NeedsFileIDRanges(job.GetSchema(), job.GetOptions(), job.GetWriteMode())
 	default:
 		mlog.Error(context.TODO(), "unknown import job version", mlog.Int32("version", int32(job.GetVersion())))
-		return importid.NeedsFileIDRanges(job.GetSchema(), job.GetOptions())
+		return importid.NeedsFileIDRanges(job.GetSchema(), job.GetOptions(), job.GetWriteMode())
 	}
 }
 

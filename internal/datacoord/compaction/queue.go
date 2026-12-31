@@ -83,6 +83,11 @@ var (
 	errNoSuchElement = errors.New("compaction queue has no element")
 )
 
+// IsQueueFullErr reports whether err came from CompactionQueue capacity exhaustion.
+func IsQueueFullErr(err error) bool {
+	return errors.Is(err, errFull)
+}
+
 type Prioritizer func(t ctask.CompactionTask) int
 
 type CompactionQueue struct {
@@ -193,12 +198,18 @@ func (q *CompactionQueue) Len() int {
 
 var (
 	DefaultPrioritizer Prioritizer = func(task ctask.CompactionTask) int {
+		if task.GetTaskProto().GetType() == datapb.CompactionType_ImportLevel0DeleteCompaction {
+			return 0
+		}
 		return int(task.GetTaskProto().GetPlanID())
 	}
 
 	LevelPrioritizer Prioritizer = func(task ctask.CompactionTask) int {
 		switch task.GetTaskProto().GetType() {
-		case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
+		case datapb.CompactionType_ImportLevel0DeleteCompaction:
+			return 0
+		case datapb.CompactionType_Level0DeleteCompaction,
+			datapb.CompactionType_RestoreLevel0DeleteCompaction:
 			return 1
 		case datapb.CompactionType_MixCompaction:
 			return 10
@@ -213,7 +224,10 @@ var (
 
 	MixFirstPrioritizer Prioritizer = func(task ctask.CompactionTask) int {
 		switch task.GetTaskProto().GetType() {
-		case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
+		case datapb.CompactionType_ImportLevel0DeleteCompaction:
+			return 0
+		case datapb.CompactionType_Level0DeleteCompaction,
+			datapb.CompactionType_RestoreLevel0DeleteCompaction:
 			return 10
 		case datapb.CompactionType_MixCompaction:
 			return 1

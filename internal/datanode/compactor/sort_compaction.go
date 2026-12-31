@@ -352,7 +352,10 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context, columns util.Sorte
 	rr = wrapReaderWithTimestampOverwrite(rr, t.plan.GetSegmentBinlogs()[0].GetCommitTimestamp())
 	defer rr.Close()
 	rrs := []storage.RecordReader{rr}
-	numValidRows, sortTimings, err := storage.Sort(uint64(writeBytes), writerSchema, rrs, srw, predicate, t.sortByFieldIDs, columns.Capture(t.plan.GetSchema()))
+	numValidRows, sortTimings, err := storage.Sort(uint64(writeBytes), writerSchema, rrs, srw, t.sortByFieldIDs, storage.SortOptions{
+		Predicate: predicate,
+		OnReady:   columns.Capture(t.plan.GetSchema()),
+	})
 	if err != nil {
 		log.Warn(ctx, "sort failed", mlog.Err(err))
 		return nil, err

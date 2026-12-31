@@ -161,7 +161,7 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 		defer indexes.columns.Release()
 		writer.textIndexes = indexes
 	}
-	if _, err = storage.MergeSort(writer.batchBytes, writerSchema, segmentReaders, output, predicate, sortByFields); err != nil {
+	if _, err = storage.MergeSort(writer.batchBytes, writerSchema, segmentReaders, output, sortByFields, storage.SortOptions{Predicate: predicate}); err != nil {
 		// segmentReaders[i] is built from binlogs[i], so the reader index the
 		// error names, when it names one, indexes into this list.
 		segmentIDs := make([]int64, len(binlogs))

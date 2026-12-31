@@ -95,7 +95,8 @@ func (s *Inspector) onImportEvent(evt ImportEvent) {
 	switch afterState {
 	case internalpb.ImportJobState_PreImporting,
 		internalpb.ImportJobState_Resharding,
-		internalpb.ImportJobState_Importing:
+		internalpb.ImportJobState_Importing,
+		internalpb.ImportJobState_Reducing:
 		s.notifyJob(e.After.GetJobID())
 	}
 }
@@ -195,6 +196,10 @@ func (s *Inspector) reconcileOrphanImportSegments() {
 			if segmentID := t.task.Load().GetSegmentId(); segmentID != 0 {
 				referenced[segmentID] = struct{}{}
 			}
+		case *reduceTask:
+			if segmentID := t.task.Load().GetSegmentId(); segmentID != 0 {
+				referenced[segmentID] = struct{}{}
+			}
 		}
 	}
 
@@ -269,6 +274,10 @@ func (s *Inspector) inspectJob(job ImportJob) {
 				// earlier would race that transition; skip it until the job
 				// can accept the dispatch.
 				if reshardDispatchable(job.GetState()) {
+					s.processPendingTask(task)
+				}
+			case ReduceTaskType:
+				if job.GetState() == internalpb.ImportJobState_Reducing {
 					s.processPendingTask(task)
 				}
 			case PreImportTaskType, ImportTaskType, ImportTaskV3Type, PreImportTaskV3Type:

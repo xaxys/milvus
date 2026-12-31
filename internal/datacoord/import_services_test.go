@@ -993,7 +993,7 @@ func (s *ImportServicesSuite) TestImportV2_MessageVersionIsAuthoritative() {
 	mockBroadcast := mockey.Mock((*ddl.Callbacks).BroadcastImport).To(func(
 		_ *ddl.Callbacks, _ context.Context, _ int64, _ []int64, _ []*internalpb.ImportFile,
 		_ []*commonpb.KeyValuePair, _ int64, _ []string,
-		_ string, version internalpb.ImportVersion,
+		_ string, version internalpb.ImportVersion, _ internalpb.WriteMode,
 	) (int64, bool, error) {
 		capturedVersion = version
 		return 0, false, nil

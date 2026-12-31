@@ -90,6 +90,7 @@ func NewCapturingImportMeta(t *testing.T, saved *[]*datapb.ImportJob) ImportMeta
 	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
 	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ReduceTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
 	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).RunAndReturn(mocks.OnSaved(func(_ context.Context, job *datapb.ImportJob) error {
 		*saved = append(*saved, job)

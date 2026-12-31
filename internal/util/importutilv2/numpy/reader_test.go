@@ -830,3 +830,26 @@ func (suite *ReaderSuite) TestMismatchedRowCounts() {
 	_, err := NewReader(context.Background(), cm, schema, []string{"pk.npy", "value.npy"}, 1024)
 	suite.ErrorContains(err, "rows, expected")
 }
+
+func (suite *ReaderSuite) TestAllowInsertAutoID() {
+	schema := &schemapb.CollectionSchema{
+		Properties: []*commonpb.KeyValuePair{{Key: common.AllowInsertAutoIDKey, Value: "true"}},
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", IsPrimaryKey: true, AutoID: true, DataType: schemapb.DataType_Int64},
+			{FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64},
+		},
+	}
+	cm := mocks.NewChunkManager(suite.T())
+	for name, values := range map[string][]int64{"pk.npy": {10, 20}, "value.npy": {1, 2}} {
+		file, err := createReader(&storage.Int64FieldData{Data: values}, schemapb.DataType_Int64)
+		suite.Require().NoError(err)
+		cm.EXPECT().Reader(mock.Anything, name).Return(importcommon.CustomMockReader(file), nil)
+	}
+	r, err := NewReader(context.Background(), cm, schema, []string{"pk.npy", "value.npy"}, 1024)
+	suite.Require().NoError(err)
+	defer r.Close()
+	data, err := r.Read()
+	suite.Require().NoError(err)
+	suite.Equal([]int64{10, 20}, data.Data[100].(*storage.Int64FieldData).Data)
+	suite.Equal([]int64{1, 2}, data.Data[101].(*storage.Int64FieldData).Data)
+}

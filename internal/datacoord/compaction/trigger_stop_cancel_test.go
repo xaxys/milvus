@@ -59,6 +59,7 @@ type recordingInspector struct {
 
 func (r *recordingInspector) Start()                                            {}
 func (r *recordingInspector) Stop()                                             {}
+func (r *recordingInspector) HasCompactionTask(int64) bool                      { return false }
 func (r *recordingInspector) RemoveTasksByChannel(string)                       {}
 func (r *recordingInspector) GetCompactionTasksNumBySignalID(int64) int         { return 0 }
 func (r *recordingInspector) getCompactionTasksNum(...compactionTaskFilter) int { return 0 }

@@ -101,12 +101,12 @@ func TestLoaderPrepareReadStateAdmissionAndCleanup(t *testing.T) {
 			collection.fieldHints = []int64{100}
 			native := &readinessNativeSegment{}
 			local := &LocalSegment{
-				lastDeltaTimestamp: atomic.NewUint64(20),
-				baseSegment:        baseSegment{loadInfo: atomic.NewPointer(&querypb.SegmentLoadInfo{SegmentID: 10})},
-				fieldIndexes:       typeutil.NewConcurrentMap[int64, *IndexedFieldInfo](),
-				ptrLock:            state.NewLoadStateLock(state.LoadStateDataLoaded),
-				csegment:           native,
+				baseSegment:  baseSegment{loadInfo: atomic.NewPointer(&querypb.SegmentLoadInfo{SegmentID: 10})},
+				fieldIndexes: typeutil.NewConcurrentMap[int64, *IndexedFieldInfo](),
+				ptrLock:      state.NewLoadStateLock(state.LoadStateDataLoaded),
+				csegment:     native,
 			}
+			local.advanceLastDeltaTimestamp([]typeutil.Timestamp{20})
 			plan := &segcore.SegmentLoadPlan{NativeLoading: loadresource.SegmentResourceUsage{MemoryBytes: 10}}
 			want := uint64(10)
 			if outcome == "zero" {
@@ -123,9 +123,14 @@ func TestLoaderPrepareReadStateAdmissionAndCleanup(t *testing.T) {
 				require.Equal(t, []int64{100}, req.FieldHints)
 				return plan, nil
 			}).Build().UnPatch()
+			executed := false
 			delta := mockey.Mock((*segmentLoader).loadDeltalogs).To(func(_ *segmentLoader, _ context.Context, s Segment, info *querypb.SegmentLoadInfo, watermark uint64) error {
+				require.True(t, executed, "target layout plan must execute before loading deltalogs against the read state")
 				require.EqualValues(t, 20, watermark)
-				require.Same(t, local, s)
+				read, ok := s.(*sealedReadState)
+				require.True(t, ok)
+				require.Same(t, local, read.parent)
+				require.Same(t, native, read.native)
 				require.Equal(t, want, loader.pacer.ledger.reserved().MemorySize)
 				if outcome == "delta_error" {
 					return context.Canceled
@@ -133,11 +138,10 @@ func TestLoaderPrepareReadStateAdmissionAndCleanup(t *testing.T) {
 				return nil
 			}).Build()
 			defer delta.UnPatch()
-			executed := false
 			defer mockey.Mock((*segcore.SegmentLoadPlan).Execute).To(func(actual *segcore.SegmentLoadPlan, _ context.Context) error {
 				executed = true
 				require.Same(t, plan, actual)
-				require.Equal(t, 1, delta.Times())
+				require.Zero(t, delta.Times())
 				require.Equal(t, want, loader.pacer.ledger.reserved().MemorySize)
 				switch outcome {
 				case "execute_error":
@@ -162,7 +166,12 @@ func TestLoaderPrepareReadStateAdmissionAndCleanup(t *testing.T) {
 			info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{TimestampTo: 19, MemorySize: 10000}}}}
 			read, err := loader.PrepareReadState(t.Context(), local, nil, info, collection, nil)
 			require.Equal(t, 1, prepareParams.Times())
-			require.Equal(t, outcome != "rejected" && outcome != "delta_error", executed)
+			require.Equal(t, outcome != "rejected", executed)
+			if outcome == "rejected" || outcome == "execute_error" || outcome == "canceled" {
+				require.Zero(t, delta.Times())
+			} else {
+				require.Equal(t, 1, delta.Times())
+			}
 			require.Zero(t, loader.pacer.ledger.reserved().MemorySize)
 			if outcome == "success" || outcome == "zero" {
 				require.NoError(t, err)

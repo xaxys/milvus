@@ -78,6 +78,20 @@ func TestReserveFileIDRanges_Totals(t *testing.T) {
 	assert.Equal(t, ranges[1].GetEnd(), ranges[2].GetBegin())
 }
 
+func TestNeedsFileIDRanges_WriteModes(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 1, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		},
+	}
+	v3Opts := []*commonpb.KeyValuePair{{Key: "storage_version", Value: "3"}}
+	assert.True(t, NeedsFileIDRanges(schema, nil, internalpb.WriteMode_WRITE_MODE_APPEND))
+	assert.True(t, NeedsFileIDRanges(schema, v3Opts, internalpb.WriteMode_WRITE_MODE_APPEND))
+	assert.True(t, NeedsFileIDRanges(schema, v3Opts, internalpb.WriteMode_WRITE_MODE_UPSERT))
+	assert.False(t, NeedsFileIDRanges(schema, v3Opts, internalpb.WriteMode_WRITE_MODE_DELETE))
+	assert.False(t, NeedsFileIDRanges(&schemapb.CollectionSchema{}, nil, internalpb.WriteMode_WRITE_MODE_UPSERT))
+}
+
 func TestReserveFileIDRanges_BatchesNeverStraddle(t *testing.T) {
 	var calls []int64
 	var blocks []allocBlock

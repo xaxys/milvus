@@ -33,6 +33,7 @@ import (
 	"github.com/cockroachdb/pebble/sstable"
 
 	"github.com/milvus-io/milvus/internal/pkindex"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // Extension is the file extension of a pkindex SST file.
@@ -102,6 +103,15 @@ func ReadInfo(id ID, path string) (Info, error) {
 // a disk failure. The engine package classifies its own pebble errors through
 // this, so that one rule covers both.
 func MarkPebbleErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, pkindex.ErrCorrupted) ||
+		errors.Is(err, pkindex.ErrUnavailable) ||
+		errors.Is(err, pkindex.ErrIO) ||
+		merr.IsMilvusError(err) {
+		return err
+	}
 	if errors.Is(err, pebble.ErrCorruption) {
 		return errors.Mark(err, pkindex.ErrCorrupted)
 	}

@@ -123,6 +123,10 @@ func (t *importTaskV3) setRunID(runID int64) {
 }
 
 func (t *importTaskV3) setLogRange(logRange *datapb.IDRange) {
+	if logRange == nil {
+		t.task.Load().LogRange = nil
+		return
+	}
 	t.task.Load().LogRange = proto.Clone(logRange).(*datapb.IDRange)
 }
 
@@ -141,15 +145,24 @@ func (t *importTaskV3) setOldSegmentIDs(segmentIDs []UniqueID) {
 	t.task.Load().OldSegmentIds = append([]int64(nil), segmentIDs...)
 }
 
-func (t *importTaskV3) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
-	p := t.task.Load()
-	if p.GetRunId() == 0 || p.GetLogRange() == nil {
-		t.Fail("import v3 task has no run resources")
+func (t *importTaskV3) setOutputSST(desc *importv3pb.SSTDescriptor) {
+	if desc == nil {
+		t.task.Load().OutputSst = nil
 		return
 	}
+	t.task.Load().OutputSst = proto.Clone(desc).(*importv3pb.SSTDescriptor)
+}
+
+func (t *importTaskV3) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
+	p := t.task.Load()
 	job := t.importMeta.GetJob(context.TODO(), p.GetJobId())
 	if job == nil {
 		t.Fail("import v3 task job is missing")
+		return
+	}
+	emitL1 := importV3EmitsL1Segment(job)
+	if p.GetRunId() == 0 || (emitL1 && (p.GetSegmentId() == 0 || p.GetLogRange() == nil)) {
+		t.Fail("import v3 task has no run resources")
 		return
 	}
 	if job.GetState() != internalpb.ImportJobState_Planning && job.GetState() != internalpb.ImportJobState_Importing {
@@ -167,7 +180,8 @@ func (t *importTaskV3) CreateTaskOnWorker(nodeID int64, cluster session.Cluster,
 	req := &datapb.ImportTaskV3Request{
 		ReadBasisBytes: taskresource.BoundedSegmentBasis(t.sourceBytes, p.GetSegmentTargetBytes()),
 		JobId:          p.GetJobId(), TaskId: p.GetTaskId(), RunId: p.GetRunId(), SegmentId: p.GetSegmentId(),
-		LogRange: p.GetLogRange(), Slot: t.GetTaskSlot(),
+		LogRange:      p.GetLogRange(),
+		Slot:          t.GetTaskSlot(),
 		StorageConfig: meta.CreateStorageConfig(),
 		Plan:          plan,
 	}
@@ -194,10 +208,7 @@ func (t *importTaskV3) CreateTaskOnWorker(nodeID int64, cluster session.Cluster,
 	// task only ever owns a segment it is about to run. An existing record is
 	// reused, so a crash between this write and the InProgress write below
 	// resumes on the same segment instead of leaking it.
-	if t.meta.GetSegment(context.TODO(), p.GetSegmentId()) == nil {
-		// The storage version comes from THIS dispatch's plan writer spec, the
-		// same config read that produced the plan, so a useLoonFFI flip between
-		// Planning and dispatch cannot make the record disagree with the layout.
+	if emitL1 && t.meta.GetSegment(context.TODO(), p.GetSegmentId()) == nil {
 		if _, err := addImportSegment(context.TODO(), t.meta, p.GetSegmentId(), p.GetJobId(), p.GetTaskId(), p.GetCollectionId(), p.GetPartitionId(), p.GetVchannel(), datapb.SegmentLevel_L1, plan.GetWriter().GetStorageVersion(), job.GetSchema().GetVersion()); err != nil {
 			mlog.Warn(context.TODO(), "create import v3 task segment failed transiently, will retry",
 				WrapTaskLog(t, mlog.Err(err))...)
@@ -253,16 +264,39 @@ func (t *importTaskV3) QueryTaskOnWorker(cluster session.Cluster) {
 		}
 		// A Completed reply that races timeout/abort/new-run ownership must be a
 		// no-op; accepting it would publish segment metadata under a terminal job.
-		if job := t.importMeta.GetJob(context.TODO(), p.GetJobId()); job == nil ||
-			job.GetState() != internalpb.ImportJobState_Importing {
+		job := t.importMeta.GetJob(context.TODO(), p.GetJobId())
+		if job == nil || job.GetState() != internalpb.ImportJobState_Importing {
 			return
 		}
-		segment := t.meta.GetSegment(context.TODO(), p.GetSegmentId())
+		results := resp.GetSegments()
+		if len(results) != 1 || results[0] == nil || results[0].GetRows() < 0 {
+			t.Fail(fmt.Sprintf("import result segment count mismatch: got=%d want=1", len(results)))
+			return
+		}
+		res := results[0]
+		emitL1 := importV3EmitsL1Segment(job)
+		if importV3EmitsSST(job) && res.GetRows() > 0 && (res.GetOutputSst() == nil || res.GetOutputSst().GetPath() == "") {
+			t.Fail("import v3 task result missing output SST descriptor")
+			return
+		}
+		if !emitL1 {
+			actions := []UpdateAction{UpdateState(datapb.ImportTaskStateV2_Completed)}
+			if res.GetOutputSst() != nil {
+				actions = append(actions, UpdateOutputSST(res.GetOutputSst()))
+			}
+			if err := t.importMeta.UpdateTask(context.TODO(), t.GetTaskID(), actions...); err != nil {
+				mlog.Warn(context.TODO(), "persist accepted import v3 result marker failed", WrapTaskLog(t, mlog.Err(err))...)
+				return
+			}
+			t.metrics.observe(metrics.ImportStageImport, t.GetTR().RecordSpan())
+			return
+		}
+		segID := p.GetSegmentId()
 		oldRows := int64(0)
-		if segment != nil {
+		if segment := t.meta.GetSegment(context.TODO(), segID); segment != nil {
 			oldRows = segment.GetNumOfRows()
 		}
-		if err := t.acceptResult(resp.GetSegments()); err != nil {
+		if err := t.acceptResult(results); err != nil {
 			if importcommon.IsTerminalImportV3Err(err) {
 				t.Fail(err.Error())
 				return
@@ -270,21 +304,21 @@ func (t *importTaskV3) QueryTaskOnWorker(cluster session.Cluster) {
 			mlog.Warn(context.TODO(), "accept import result failed transiently, will retry", WrapTaskLog(t, mlog.Err(err))...)
 			return
 		}
-		if results := resp.GetSegments(); len(results) == 1 && results[0].GetRows() > 0 {
-			meta.NotifySegmentIndexBuild(p.GetSegmentId())
-			meta.NotifySegmentStatsBuild(p.GetSegmentId())
+		if res.GetRows() > 0 {
+			meta.NotifySegmentIndexBuild(segID)
+			meta.NotifySegmentStatsBuild(segID)
 		}
-		if err := t.importMeta.UpdateTask(context.TODO(), t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Completed)); err != nil {
+		actions := []UpdateAction{UpdateState(datapb.ImportTaskStateV2_Completed)}
+		if res.GetOutputSst() != nil {
+			actions = append(actions, UpdateOutputSST(res.GetOutputSst()))
+		}
+		if err := t.importMeta.UpdateTask(context.TODO(), t.GetTaskID(), actions...); err != nil {
 			mlog.Warn(context.TODO(), "persist accepted import v3 result marker failed", WrapTaskLog(t, mlog.Err(err))...)
 			return
 		}
 		importDuration := t.GetTR().RecordSpan()
 		t.metrics.observe(metrics.ImportStageImport, importDuration)
-		newRows := int64(0)
-		for _, result := range resp.GetSegments() {
-			newRows += result.GetRows()
-		}
-		if diff := newRows - oldRows; diff > 0 {
+		if diff := res.GetRows() - oldRows; diff > 0 {
 			dbName := ""
 			if coll := t.meta.GetCollection(p.GetCollectionId()); coll != nil {
 				dbName = coll.DatabaseName
@@ -301,70 +335,71 @@ func (t *importTaskV3) prepareRetry(cluster session.Cluster) {
 		t.Fail(fmt.Sprintf("import v3 task cannot retry: job %d is unavailable or terminal", p.GetJobId()))
 		return
 	}
-	if t.alloc == nil || t.meta == nil || p.GetLogRange() == nil {
-		t.Fail("import v3 retry resources are unavailable")
-		return
-	}
 	if t.GetNodeID() != meta.NullNodeID {
 		_ = cluster.DropImportV3(t.GetNodeID(), &datapb.DropImportTaskV3Request{JobId: p.GetJobId(), TaskId: p.GetTaskId(), RunId: p.GetRunId()})
 	}
-	// A retry only allocates the new run's identity: a fresh segment id and a
-	// fresh log range. It creates and drops no segment record -- the next
-	// dispatch creates the new segment and drops the superseded ones recorded in
-	// old_segment_ids -- so a crashed retry never leaks a segment.
-	newSegmentID, err := t.alloc.AllocID(context.TODO())
-	if err != nil {
-		// AllocID is a mixCoord RPC with a short timeout; a transient failure
-		// must not fail the job. Nothing was allocated yet, so there is
-		// nothing to roll back; the next tick re-enters prepareRetry through
-		// the Query path, whose worker side reports ErrNodeNotFound for the
-		// run dropped above.
-		mlog.Warn(context.TODO(), "import v3 retry allocation failed transiently, will retry",
-			WrapTaskLog(t, mlog.Err(err))...)
-		return
-	}
-	// The fresh range is sized from the current storage version rather than
-	// copied from the superseded range, so a hot-flipped useLoonFFI cannot
-	// exhaust a range that was sized for the old version. A late writer of the
-	// superseded run therefore cannot reuse the new run's log IDs.
-	spec, err := writerSpec(typeutil.AppendSystemFields(job.GetSchema()), getImportV3Config())
-	if err != nil {
-		t.Fail(err.Error())
-		return
-	}
-	width, err := importV3LogRangeWidth(spec, bm25OutputFieldCount(job.GetSchema()))
-	if err != nil {
-		t.Fail(err.Error())
-		return
-	}
-	begin, end, err := t.alloc.AllocN(width)
-	if err != nil {
-		// Transient RPC failure: nothing was created, so leave the task alone for
-		// the next tick.
-		mlog.Warn(context.TODO(), "import v3 retry log range allocation failed transiently, will retry",
-			WrapTaskLog(t, mlog.Err(err))...)
-		return
-	}
 	newRun := p.GetRunId() + 1
+	actions := []UpdateAction{
+		UpdateRunID(newRun),
+		UpdateNodeID(meta.NullNodeID),
+		UpdateState(datapb.ImportTaskStateV2_Pending),
+		UpdateReason(""),
+	}
+	if p.GetOutputSst() != nil {
+		actions = append(actions, UpdateOutputSST(nil))
+	}
+	if importV3EmitsL1Segment(job) {
+		if t.alloc == nil || t.meta == nil || p.GetLogRange() == nil {
+			t.Fail("import v3 retry resources are unavailable")
+			return
+		}
+		// A retry only allocates the new run's identity: a fresh segment id and a
+		// fresh log range. It creates and drops no segment record -- the next
+		// dispatch creates the new segment and drops the superseded ones recorded in
+		// old_segment_ids -- so a crashed retry never leaks a segment.
+		newSegmentID, err := t.alloc.AllocID(context.TODO())
+		if err != nil {
+			mlog.Warn(context.TODO(), "import v3 retry allocation failed transiently, will retry",
+				WrapTaskLog(t, mlog.Err(err))...)
+			return
+		}
+		// The fresh range is sized from the current storage version rather than
+		// copied from the superseded range, so a hot-flipped useLoonFFI cannot
+		// exhaust a range that was sized for the old version. A late writer of the
+		// superseded run therefore cannot reuse the new run's log IDs.
+		spec, specErr := writerSpec(typeutil.AppendSystemFields(job.GetSchema()), getImportV3Config())
+		if specErr != nil {
+			t.Fail(specErr.Error())
+			return
+		}
+		width, widthErr := importV3LogRangeWidth(spec, bm25OutputFieldCount(job.GetSchema()))
+		if widthErr != nil {
+			t.Fail(widthErr.Error())
+			return
+		}
+		begin, end, err := t.alloc.AllocN(width)
+		if err != nil {
+			// Transient RPC failure: nothing was created, so leave the task alone for
+			// the next tick.
+			mlog.Warn(context.TODO(), "import v3 retry log range allocation failed transiently, will retry",
+				WrapTaskLog(t, mlog.Err(err))...)
+			return
+		}
+		oldSegmentIDs := append([]int64(nil), p.GetOldSegmentIds()...)
+		if p.GetSegmentId() != 0 {
+			oldSegmentIDs = append(oldSegmentIDs, p.GetSegmentId())
+		}
+		actions = append(actions,
+			UpdateSegmentIDs([]int64{newSegmentID}),
+			UpdateLogRange(&datapb.IDRange{Begin: begin, End: end}),
+			UpdateOldSegmentIDs(oldSegmentIDs),
+		)
+	}
 	// One task write repoints the run and records the superseded segment id so
 	// the next dispatch drops it. The task record is now the only durable owner
 	// of that segment; a crash after this write leaves it for the next dispatch
 	// (or, if the job fails first, the failed-job GC) to drop.
-	oldSegmentIDs := append([]int64(nil), p.GetOldSegmentIds()...)
-	if oldSegmentID := p.GetSegmentId(); oldSegmentID != 0 {
-		oldSegmentIDs = append(oldSegmentIDs, oldSegmentID)
-	}
-	if err := t.importMeta.UpdateTask(
-		context.TODO(),
-		t.GetTaskID(),
-		UpdateRunID(newRun),
-		UpdateSegmentIDs([]int64{newSegmentID}),
-		UpdateLogRange(&datapb.IDRange{Begin: begin, End: end}),
-		UpdateOldSegmentIDs(oldSegmentIDs),
-		UpdateNodeID(meta.NullNodeID),
-		UpdateState(datapb.ImportTaskStateV2_Pending),
-		UpdateReason(""),
-	); err != nil {
+	if err := t.importMeta.UpdateTask(context.TODO(), t.GetTaskID(), actions...); err != nil {
 		// The write outcome is unknown (a timed-out etcd op may have committed).
 		// Nothing was created, so there is nothing to roll back; retrying on the
 		// next tick is safe.

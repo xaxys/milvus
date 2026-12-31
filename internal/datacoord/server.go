@@ -446,7 +446,7 @@ func (s *Server) initDataCoord() (initErr error) {
 		GetReplicationRole:  ddl.GetReplicationRole,
 	})
 	s.importCheckerV3 = bulkimport.NewImportCheckerV3(s.ctx, s.meta, s.indexMeta, s.allocator, s.importMeta, s.cluster2, bulkimport.ImportCheckerHooks{
-		CommitImport:        s.broadcastCommitImportMessage,
+		CommitImport:        s.autoCommitImportJob,
 		RollbackImport:      s.broadcastRollbackImportMessage,
 		AssignImportIDRange: s.broadcastUpdateImportMessage,
 		GetReplicationRole:  ddl.GetReplicationRole,
@@ -945,6 +945,9 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	collectionVChannels := lo.SliceToMap(collections, func(c *meta.CollectionInfo) (int64, []string) {
 		return c.ID, c.VChannelNames
 	})
+	recoveredMeta.IsDataViewPublicationDeferred = func(ctx context.Context, collectionID int64) bool {
+		return hasInFlightImportMutationCommit(ctx, recoveredMeta, recoveredImports, collectionID)
+	}
 	var manager dataview.Manager
 	firstAttempt := true
 	if err := retry.Do(s.ctx, func() error {
@@ -1114,6 +1117,8 @@ func (s *Server) initCompaction() error {
 		}
 		return job.(*copysegment.Job).CopySegmentJob
 	}
+	cph.ImportFencedL0Channels = s.importFencedL0Channels
+	cph.IsImportJobActive = s.isImportMutationJobActive
 	cph.SetCopySegmentMeta(s.copySegmentMeta)
 	if err := cph.LoadMeta(); err != nil {
 		cph.Stop()

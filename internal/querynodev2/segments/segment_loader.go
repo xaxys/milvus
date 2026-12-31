@@ -783,35 +783,60 @@ func deltaWatermark(segment Segment, info *querypb.SegmentLoadInfo) uint64 {
 	return segment.LastDeltaTimestamp()
 }
 
-// loadDeltalogs applies historical deletes under the caller’s resource reservation.
+// loadDeltalogs applies historical deletes under the caller's resource reservation.
 func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo, watermark uint64) error {
 	deltaLogs := loadInfo.GetDeltalogs()
 	ctx, sp := otel.Tracer(typeutil.QueryNodeRole).Start(ctx, fmt.Sprintf("LoadDeltalogs-%d", segment.ID()))
 	defer sp.End()
 	mlog.Debug(ctx, "loading delta...")
 
-	var rowNums int64
-	for _, group := range deltaLogs {
-		for _, log := range group.GetBinlogs() {
-			if loadresource.DeltaLogPending(log, watermark) {
-				rowNums += log.GetEntriesNum()
-			}
-		}
-	}
-
 	var metadata deltaStorageMetadata
-	if local, ok := segment.(*LocalSegment); ok && local.sealedMetadata != nil {
-		metadata = local.sealedMetadata.delta
+	var baseLocal *LocalSegment
+	var segDeltaState *deltaLoadState
+	switch seg := segment.(type) {
+	case *LocalSegment:
+		baseLocal = seg
+		segDeltaState = &seg.deltaState
+	case *sealedReadState:
+		baseLocal = seg.parent
+		segDeltaState = &seg.deltaState
+	}
+	if baseLocal != nil && baseLocal.sealedMetadata != nil {
+		metadata = baseLocal.sealedMetadata.delta
 	} else {
-		collection := loader.manager.Collection.Get(segment.Collection())
-		if local, ok := segment.(*LocalSegment); ok {
-			collection = local.GetCollection()
+		var collection *Collection
+		if baseLocal != nil {
+			collection = baseLocal.GetCollection()
+		}
+		if collection == nil {
+			collection = loader.manager.Collection.Get(segment.Collection())
 		}
 		metadata = newDeltaStorageMetadata(collection.Schema())
 	}
-	deltaData, err := storage.NewDeltaDataWithPkType(rowNums, metadata.primaryKeyType)
+
+	deltaReadWindowBytes := paramtable.Get().QueryNodeCfg.LoadFieldDataReadWindowSizeBytes.GetAsInt64()
+	deltaData, err := storage.NewDeltaDataWithPkType(0, metadata.primaryKeyType)
 	if err != nil {
 		return err
+	}
+
+	historicalWatermark := segment.LastDeltaTimestamp()
+	if segDeltaState != nil {
+		historicalWatermark = segDeltaState.LastTimestamp()
+	}
+	flushedChunks := 0
+	var totalDeleted int64
+	var chunkBytes int64
+
+	flushChunk := func() error {
+		if err := segment.LoadDeltaData(ctx, deltaData); err != nil {
+			return err
+		}
+		flushedChunks++
+		totalDeleted += deltaData.DeleteRowCount()
+		deltaData.Reset()
+		chunkBytes = 0
+		return nil
 	}
 
 	readDeltaRecords := func(reader storage.RecordReader) error {
@@ -834,9 +859,14 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 					pk = storage.NewVarCharPrimaryKey(dl.Column(0).(*array.String).Value(i))
 				}
 				ts := typeutil.Timestamp(dl.Column(1).(*array.Int64).Value(i))
-				err = deltaData.Append(pk, ts)
-				if err != nil {
+				if err := deltaData.Append(pk, ts); err != nil {
 					return err
+				}
+				chunkBytes += pk.Size() + 8
+				if deltaReadWindowBytes > 0 && chunkBytes >= deltaReadWindowBytes {
+					if err := flushChunk(); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -844,14 +874,19 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 	}
 
 	if metadata.external && !metadata.milvusTable {
-		mlog.Info(context.TODO(), "skip loading delta logs for non-milvus-table external collection")
+		mlog.Info(ctx, "skip loading delta logs for non-milvus-table external collection")
 		return nil
 	}
 	isMilvusTableRealPK := metadata.milvusTableRealPK
 	useExplicitDeltalogs := isMilvusTableRealPK && len(deltaLogs) > 0
+	var newlyLoadedManifestPaths []string
+
 	readPaths := func(paths []string, opts ...storage.RwOption) error {
 		if len(paths) == 0 {
 			return nil
+		}
+		if deltaReadWindowBytes > 0 {
+			opts = append([]storage.RwOption{storage.WithBufferSize(deltaReadWindowBytes)}, opts...)
 		}
 		reader, err := storage.NewDeltalogReader(ctx, metadata.primaryKeyType, paths, opts...)
 		if err != nil {
@@ -886,11 +921,9 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 			if len(sourceDeltalogs) > 0 {
 				storageV3Paths := make([]string, 0)
 				legacyPaths := make([]string, 0)
-				// Manifest files are resolved separately, after admission.
-				sourceWatermark := segment.LastDeltaTimestamp()
 				for _, deltalog := range sourceDeltalogs {
 					for _, binlog := range deltalog.GetBinlogs() {
-						if !loadresource.DeltaLogPending(binlog, sourceWatermark) {
+						if !loadresource.DeltaLogPending(binlog, historicalWatermark) {
 							continue
 						}
 						if packed.IsMilvusTableStorageV3DeltalogPath(binlog.GetLogPath()) {
@@ -901,18 +934,12 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 					}
 				}
 				if len(storageV3Paths) > 0 {
-					reader, err := storage.NewDeltalogReader(
-						ctx,
-						metadata.primaryKeyType,
+					if err := readPaths(
 						storageV3Paths,
 						storage.WithVersion(storage.StorageV3),
 						storage.WithStorageConfig(createStorageConfig()),
 						storage.WithExternalReaderContext(extfs),
-					)
-					if err != nil {
-						return err
-					}
-					if err := readDeltaRecords(reader); err != nil {
+					); err != nil {
 						return err
 					}
 				}
@@ -946,18 +973,25 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 					return err
 				}
 			}
-			if err := readPaths(paths,
+			pendingPaths := paths
+			if segDeltaState != nil && len(paths) > 0 {
+				pendingPaths = lo.Filter(paths, func(p string, _ int) bool {
+					return p != "" && !segDeltaState.hasLoadedPath(p)
+				})
+			}
+			if err := readPaths(pendingPaths,
 				storage.WithStorageConfig(createStorageConfig()),
 				storage.WithVersion(storage.StorageV3),
 			); err != nil {
 				return err
 			}
+			newlyLoadedManifestPaths = append(newlyLoadedManifestPaths, pendingPaths...)
 		}
 		return nil
 	}
 
-	if manifestPath := loadInfo.GetManifestPath(); manifestPath != "" && !useExplicitDeltalogs {
-		if err := readManifestDeltas(manifestPath); err != nil {
+	if loadInfo.GetManifestPath() != "" && !useExplicitDeltalogs {
+		if err := readManifestDeltas(loadInfo.GetManifestPath()); err != nil {
 			return err
 		}
 	} else {
@@ -990,12 +1024,17 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 		}
 	}
 
-	err = segment.LoadDeltaData(ctx, deltaData)
-	if err != nil {
-		return err
+	if deltaData.DeleteRowCount() > 0 || flushedChunks == 0 {
+		if err := segment.LoadDeltaData(ctx, deltaData); err != nil {
+			return err
+		}
+		totalDeleted += deltaData.DeleteRowCount()
+	}
+	if segDeltaState != nil && len(newlyLoadedManifestPaths) > 0 {
+		segDeltaState.recordLoadedPaths(newlyLoadedManifestPaths)
 	}
 
-	mlog.Debug(ctx, "load delta logs done", mlog.Int64("deleteCount", deltaData.DeleteRowCount()))
+	mlog.Debug(ctx, "load delta logs done", mlog.Int64("deleteCount", totalDeleted))
 	return nil
 }
 
@@ -1469,8 +1508,8 @@ func (loader *segmentLoader) PrepareReadState(ctx context.Context, segment *Loca
 			reservation.Release()
 		}
 	}()
-	return segment.prepareReadState(ctx, reuse, info, collection, func(native segcore.CSegment, prepared *querypb.SegmentLoadInfo) error {
-		plan, err := segcore.PrepareReadStateLoadPlan(ctx, native, &segcore.ReopenRequest{LoadInfo: prepared, Collection: collection.GetCCollection(), LoadFields: collection.loadFields.Collect(), FieldHints: collection.fieldHints})
+	return segment.prepareReadState(ctx, reuse, info, collection, func(read *sealedReadState, prepared *querypb.SegmentLoadInfo) error {
+		plan, err := segcore.PrepareReadStateLoadPlan(ctx, read.native, &segcore.ReopenRequest{LoadInfo: prepared, Collection: collection.GetCCollection(), LoadFields: collection.loadFields.Collect(), FieldHints: collection.fieldHints})
 		if err != nil {
 			return err
 		}
@@ -1480,7 +1519,7 @@ func (loader *segmentLoader) PrepareReadState(ctx context.Context, segment *Loca
 			pk = newBasePKMode(collection.Schema())
 		}
 		// Reuse one watermark for admission, allocation and explicit downloads.
-		watermark := deltaWatermark(segment, prepared)
+		watermark := deltaWatermark(read, prepared)
 		// Ordinary manifests read all paths even when explicit stats are present.
 		// Only real-PK Milvus tables prefer explicit files over their manifest.
 		explicitWatermark := watermark
@@ -1503,9 +1542,9 @@ func (loader *segmentLoader) PrepareReadState(ctx context.Context, segment *Loca
 				return err
 			}
 		}
-		if err := loader.loadDeltalogs(ctx, segment, prepared, watermark); err != nil {
+		if err := plan.Execute(ctx); err != nil {
 			return err
 		}
-		return plan.Execute(ctx)
+		return loader.loadDeltalogs(ctx, read, prepared, watermark)
 	})
 }

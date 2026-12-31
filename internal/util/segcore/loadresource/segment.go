@@ -286,6 +286,17 @@ func EstimateDeltaLoadingBytesSince(schema *schemapb.CollectionSchema, loadInfo 
 	return estimateDeltaBytes(schema, loadInfo, deltaFactor, 2, watermark)
 }
 
+func hasExplicitDeltalogPaths(loadInfo *querypb.SegmentLoadInfo) bool {
+	for _, group := range loadInfo.GetDeltalogs() {
+		for _, log := range group.GetBinlogs() {
+			if log.GetLogPath() != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func estimateDeltaBytes(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, deltaFactor, decodedCopies float64, watermark uint64) uint64 {
 	if deltaFactor <= 0 {
 		deltaFactor = 1
@@ -329,7 +340,19 @@ func estimateDeltaBytes(schema *schemapb.CollectionSchema, loadInfo *querypb.Seg
 	if size := stats.GetDeltaBinlogSize(); size > 0 {
 		total = max(total, scaleLoadBytes(float64(size), decodedCopies))
 	}
-	return total
+	if loadInfo == nil || loadInfo.GetLevel() == datapb.SegmentLevel_L0 || loadInfo.GetNumOfRows() <= 0 {
+		return total
+	}
+	// Sealed segments deduplicate historical deletes to at most one entry per row (~16.125 B/row).
+	rowBound := scaleLoadBytes(float64(loadInfo.GetNumOfRows()), 20*decodedCopies)
+	if decodedCopies <= 1 {
+		return min(total, rowBound)
+	}
+	window := paramtable.Get().QueryNodeCfg.LoadFieldDataReadWindowSizeBytes.GetAsInt64()
+	if window <= 0 || loadInfo.GetManifestPath() == "" || typeutil.IsExternalCollection(schema) || hasExplicitDeltalogPaths(loadInfo) {
+		return total
+	}
+	return min(total, addPreparedLoadBytes(scaleLoadBytes(float64(window), 10), rowBound))
 }
 
 // PreparedNativeLoadingResource always includes timestamps. With tiered

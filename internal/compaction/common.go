@@ -18,6 +18,7 @@ package compaction
 
 import (
 	"context"
+	"strings"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -27,46 +28,31 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// readFromSegment reads deltalogs from a segment, auto-detecting V1/V2 format.
-func readFromSegment(
-	ctx context.Context,
-	pkType schemapb.DataType,
-	segment *datapb.CompactionSegmentBinlogs,
-	option ...storage.RwOption,
-) ([]storage.PrimaryKey, []typeutil.Timestamp, error) {
-	if segment.GetManifest() != "" {
-		storageConfig := storage.GetStorageConfig(option...)
-		paths, err := packed.GetDeltaLogPathsFromManifest(segment.GetManifest(), storageConfig)
-		if err != nil {
-			return nil, nil, err
-		}
-		if len(paths) == 0 {
-			mlog.Info(ctx, "no delta log paths found in manifest")
-			return []storage.PrimaryKey{}, []typeutil.Timestamp{}, nil
-		}
-		return readDeltalogsV2(ctx, pkType, paths, option...)
-	}
-	return readDeltalogsV1(ctx, pkType, segment.GetDeltalogs(), option...)
-}
-
-// readDeltalogsV1 reads deltalogs from V1 format (individual binlog files).
-func readDeltalogsV1(
-	ctx context.Context,
-	pkType schemapb.DataType,
-	deltalogs []*datapb.FieldBinlog,
-	option ...storage.RwOption,
-) ([]storage.PrimaryKey, []typeutil.Timestamp, error) {
-	data := &storage.DeleteData{}
-	if err := visitLegacyDeletes(ctx, pkType, deltalogs, collectDeletes(data), option...); err != nil {
-		return nil, nil, err
-	}
-	return data.Pks, data.Tss, nil
-}
-
 func collectDeletes(data *storage.DeleteData) func(*storage.DeleteBatch) error {
 	return func(batch *storage.DeleteBatch) error {
 		batch.AppendBatchTo(data)
 		return nil
+	}
+}
+
+func mergeDeleteBatchIntoMap(pk2Ts map[any]typeutil.Timestamp, batch *storage.DeleteBatch) {
+	for i, pk := range batch.Pks {
+		ts := batch.Tss[i]
+		switch v := pk.(type) {
+		case *storage.Int64PrimaryKey:
+			if existing, ok := pk2Ts[v.Value]; ok && existing >= ts {
+				continue
+			}
+			pk2Ts[v.Value] = ts
+		case *storage.VarCharPrimaryKey:
+			// VisitDeltalog borrows the current Arrow batch buffer for v.Value,
+			// and Go's map[any] NeedKeyUpdate overwrites the bucket key slot on
+			// update as well as insert; always clone when writing to pk2Ts.
+			if existing, ok := pk2Ts[v.Value]; ok && existing >= ts {
+				continue
+			}
+			pk2Ts[strings.Clone(v.Value)] = ts
+		}
 	}
 }
 
@@ -91,57 +77,44 @@ func visitLegacyDeletes(ctx context.Context, pkType schemapb.DataType, deltalogs
 	return nil
 }
 
-// readDeltalogsV2 reads deltalogs from V2 format (parquet files at given paths).
-func readDeltalogsV2(
-	ctx context.Context,
-	pkType schemapb.DataType,
-	paths []string,
-	option ...storage.RwOption,
-) ([]storage.PrimaryKey, []typeutil.Timestamp, error) {
-	reader, err := storage.NewDeltalogReader(ctx, pkType, paths,
-		append(option, storage.WithVersion(storage.StorageV3))...)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer reader.Close()
-
-	data := &storage.DeleteData{}
-	if err := storage.VisitDeltalog(ctx, reader, pkType, collectDeletes(data)); err != nil {
-		return nil, nil, err
-	}
-
-	mlog.Info(ctx, "read V2 deltalogs", mlog.Int64("entries", data.RowCount))
-	return data.Pks, data.Tss, nil
-}
-
-// ComposeDeleteFromDeltalogs reads deltalogs from segment and returns a map of pk to timestamp.
-// Auto-detects V1/V2 based on segment.GetManifest().
+// ComposeDeleteFromDeltalogs streams deltalogs from segment directly into a
+// pk -> latest timestamp map without materializing an intermediate DeleteData slice.
+// Auto-detects V1/V2/V3 based on segment.GetManifest().
 func ComposeDeleteFromDeltalogs(
 	ctx context.Context,
 	pkType schemapb.DataType,
 	segment *datapb.CompactionSegmentBinlogs,
 	option ...storage.RwOption,
 ) (map[any]typeutil.Timestamp, error) {
-	pks, tss, err := readFromSegment(ctx, pkType, segment, option...)
+	if segment.GetManifest() == "" {
+		return ComposeDeleteFromDeltalogsV1(ctx, pkType, segment.GetDeltalogs(), option...)
+	}
+	paths, err := packed.GetDeltaLogPathsFromManifest(segment.GetManifest(), storage.GetStorageConfig(option...))
 	if err != nil {
 		return nil, err
 	}
-	return buildPk2TsMap(pks, tss), nil
-}
+	pk2Ts := make(map[any]typeutil.Timestamp)
+	if len(paths) == 0 {
+		mlog.Info(ctx, "no delta log paths found in manifest")
+		return pk2Ts, nil
+	}
+	reader, err := storage.NewDeltalogReader(ctx, pkType, paths,
+		append(option, storage.WithVersion(storage.StorageV3))...)
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
 
-// ComposeDeleteDataFromDeltalogs reads deltalogs from segment and returns DeleteData.
-// Auto-detects V1/V2 based on segment.GetManifest().
-func ComposeDeleteDataFromDeltalogs(
-	ctx context.Context,
-	pkType schemapb.DataType,
-	segment *datapb.CompactionSegmentBinlogs,
-	option ...storage.RwOption,
-) (*storage.DeleteData, error) {
-	pks, tss, err := readFromSegment(ctx, pkType, segment, option...)
-	if err != nil {
+	var entries int64
+	if err := storage.VisitDeltalog(ctx, reader, pkType, func(batch *storage.DeleteBatch) error {
+		entries += int64(len(batch.Pks))
+		mergeDeleteBatchIntoMap(pk2Ts, batch)
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	return storage.NewDeleteData(pks, tss), nil
+	mlog.Info(ctx, "read V2 deltalogs", mlog.Int64("entries", entries), mlog.Int("uniqueKeys", len(pk2Ts)))
+	return pk2Ts, nil
 }
 
 // VisitDeleteBatches shares a packed reader across manifests and opens one
@@ -153,6 +126,28 @@ func VisitDeleteBatches(
 	visit func(*storage.DeleteBatch) error,
 	option ...storage.RwOption,
 ) error {
+	visitBinlogs := func(binlogs []*datapb.Binlog, commitTs uint64) error {
+		if len(binlogs) == 0 {
+			return nil
+		}
+		reader, err := storage.NewDeltalogReaderFromBinlogs(ctx, pkType, binlogs, append(option, storage.WithVersion(storage.StorageV3))...)
+		if err != nil {
+			return err
+		}
+		cb := visit
+		if commitTs > 0 {
+			cb = func(batch *storage.DeleteBatch) error {
+				for i := range batch.Tss {
+					batch.Tss[i] = commitTs
+				}
+				return visit(batch)
+			}
+		}
+		err = storage.VisitDeltalog(ctx, reader, pkType, cb)
+		reader.Close()
+		return err
+	}
+
 	var files []*datapb.Binlog
 	var legacy []*datapb.FieldBinlog
 	for _, segment := range segments {
@@ -167,24 +162,28 @@ func VisitDeleteBatches(
 		if err != nil {
 			return err
 		}
+		var segFiles []*datapb.Binlog
 		for _, field := range fields {
 			for _, file := range field.GetBinlogs() {
 				if file.GetEntriesNum() > 0 {
-					files = append(files, file)
+					segFiles = append(segFiles, file)
 				}
 			}
 		}
+		if commitTs := segment.GetCommitTimestamp(); commitTs > 0 {
+			if err := visitBinlogs(files, 0); err != nil {
+				return err
+			}
+			files = files[:0]
+			if err := visitBinlogs(segFiles, commitTs); err != nil {
+				return err
+			}
+			continue
+		}
+		files = append(files, segFiles...)
 	}
-	if len(files) > 0 {
-		reader, err := storage.NewDeltalogReaderFromBinlogs(ctx, pkType, files, append(option, storage.WithVersion(storage.StorageV3))...)
-		if err != nil {
-			return err
-		}
-		err = storage.VisitDeltalog(ctx, reader, pkType, visit)
-		reader.Close()
-		if err != nil {
-			return err
-		}
+	if err := visitBinlogs(files, 0); err != nil {
+		return err
 	}
 	return visitLegacyDeletes(ctx, pkType, legacy, visit, option...)
 }
@@ -197,23 +196,12 @@ func ComposeDeleteFromDeltalogsV1(
 	deltalogs []*datapb.FieldBinlog,
 	option ...storage.RwOption,
 ) (map[any]typeutil.Timestamp, error) {
-	pks, tss, err := readDeltalogsV1(ctx, pkType, deltalogs, option...)
-	if err != nil {
+	pk2Ts := make(map[any]typeutil.Timestamp)
+	if err := visitLegacyDeletes(ctx, pkType, deltalogs, func(batch *storage.DeleteBatch) error {
+		mergeDeleteBatchIntoMap(pk2Ts, batch)
+		return nil
+	}, option...); err != nil {
 		return nil, err
 	}
-	return buildPk2TsMap(pks, tss), nil
-}
-
-// buildPk2TsMap builds a map from pk value to timestamp.
-// For duplicate PKs, keeps the latest timestamp.
-func buildPk2TsMap(pks []storage.PrimaryKey, tss []typeutil.Timestamp) map[any]typeutil.Timestamp {
-	pk2Ts := make(map[any]typeutil.Timestamp, len(pks))
-	for i, pk := range pks {
-		key := pk.GetValue()
-		if existing, ok := pk2Ts[key]; ok && existing > tss[i] {
-			continue
-		}
-		pk2Ts[key] = tss[i]
-	}
-	return pk2Ts
+	return pk2Ts, nil
 }

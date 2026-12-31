@@ -1221,3 +1221,24 @@ func TestParseStructArrayElementNullErrors(t *testing.T) {
 	_, err = parser.Parse([]string{"1", "null"})
 	assert.Error(t, err)
 }
+
+func TestParseAutoPKWithDynamicField(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Name:               "docs",
+		EnableDynamicField: true,
+		Properties:         []*commonpb.KeyValuePair{{Key: common.AllowInsertAutoIDKey, Value: "true"}},
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
+			{FieldID: 101, Name: "val", DataType: schemapb.DataType_Int64},
+			{FieldID: 9999, Name: "$meta", DataType: schemapb.DataType_JSON, IsDynamic: true},
+		},
+	}
+	parser, err := NewRowParser(schema, []string{"pk", "val", "extra"}, "")
+	assert.NoError(t, err)
+
+	row, err := parser.Parse([]string{"42", "7", "dyn_val"})
+	assert.NoError(t, err)
+	assert.Equal(t, int64(42), row[100])
+	assert.Equal(t, int64(7), row[101])
+	assert.Equal(t, `{"extra":"dyn_val"}`, string(row[9999].([]byte)))
+}

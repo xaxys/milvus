@@ -50,6 +50,7 @@ import (
 
 var maxCompactionTaskExecutionDuration = map[datapb.CompactionType]time.Duration{
 	datapb.CompactionType_RestoreLevel0DeleteCompaction: 30 * time.Minute,
+	datapb.CompactionType_ImportLevel0DeleteCompaction:  30 * time.Minute,
 	datapb.CompactionType_MixCompaction:                 30 * time.Minute,
 	datapb.CompactionType_Level0DeleteCompaction:        30 * time.Minute,
 	datapb.CompactionType_ClusteringCompaction:          60 * time.Minute,
@@ -62,6 +63,7 @@ type CompactionInspector interface {
 	Stop()
 	// enqueueCompaction start to enqueue compaction task and return immediately
 	EnqueueCompaction(task *datapb.CompactionTask) error
+	HasCompactionTask(planID int64) bool
 	// isFull returns true if the task queue is full, or pending and running
 	// tasks reach dataCoord.compaction.maxTaskNum
 	isFull() bool
@@ -75,8 +77,10 @@ type CompactionInspector interface {
 var _ CompactionInspector = (*Inspector)(nil)
 
 type Inspector struct {
-	LookupRestoreJob func(context.Context, int64) *datapb.CopySegmentJob
-	queueTasks       *CompactionQueue
+	LookupRestoreJob       func(context.Context, int64) *datapb.CopySegmentJob
+	ImportFencedL0Channels func() typeutil.Set[string]
+	IsImportJobActive      func(context.Context, int64) bool
+	queueTasks             *CompactionQueue
 
 	executingGuard lock.RWMutex
 	executingTasks map[int64]ctask.CompactionTask // planID -> task
@@ -115,6 +119,21 @@ func (c *Inspector) segmentChangeL0Exclusions() typeutil.Set[string] {
 		copyCollectionIDs = c.copySegmentMeta.ActiveCopyCollectionIDs()
 	}
 	return c.meta.SegmentChangeL0Channels(copyCollectionIDs)
+}
+
+func (c *Inspector) importFencedChannels() typeutil.Set[string] {
+	if c.ImportFencedL0Channels == nil {
+		return typeutil.NewSet[string]()
+	}
+	return c.ImportFencedL0Channels()
+}
+
+func (c *Inspector) onlineL0ExcludedChannels() typeutil.Set[string] {
+	excludes := c.segmentChangeL0Exclusions()
+	if fenced := c.importFencedChannels(); fenced.Len() > 0 {
+		excludes = excludes.Union(fenced)
+	}
+	return excludes
 }
 
 func (c *Inspector) GetCompactionInfo(ctx context.Context, triggerID int64) *policy.CompactionInfo {
@@ -223,17 +242,30 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 	}
 
 	l0ChannelExcludes := typeutil.NewSet[string]()
+	nonImportL0Channels := typeutil.NewSet[string]()
+	importL0Channels := typeutil.NewSet[string]()
+	restoreL0Channels := typeutil.NewSet[string]()
 	mixChannelExcludes := typeutil.NewSet[string]()
 	clusterChannelExcludes := typeutil.NewSet[string]()
 	mixLabelExcludes := typeutil.NewSet[string]()
 	clusterLabelExcludes := typeutil.NewSet[string]()
-	stagedL0Excludes := c.segmentChangeL0Exclusions()
+	importFenced := c.importFencedChannels()
+	onlineL0Excludes := c.onlineL0ExcludedChannels()
+	supersedingExcludes := c.meta.SegmentChangeSupersedingChannels()
 
 	c.executingGuard.RLock()
 	for _, t := range c.executingTasks {
 		switch t.GetTaskProto().GetType() {
-		case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
+		case datapb.CompactionType_Level0DeleteCompaction:
 			l0ChannelExcludes.Insert(t.GetTaskProto().GetChannel())
+			nonImportL0Channels.Insert(t.GetTaskProto().GetChannel())
+		case datapb.CompactionType_RestoreLevel0DeleteCompaction:
+			l0ChannelExcludes.Insert(t.GetTaskProto().GetChannel())
+			nonImportL0Channels.Insert(t.GetTaskProto().GetChannel())
+			restoreL0Channels.Insert(t.GetTaskProto().GetChannel())
+		case datapb.CompactionType_ImportLevel0DeleteCompaction:
+			l0ChannelExcludes.Insert(t.GetTaskProto().GetChannel())
+			importL0Channels.Insert(t.GetTaskProto().GetChannel())
 		case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
 			mixChannelExcludes.Insert(t.GetTaskProto().GetChannel())
 			mixLabelExcludes.Insert(t.GetLabel())
@@ -262,14 +294,18 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 		}
 
 		switch t.GetTaskProto().GetType() {
-		case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
-			if t.GetTaskProto().GetType() == datapb.CompactionType_Level0DeleteCompaction && stagedL0Excludes.Contain(t.GetTaskProto().GetChannel()) {
+		case datapb.CompactionType_Level0DeleteCompaction,
+			datapb.CompactionType_RestoreLevel0DeleteCompaction,
+			datapb.CompactionType_ImportLevel0DeleteCompaction:
+			ch := t.GetTaskProto().GetChannel()
+			typ := t.GetTaskProto().GetType()
+			if typ == datapb.CompactionType_Level0DeleteCompaction && onlineL0Excludes.Contain(ch) {
 				// Never-dispatched L0 work can be replanned after publication.
 				// Remove it from the queue so it cannot consume the planning
 				// budget needed by the group's internal sort tasks.
 				failed := proto.Clone(t.GetTaskProto()).(*datapb.CompactionTask)
 				failed.State = datapb.CompactionTaskState_failed
-				failed.FailReason = "L0 deferred while segment change publication is pending"
+				failed.FailReason = "L0 deferred while segment change or import commit publication is pending"
 				if err := c.compactionTaskMeta.SaveCompactionTask(context.TODO(), failed); err != nil {
 					excluded = append(excluded, t)
 					continue
@@ -278,22 +314,43 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 				c.cleaningGuard.Lock()
 				c.cleaningTasks[t.GetTaskID()] = t
 				c.cleaningGuard.Unlock()
-				metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", t.GetTaskProto().GetNodeID()), t.GetTaskProto().GetType().String(), metrics.Pending).Dec()
-				metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", t.GetTaskProto().GetNodeID()), t.GetTaskProto().GetType().String(), metrics.Done).Inc()
+				metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", t.GetTaskProto().GetNodeID()), typ.String(), metrics.Pending).Dec()
+				metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", t.GetTaskProto().GetNodeID()), typ.String(), metrics.Done).Inc()
 				continue
 			}
-			if mixChannelExcludes.Contain(t.GetTaskProto().GetChannel()) ||
-				clusterChannelExcludes.Contain(t.GetTaskProto().GetChannel()) {
-				excluded = append(excluded, t)
-				continue
+			if typ == datapb.CompactionType_ImportLevel0DeleteCompaction {
+				if supersedingExcludes.Contain(ch) || nonImportL0Channels.Contain(ch) ||
+					mixChannelExcludes.Contain(ch) || clusterChannelExcludes.Contain(ch) {
+					excluded = append(excluded, t)
+					continue
+				}
+				l0ChannelExcludes.Insert(ch)
+				importL0Channels.Insert(ch)
+				selected = append(selected, t)
+			} else {
+				isRestoreL0 := typ == datapb.CompactionType_RestoreLevel0DeleteCompaction
+				if restoreL0Channels.Contain(ch) || importL0Channels.Contain(ch) ||
+					(isRestoreL0 && l0ChannelExcludes.Contain(ch)) ||
+					mixChannelExcludes.Contain(ch) || clusterChannelExcludes.Contain(ch) {
+					excluded = append(excluded, t)
+					continue
+				}
+				l0ChannelExcludes.Insert(ch)
+				nonImportL0Channels.Insert(ch)
+				if isRestoreL0 {
+					restoreL0Channels.Insert(ch)
+				}
+				selected = append(selected, t)
 			}
-			l0ChannelExcludes.Insert(t.GetTaskProto().GetChannel())
-			selected = append(selected, t)
 		case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
 			// BumpSchemaVersionCompaction shares the same exclusion rules as Mix/Sort:
 			// - Channel-level mutual exclusion with L0 (L0 may write delta logs to any segment on the channel)
 			// - Label-level exclusion registered for Clustering awareness
-			if l0ChannelExcludes.Contain(t.GetTaskProto().GetChannel()) {
+			// Defer new MixCompaction dispatches (while still allowing SortCompaction
+			// to make existing outputs PKLookupReady) while an import delete/upsert
+			// commit is active on the channel so LoadableProjection converges.
+			if l0ChannelExcludes.Contain(t.GetTaskProto().GetChannel()) ||
+				(t.GetTaskProto().GetType() == datapb.CompactionType_MixCompaction && importFenced.Contain(t.GetTaskProto().GetChannel())) {
 				excluded = append(excluded, t)
 				continue
 			}
@@ -302,6 +359,7 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 			selected = append(selected, t)
 		case datapb.CompactionType_ClusteringCompaction:
 			if l0ChannelExcludes.Contain(t.GetTaskProto().GetChannel()) ||
+				importFenced.Contain(t.GetTaskProto().GetChannel()) ||
 				mixLabelExcludes.Contain(t.GetLabel()) ||
 				clusterLabelExcludes.Contain(t.GetLabel()) {
 				excluded = append(excluded, t)
@@ -387,6 +445,10 @@ func (c *Inspector) cleanCompactionTaskMeta() {
 					if job != nil && job.GetState() != datapb.CopySegmentJobState_CopySegmentJobCompleted && job.GetState() != datapb.CopySegmentJobState_CopySegmentJobFailed {
 						continue // The restore owner still needs the durable completion proof.
 					}
+				}
+				if task.GetType() == datapb.CompactionType_ImportLevel0DeleteCompaction && c.IsImportJobActive != nil &&
+					c.IsImportJobActive(context.TODO(), task.GetTriggerID()) {
+					continue // The import commit owner still needs the durable completion/failure history.
 				}
 				retentionStart := task.GetEndTime()
 				if retentionStart == 0 {
@@ -617,7 +679,9 @@ func (c *Inspector) newCompactionTask(t *datapb.CompactionTask) (ctask.Compactio
 	switch t.GetType() {
 	case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction:
 		task = ctask.NewMixCompactionTask(t, c.allocator, c.meta, c.compactionTaskMeta, c.ievm)
-	case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
+	case datapb.CompactionType_Level0DeleteCompaction,
+		datapb.CompactionType_RestoreLevel0DeleteCompaction,
+		datapb.CompactionType_ImportLevel0DeleteCompaction:
 		l0 := ctask.NewL0CompactionTask(t, c.allocator, c.meta, c.compactionTaskMeta)
 		l0.LookupRestoreJob = c.LookupRestoreJob
 		task = l0
@@ -646,8 +710,8 @@ func (c *Inspector) admitCompactionTask(t *datapb.CompactionTask) (ctask.Compact
 	if group != nil {
 		return nil, merr.WrapErrCompactionPlanConflict("compaction plan already has a durable segment change group")
 	}
-	if t.GetType() == datapb.CompactionType_Level0DeleteCompaction && c.segmentChangeL0Exclusions().Contain(t.GetChannel()) {
-		return nil, merr.WrapErrServiceUnavailableMsg("L0 compaction is deferred while segment change publication is pending")
+	if t.GetType() == datapb.CompactionType_Level0DeleteCompaction && c.onlineL0ExcludedChannels().Contain(t.GetChannel()) {
+		return nil, merr.WrapErrServiceUnavailableMsg("L0 compaction is deferred while segment change or import commit publication is pending")
 	}
 	if err := c.claimCompactionInputs(t); err != nil {
 		return nil, err

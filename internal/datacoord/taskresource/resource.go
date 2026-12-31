@@ -366,10 +366,11 @@ func DeleteMapBytes(segment *meta.SegmentInfo, pkType schemapb.DataType) int64 {
 	return max(size, 0)
 }
 
-// L0Basis includes every target filter because filtering overlaps delete I/O.
+// L0Basis includes every target filter because filtering overlaps delete I/O,
+// while bounding the streamed input delta working set by SegmentMaxSizeBytes.
 // The worker applies the minimum only when sizing reads.
 func L0Basis(deltaSize, statsSize int64) int64 {
-	return meta.SaturatingAdd(deltaSize, statsSize)
+	return meta.SaturatingAdd(min(deltaSize, SegmentMaxSizeBytes()), statsSize)
 }
 
 func L0Compaction(deltaSize, statsSize int64) taskcommon.Resource {

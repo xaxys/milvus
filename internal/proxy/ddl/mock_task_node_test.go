@@ -76,3 +76,34 @@ func (n *mockTaskNode) CheckClusterPrivilege(ctx context.Context, _ interface{},
 	}
 	return merr.WrapErrPrivilegeNotPermitted("%s is required", objectPrivilege)
 }
+
+func (n *mockTaskNode) CheckCollectionPrivilege(ctx context.Context, _ interface{}, _, dbName, collectionName, objectPrivilege string) error {
+	if !paramtable.Get().CommonCfg.AuthorizationEnabled.GetAsBool() {
+		return nil
+	}
+	username, _, err := contextutil.GetAuthInfoFromContext(ctx)
+	if err != nil {
+		return merr.WrapErrPrivilegeNotAuthenticated("fail to get authentication info: %v", err)
+	}
+	if !paramtable.Get().CommonCfg.RootShouldBindRole.GetAsBool() && username == util.UserRoot {
+		return nil
+	}
+	roleNames := privilege.GetPrivilegeCache().GetUserRole(username)
+	roleNames = append(roleNames, util.RolePublic)
+	object := funcutil.PolicyForResource(dbName, commonpb.ObjectType_Collection.String(), collectionName)
+	enforcer := privilege.GetEnforcer()
+	for _, roleName := range roleNames {
+		isPermit, cached, version := privilege.GetResultCache(roleName, object, objectPrivilege)
+		if !cached {
+			isPermit, err = enforcer.Enforce(roleName, object, objectPrivilege)
+			if err != nil {
+				return err
+			}
+			privilege.SetResultCache(roleName, object, objectPrivilege, isPermit, version)
+		}
+		if isPermit {
+			return nil
+		}
+	}
+	return merr.WrapErrPrivilegeNotPermitted("%s is required", objectPrivilege)
+}

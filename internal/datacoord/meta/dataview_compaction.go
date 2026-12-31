@@ -23,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -35,6 +36,17 @@ import (
 // back to its ancestors. Neither this function nor its predicates reenter the
 // DataView manager. SegmentMeta is snapshotted before index reads.
 func (m *Meta) LoadableProjection(ctx context.Context, collectionID int64, previous *viewpb.DataViewOfCollection) ([]dataview.LoadableSegment, error) {
+	if previous != nil && m.IsDataViewPublicationDeferred != nil && m.IsDataViewPublicationDeferred(ctx, collectionID) {
+		return nil, merr.WrapErrServiceNotReadyMsg("collection %d has an in-flight import delete/upsert commit", collectionID)
+	}
+	return m.LoadableProjectionUnfenced(ctx, collectionID, previous)
+}
+
+// LoadableProjectionUnfenced resolves the recovery frontier without checking
+// IsDataViewPublicationDeferred. Only the import commit owner calls it to
+// publish the single atomic post-commit DataView while holding the collection
+// broadcast lock.
+func (m *Meta) LoadableProjectionUnfenced(ctx context.Context, collectionID int64, previous *viewpb.DataViewOfCollection) ([]dataview.LoadableSegment, error) {
 	admitted := typeutil.NewUniqueSet()
 	for _, shard := range previous.GetShards() {
 		for _, partition := range shard.GetPartitions() {
@@ -155,6 +167,76 @@ func (m *Meta) LoadableProjection(ctx context.Context, collectionID int64, previ
 		result = append(result, segment)
 	}
 	return result, nil
+}
+
+// HasUnreadyCompactionTargetsBeforeFence reports whether any live compaction
+// output predating the per-channel commit fence would still fall back to a
+// Dropped CompactionFrom ancestor in LoadableProjection. Under
+// segmentChange.enabled=false, import delete/upsert commits wait for affected
+// compaction outputs to become ready before publishing DataView so readers never
+// fall back to un-deleted ancestors alongside newly published upsert segments.
+func (m *Meta) HasUnreadyCompactionTargetsBeforeFence(
+	ctx context.Context,
+	collectionID int64,
+	partitionIDs []int64,
+	fences map[string]uint64,
+) bool {
+	if len(fences) == 0 || !m.GetCollection(collectionID).IsCreated() {
+		return false
+	}
+	admitted := typeutil.NewUniqueSet()
+	if m.DataViewManager != nil {
+		if ref, err := m.DataViewManager.Latest(ctx, collectionID); err == nil && ref != nil {
+			for _, shard := range ref.DataView().GetShards() {
+				for _, partition := range shard.GetPartitions() {
+					admitted.Insert(partition.GetSegmentIds()...)
+				}
+			}
+			ref.Deref()
+		}
+	}
+	matchAllPartitions := len(partitionIDs) == 0 || slices.Contains(partitionIDs, common.AllPartitionsID)
+	segments := m.unstagedProjectionSegments(collectionID)
+
+	var (
+		loadedMeta bool
+		indexes    []*model.Index
+		readiness  *segmentReadiness
+	)
+	for _, segment := range segments {
+		if len(segment.GetCompactionFrom()) == 0 || admitted.Contain(segment.GetID()) {
+			continue
+		}
+		if segment.GetLevel() == datapb.SegmentLevel_L0 || segment.GetIsImporting() ||
+			segment.GetIsInvisible() || segment.GetIsFake() ||
+			(len(segment.GetBinlogs()) == 0 && segment.GetManifestPath() == "") ||
+			!IsFlushState(segment.GetState()) {
+			continue
+		}
+		if !matchAllPartitions && !slices.Contains(partitionIDs, segment.GetPartitionID()) {
+			continue
+		}
+		fence := fences[segment.GetInsertChannel()]
+		if fence == 0 || SegmentEffectiveTs(segment.SegmentInfo) >= fence {
+			continue
+		}
+		if !loadedMeta {
+			loadedMeta = true
+			if m.IndexCatalog != nil {
+				indexes = m.IndexCatalog.GetIndexesForCollection(collectionID, "")
+			}
+			readiness = m.PrepareReadiness(m.GetCollection(collectionID))
+		}
+		if readiness != nil && !readiness.PKLookupReady(segment) {
+			return true
+		}
+		for _, index := range indexes {
+			if m.IndexCatalog.GetSegmentIndexState(collectionID, segment.GetID(), index.IndexID).GetState() != commonpb.IndexState_Finished {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (m *Meta) unstagedProjectionSegments(collectionID int64) []*SegmentInfo {

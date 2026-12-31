@@ -38,18 +38,21 @@ func RegisterDDLCallbacks(s *Server) {
 // newDDLCallbacks builds the DDL callbacks from the current fields of s.
 // Later changes to s fields are not seen; rebuild after changing them.
 func newDDLCallbacks(s *Server) *ddl.Callbacks {
-	return &ddl.Callbacks{Deps: ddl.Deps{
-		Meta:                             s.meta,
-		RefreshImportDataView:            s.refreshImportDataView,
-		ImportMeta:                       s.importMeta,
-		IndexMeta:                        s.indexMeta,
-		SnapshotMeta:                     s.snapshotMeta,
-		SnapshotManager:                  s.snapshotManager,
-		ExternalCollectionRefreshManager: s.externalCollectionRefreshManager,
-		Broker:                           s.broker,
-		NotifyIndexChan:                  s.notifyIndexChan,
-		CreateImportJobFromAck:           s.createImportJobFromAck,
-		StageImportChange:                s.stageImportChangeFromSource,
-		GetImportLoadDemandRecorder:      s.getImportLoadDemandRecorder,
-	}}
+	return &ddl.Callbacks{
+		Deps: ddl.Deps{
+			Meta:                             s.meta,
+			RefreshImportDataView:            s.refreshImportDataView,
+			ImportMeta:                       s.importMeta,
+			IndexMeta:                        s.indexMeta,
+			SnapshotMeta:                     s.snapshotMeta,
+			SnapshotManager:                  s.snapshotManager,
+			ExternalCollectionRefreshManager: s.externalCollectionRefreshManager,
+			Broker:                           s.broker,
+			NotifyIndexChan:                  s.notifyIndexChan,
+			CreateImportJobFromAck:           s.createImportJobFromAck,
+			StageImportChange:                s.stageImportChangeFromSource,
+			MaterializeImportDeletes:         s.materializeImportDeletes,
+			GetImportLoadDemandRecorder:      s.getImportLoadDemandRecorder,
+		},
+	}
 }

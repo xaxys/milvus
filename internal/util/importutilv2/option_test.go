@@ -26,6 +26,8 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
@@ -529,4 +531,95 @@ func TestSnapshotPChannelEndTsOptions(t *testing.T) {
 	assert.NoError(t, ValidateImportSourceRequest(append(base, option)))
 	assert.Error(t, ValidateImportSourceRequest(Options{option}))
 	assert.Error(t, ValidateImportSourceRequest(append(base, option, option)))
+}
+
+func TestOption_WriteModeAndDeletePKOnlySchema(t *testing.T) {
+	mode, err := ParseWriteMode("")
+	assert.NoError(t, err)
+	assert.Equal(t, internalpb.WriteMode_WRITE_MODE_APPEND, mode)
+
+	for _, tc := range []struct {
+		raw      string
+		expected internalpb.WriteMode
+	}{
+		{"append", internalpb.WriteMode_WRITE_MODE_APPEND},
+		{" APPEND ", internalpb.WriteMode_WRITE_MODE_APPEND},
+		{"WRITE_MODE_APPEND", internalpb.WriteMode_WRITE_MODE_APPEND},
+		{"delete", internalpb.WriteMode_WRITE_MODE_DELETE},
+		{"DeLeTe", internalpb.WriteMode_WRITE_MODE_DELETE},
+		{"WRITE_MODE_DELETE", internalpb.WriteMode_WRITE_MODE_DELETE},
+		{"upsert", internalpb.WriteMode_WRITE_MODE_UPSERT},
+		{" UPSERT ", internalpb.WriteMode_WRITE_MODE_UPSERT},
+		{"WRITE_MODE_UPSERT", internalpb.WriteMode_WRITE_MODE_UPSERT},
+	} {
+		got, err := ParseWriteMode(tc.raw)
+		assert.NoError(t, err)
+		assert.Equal(t, tc.expected, got)
+		assert.NoError(t, ValidateWriteMode(got, nil))
+	}
+
+	_, err = ParseWriteMode("overwrite")
+	assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+	_, err = ParseWriteMode("   ")
+	assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+
+	assert.ErrorIs(t, ValidateWriteMode(internalpb.WriteMode(99), nil), merr.ErrParameterInvalid)
+
+	// Incompatible combinations with write_mode=DELETE|UPSERT.
+	for _, tc := range []struct {
+		mode internalpb.WriteMode
+		opts Options
+	}{
+		{internalpb.WriteMode_WRITE_MODE_DELETE, Options{{Key: BackupFlag, Value: "true"}}},
+		{internalpb.WriteMode_WRITE_MODE_UPSERT, Options{{Key: L0Import, Value: "true"}}},
+		{internalpb.WriteMode_WRITE_MODE_DELETE, Options{{Key: SourceType, Value: SourceTypeSnapshot}, {Key: BackupFlag, Value: "true"}}},
+		{internalpb.WriteMode_WRITE_MODE_DELETE, Options{{Key: StorageVersion, Value: "2"}}},
+	} {
+		assert.ErrorIs(t, ValidateWriteMode(tc.mode, tc.opts), merr.ErrImportFailed)
+	}
+	assert.NoError(t, ValidateWriteMode(internalpb.WriteMode_WRITE_MODE_UPSERT, Options{
+		{Key: StorageVersion, Value: "3"},
+	}))
+
+	fullSchema := &schemapb.CollectionSchema{
+		Name:               "docs",
+		EnableDynamicField: true,
+		Properties:         []*commonpb.KeyValuePair{{Key: "timezone", Value: "UTC"}},
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true, IsPartitionKey: true, IsClusteringKey: true},
+			{FieldID: 101, Name: "text", DataType: schemapb.DataType_VarChar},
+			{FieldID: 102, Name: "sparse", DataType: schemapb.DataType_SparseFloatVector, IsFunctionOutput: true},
+		},
+		Functions:         []*schemapb.FunctionSchema{{Name: "bm25", Type: schemapb.FunctionType_BM25, InputFieldIds: []int64{101}, OutputFieldIds: []int64{102}}},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{Name: "arr"}},
+	}
+	pkOnly, err := DeletePKOnlySchema(fullSchema)
+	assert.NoError(t, err)
+	assert.False(t, pkOnly.GetEnableDynamicField())
+	assert.Empty(t, pkOnly.GetFunctions())
+	assert.Empty(t, pkOnly.GetStructArrayFields())
+	assert.Len(t, pkOnly.GetProperties(), 1)
+	assert.Len(t, pkOnly.GetFields(), 1)
+	assert.Equal(t, int64(100), pkOnly.GetFields()[0].GetFieldID())
+	assert.False(t, pkOnly.GetFields()[0].GetAutoID())
+	assert.False(t, pkOnly.GetFields()[0].GetIsPartitionKey())
+	assert.False(t, pkOnly.GetFields()[0].GetIsClusteringKey())
+	// Original schema must not be mutated.
+	assert.True(t, fullSchema.GetEnableDynamicField())
+	assert.True(t, fullSchema.GetFields()[0].GetAutoID())
+
+	upsertSchema, err := SourceReadSchema(fullSchema, internalpb.WriteMode_WRITE_MODE_UPSERT)
+	assert.NoError(t, err)
+	assert.False(t, upsertSchema.GetFields()[0].GetAutoID())
+	assert.True(t, upsertSchema.GetEnableDynamicField())
+	assert.Len(t, upsertSchema.GetFields(), 3)
+	assert.True(t, fullSchema.GetFields()[0].GetAutoID())
+
+	multiProj, err := ProjectSchemaFields(fullSchema, []int64{100, 101})
+	assert.NoError(t, err)
+	assert.Len(t, multiProj.GetFields(), 2)
+	assert.False(t, multiProj.GetFields()[0].GetAutoID())
+	assert.Empty(t, multiProj.GetFunctions(), "BM25 output 102 is not projected")
+	_, err = ProjectSchemaFields(fullSchema, []int64{100, 999})
+	assert.ErrorIs(t, err, merr.ErrImportSysFailed)
 }

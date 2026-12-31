@@ -127,6 +127,7 @@ const (
 	ImportStageBuildIndex   = "build_index"
 	ImportStageReshard      = "reshard"
 	ImportStagePlanning     = "planning"
+	ImportStageReduce       = "reduce"
 	ImportStageWaitL0Import = "wait_l0_import"
 
 	compactionTypeLabelName        = "compaction_type"

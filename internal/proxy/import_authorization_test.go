@@ -574,6 +574,56 @@ func TestImportMutationAuthorization(t *testing.T) {
 	}
 }
 
+func TestImportMutationWriteModeRequiresDeleteOrUpsertPrivilege(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		writeMode internalpb.WriteMode
+		extraPriv commonpb.ObjectPrivilege
+	}{
+		{"delete_mode", internalpb.WriteMode_WRITE_MODE_DELETE, commonpb.ObjectPrivilege_PrivilegeDelete},
+		{"upsert_mode", internalpb.WriteMode_WRITE_MODE_UPSERT, commonpb.ObjectPrivilege_PrivilegeUpsert},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			coord, setPolicy := setupMetadataPrivileges(t)
+			// Grant only PrivilegeImport: CommitImport / AbortImport must reject!
+			setPolicy("tenant_b", commonpb.ObjectPrivilege_PrivilegeImport)
+			writes := mocks.NewMockMixCoordClient(t)
+			coord.MixCoordClient = writes
+			c := &importAuthorizationCoordinator{
+				metadataPrivilegeCoordinator: coord,
+				progress: &internalpb.GetImportProgressResponse{
+					Status:         merr.Success(),
+					State:          internalpb.ImportJobState_Uncommitted,
+					CollectionName: "records",
+					CollectionId:   41,
+					WriteMode:      tc.writeMode,
+				},
+			}
+			node := &Proxy{mixCoord: c}
+			node.UpdateStateCode(commonpb.StateCode_Healthy)
+			ctx := NewContextWithMetadata(context.Background(), "reader", "tenant_a")
+			commit := &datapb.CommitImportRequest{JobId: 100}
+			abort := &datapb.AbortImportRequest{JobId: 100}
+
+			status, err := node.CommitImport(ctx, commit)
+			require.NoError(t, err)
+			require.ErrorIs(t, merr.Error(status), merr.ErrPrivilegeNotPermitted)
+			status, err = node.AbortImport(ctx, abort)
+			require.NoError(t, err)
+			require.ErrorIs(t, merr.Error(status), merr.ErrPrivilegeNotPermitted)
+
+			// Grant the matching mutation privilege alongside PrivilegeImport: now permitted.
+			setPolicy("tenant_b", commonpb.ObjectPrivilege_PrivilegeImport, tc.extraPriv)
+			writes.EXPECT().CommitImport(mock.Anything, commit).Return(merr.Success(), nil).Once()
+			writes.EXPECT().AbortImport(mock.Anything, abort).Return(merr.Success(), nil).Once()
+			status, err = node.CommitImport(ctx, commit)
+			require.NoError(t, merr.CheckRPCCall(status, err))
+			status, err = node.AbortImport(ctx, abort)
+			require.NoError(t, merr.CheckRPCCall(status, err))
+		})
+	}
+}
+
 func TestImportMutationWithAuthorizationDisabled(t *testing.T) {
 	setupMetadataPrivileges(t)
 	require.NoError(t, Params.Save(Params.CommonCfg.AuthorizationEnabled.Key, "false"))

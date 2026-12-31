@@ -40,7 +40,7 @@ func TestRestoreL0CommitAndTaskSaveCrash(t *testing.T) {
 		plan := &datapb.CompactionTask{PlanID: 5, TriggerID: 7, Type: datapb.CompactionType_RestoreLevel0DeleteCompaction, InputSegments: []int64{1}}
 		task := NewL0CompactionTask(plan, nil, m, &CompactionTaskMeta{})
 		mockey.Mock((*CompactionTaskMeta).SaveCompactionTask).Return(nil).Build()
-		require.True(t, task.restoreMutationApplied())
+		require.True(t, task.l0MutationApplied())
 		task.CreateTaskOnWorker(8, nil, task.GetTaskResource()) // must not read or resend the retired L0
 		require.Equal(t, datapb.CompactionTaskState_meta_saved, task.GetTaskProto().State)
 		require.True(t, task.Process())
@@ -70,7 +70,7 @@ func TestRestoreL0RejectsMissingAndForeignTargets(t *testing.T) {
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	m.Segments.SetSegment(2, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 2, CollectionID: 10, InsertChannel: "v1", Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed, IsImporting: true}))
 	require.ErrorIs(t, task.SaveSegmentMeta([]*datapb.CompactionSegment{{SegmentID: 3}}), merr.ErrDataIntegrity)
-	require.False(t, task.restoreMutationApplied())
+	require.False(t, task.l0MutationApplied())
 	m.Segments.SetSegment(2, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 2, CollectionID: 11, InsertChannel: "v1", Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed}))
 	_, err = task.restoreTargets()
 	require.ErrorIs(t, err, merr.ErrDataIntegrity, "foreign metadata cannot become a restore target")

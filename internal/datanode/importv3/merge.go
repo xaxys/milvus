@@ -48,13 +48,15 @@ type FinalWriterFactory func(context.Context) (storage.RecordWriter, error)
 // contiguous, bounded fan-in intermediate rounds.  It never applies a
 // predicate or transform to an intermediate run; those belong to final merge.
 type MergeExecutor struct {
-	FanIn        int
-	BatchSize    uint64
-	Schema       *schemapb.CollectionSchema
-	SortFields   []int64
-	Predicate    func(storage.Record, int, int) bool
-	FinalWriter  func(storage.RecordWriter) storage.RecordWriter
-	Intermediate IntermediateWriterFactory
+	FanIn                   int
+	BatchSize               uint64
+	Schema                  *schemapb.CollectionSchema
+	SortFields              []int64
+	DuplicateKeyPolicy      storage.DuplicateKeyPolicy
+	DedupTieBreakerFieldIDs []int64
+	Predicate               func(storage.Record, int, int) bool
+	FinalWriter             func(storage.RecordWriter) storage.RecordWriter
+	Intermediate            IntermediateWriterFactory
 }
 
 func (e *MergeExecutor) validate() error {
@@ -222,10 +224,15 @@ func (e *MergeExecutor) mergeIntermediate(
 		_ = writer.Close()
 		return Source{}, err
 	}
-	if int64(rows) != sumRows(inputs) {
+	expectedRows := sumRows(inputs)
+	rowCountValid := int64(rows) == expectedRows
+	if e.DuplicateKeyPolicy == storage.DuplicateKeyDedup {
+		rowCountValid = rows > 0 && int64(rows) <= expectedRows
+	}
+	if !rowCountValid {
 		_ = writer.Close()
 		return Source{}, merr.WrapErrDataIntegrityMsg(
-			"intermediate merge row count mismatch: expected=%d actual=%d", sumRows(inputs), rows)
+			"intermediate merge row count mismatch: expected=%d actual=%d", expectedRows, rows)
 	}
 	if err := ctx.Err(); err != nil {
 		_ = writer.Close()
@@ -261,7 +268,22 @@ func (e *MergeExecutor) mergeGroup(
 		return 0, err
 	}
 	defer closeReaders(readers)
-	return storage.MergeSort(e.BatchSize, e.Schema, readers, writer, predicate, e.SortFields)
+	rows, err := storage.MergeSort(
+		e.BatchSize,
+		e.Schema,
+		readers,
+		writer,
+		e.SortFields,
+		storage.SortOptions{
+			Predicate:               predicate,
+			DuplicateKeyPolicy:      e.DuplicateKeyPolicy,
+			DedupTieBreakerFieldIDs: e.DedupTieBreakerFieldIDs,
+		},
+	)
+	if dupKey, ok := storage.DuplicateSortKey(err); ok {
+		return 0, merr.WrapErrImportFailedMsg("duplicate primary key in import: %v", dupKey)
+	}
+	return rows, err
 }
 
 func validateSources(sources []Source) error {

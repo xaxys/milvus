@@ -22,6 +22,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/objstorage"
 	"github.com/cockroachdb/pebble/sstable"
 
 	"github.com/milvus-io/milvus/internal/pkindex"
@@ -61,10 +62,6 @@ func ExpectSize(n int64) ReaderOption {
 // OpenReader opens the SST at path. Blocks it reads are cached in cache, which
 // the reader references until Close; nil reads without caching.
 func OpenReader(path string, cache *pebble.Cache, opts ...ReaderOption) (*Reader, error) {
-	var cfg readerConfig
-	for _, o := range opts {
-		o(&cfg)
-	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, pkindex.MarkIO(err, "open sst %s", path)
@@ -74,11 +71,21 @@ func OpenReader(path string, cache *pebble.Cache, opts ...ReaderOption) (*Reader
 		f.Close()
 		return nil, MarkPebbleErr(errors.Wrapf(err, "read sst %s", path))
 	}
+	return OpenReaderFromReadable(path, readable, cache, opts...)
+}
+
+// OpenReaderFromReadable opens an SST over an existing objstorage.Readable,
+// taking ownership of readable on both success and error.
+func OpenReaderFromReadable(name string, readable objstorage.Readable, cache *pebble.Cache, opts ...ReaderOption) (*Reader, error) {
+	var cfg readerConfig
+	for _, o := range opts {
+		o(&cfg)
+	}
 	size := readable.Size()
 	if cfg.haveExpected && size != cfg.expectedSize {
 		readable.Close()
 		return nil, errors.Mark(
-			errors.Newf("sst %s is %d bytes, want %d", path, size, cfg.expectedSize),
+			errors.Newf("sst %s is %d bytes, want %d", name, size, cfg.expectedSize),
 			pkindex.ErrCorrupted)
 	}
 	ro := PebbleOptions().MakeReaderOptions()
@@ -86,9 +93,9 @@ func OpenReader(path string, cache *pebble.Cache, opts ...ReaderOption) (*Reader
 	r, err := sstable.NewReader(readable, ro)
 	if err != nil {
 		readable.Close()
-		return nil, MarkPebbleErr(errors.Wrapf(err, "open sst reader %s", path))
+		return nil, MarkPebbleErr(errors.Wrapf(err, "open sst reader %s", name))
 	}
-	return &Reader{name: path, size: size, r: r}, nil
+	return &Reader{name: name, size: size, r: r}, nil
 }
 
 // Preload reads the index and the filter into the block cache the reader was

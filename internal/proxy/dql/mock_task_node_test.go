@@ -43,6 +43,10 @@ func (n *namespaceRequeryMockNode) CheckClusterPrivilege(_ context.Context, _ in
 	return nil
 }
 
+func (n *namespaceRequeryMockNode) CheckCollectionPrivilege(_ context.Context, _ interface{}, _, _, _, _ string) error {
+	return nil
+}
+
 func (n *namespaceRequeryMockNode) ExecuteQuery(ctx context.Context, qt taskmodel.Task, sp trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
 	panic("ExecuteQuery must be patched by mockey")
 }

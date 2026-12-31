@@ -464,6 +464,55 @@ func (_c *MockCluster_CreatePreImportV3_Call) RunAndReturn(run func(int64, *data
 	return _c
 }
 
+// CreateReduce provides a mock function with given fields: nodeID, in, collectionID, resource
+func (_m *MockCluster) CreateReduce(nodeID int64, in *datapb.ReduceTaskRequest, collectionID int64, resource taskcommon.Resource) error {
+	ret := _m.Called(nodeID, in, collectionID, resource)
+
+	if len(ret) == 0 {
+		panic("no return value specified for CreateReduce")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(int64, *datapb.ReduceTaskRequest, int64, taskcommon.Resource) error); ok {
+		r0 = rf(nodeID, in, collectionID, resource)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// MockCluster_CreateReduce_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'CreateReduce'
+type MockCluster_CreateReduce_Call struct {
+	*mock.Call
+}
+
+// CreateReduce is a helper method to define mock.On call
+//   - nodeID int64
+//   - in *datapb.ReduceTaskRequest
+//   - collectionID int64
+//   - resource taskcommon.Resource
+func (_e *MockCluster_Expecter) CreateReduce(nodeID interface{}, in interface{}, collectionID interface{}, resource interface{}) *MockCluster_CreateReduce_Call {
+	return &MockCluster_CreateReduce_Call{Call: _e.mock.On("CreateReduce", nodeID, in, collectionID, resource)}
+}
+
+func (_c *MockCluster_CreateReduce_Call) Run(run func(nodeID int64, in *datapb.ReduceTaskRequest, collectionID int64, resource taskcommon.Resource)) *MockCluster_CreateReduce_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(int64), args[1].(*datapb.ReduceTaskRequest), args[2].(int64), args[3].(taskcommon.Resource))
+	})
+	return _c
+}
+
+func (_c *MockCluster_CreateReduce_Call) Return(_a0 error) *MockCluster_CreateReduce_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockCluster_CreateReduce_Call) RunAndReturn(run func(int64, *datapb.ReduceTaskRequest, int64, taskcommon.Resource) error) *MockCluster_CreateReduce_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // CreateRefreshExternalCollectionTask provides a mock function with given fields: nodeID, req, resource
 func (_m *MockCluster) CreateRefreshExternalCollectionTask(nodeID int64, req *datapb.RefreshExternalCollectionTaskRequest, resource taskcommon.Resource) error {
 	ret := _m.Called(nodeID, req, resource)
@@ -981,6 +1030,53 @@ func (_c *MockCluster_DropPreImportV3_Call) Return(_a0 error) *MockCluster_DropP
 }
 
 func (_c *MockCluster_DropPreImportV3_Call) RunAndReturn(run func(int64, int64) error) *MockCluster_DropPreImportV3_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// DropReduce provides a mock function with given fields: nodeID, in
+func (_m *MockCluster) DropReduce(nodeID int64, in *datapb.DropReduceTaskRequest) error {
+	ret := _m.Called(nodeID, in)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DropReduce")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(int64, *datapb.DropReduceTaskRequest) error); ok {
+		r0 = rf(nodeID, in)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// MockCluster_DropReduce_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DropReduce'
+type MockCluster_DropReduce_Call struct {
+	*mock.Call
+}
+
+// DropReduce is a helper method to define mock.On call
+//   - nodeID int64
+//   - in *datapb.DropReduceTaskRequest
+func (_e *MockCluster_Expecter) DropReduce(nodeID interface{}, in interface{}) *MockCluster_DropReduce_Call {
+	return &MockCluster_DropReduce_Call{Call: _e.mock.On("DropReduce", nodeID, in)}
+}
+
+func (_c *MockCluster_DropReduce_Call) Run(run func(nodeID int64, in *datapb.DropReduceTaskRequest)) *MockCluster_DropReduce_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(int64), args[1].(*datapb.DropReduceTaskRequest))
+	})
+	return _c
+}
+
+func (_c *MockCluster_DropReduce_Call) Return(_a0 error) *MockCluster_DropReduce_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockCluster_DropReduce_Call) RunAndReturn(run func(int64, *datapb.DropReduceTaskRequest) error) *MockCluster_DropReduce_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -1667,6 +1763,65 @@ func (_c *MockCluster_QueryPreImportV3_Call) Return(_a0 *datapb.QueryPreImportV3
 }
 
 func (_c *MockCluster_QueryPreImportV3_Call) RunAndReturn(run func(int64, *datapb.QueryPreImportV3Request) (*datapb.QueryPreImportV3Response, error)) *MockCluster_QueryPreImportV3_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// QueryReduce provides a mock function with given fields: nodeID, in
+func (_m *MockCluster) QueryReduce(nodeID int64, in *datapb.QueryReduceTaskRequest) (*datapb.QueryReduceTaskResponse, error) {
+	ret := _m.Called(nodeID, in)
+
+	if len(ret) == 0 {
+		panic("no return value specified for QueryReduce")
+	}
+
+	var r0 *datapb.QueryReduceTaskResponse
+	var r1 error
+	if rf, ok := ret.Get(0).(func(int64, *datapb.QueryReduceTaskRequest) (*datapb.QueryReduceTaskResponse, error)); ok {
+		return rf(nodeID, in)
+	}
+	if rf, ok := ret.Get(0).(func(int64, *datapb.QueryReduceTaskRequest) *datapb.QueryReduceTaskResponse); ok {
+		r0 = rf(nodeID, in)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*datapb.QueryReduceTaskResponse)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(int64, *datapb.QueryReduceTaskRequest) error); ok {
+		r1 = rf(nodeID, in)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// MockCluster_QueryReduce_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'QueryReduce'
+type MockCluster_QueryReduce_Call struct {
+	*mock.Call
+}
+
+// QueryReduce is a helper method to define mock.On call
+//   - nodeID int64
+//   - in *datapb.QueryReduceTaskRequest
+func (_e *MockCluster_Expecter) QueryReduce(nodeID interface{}, in interface{}) *MockCluster_QueryReduce_Call {
+	return &MockCluster_QueryReduce_Call{Call: _e.mock.On("QueryReduce", nodeID, in)}
+}
+
+func (_c *MockCluster_QueryReduce_Call) Run(run func(nodeID int64, in *datapb.QueryReduceTaskRequest)) *MockCluster_QueryReduce_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(int64), args[1].(*datapb.QueryReduceTaskRequest))
+	})
+	return _c
+}
+
+func (_c *MockCluster_QueryReduce_Call) Return(_a0 *datapb.QueryReduceTaskResponse, _a1 error) *MockCluster_QueryReduce_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockCluster_QueryReduce_Call) RunAndReturn(run func(int64, *datapb.QueryReduceTaskRequest) (*datapb.QueryReduceTaskResponse, error)) *MockCluster_QueryReduce_Call {
 	_c.Call.Return(run)
 	return _c
 }

@@ -37,10 +37,9 @@ type sourceSpec struct {
 	storageConfig    *indexpb.StorageConfig
 	pluginContext    *indexcgopb.StoragePluginContext
 	bufferSize       int64
-	// backup sources already carry every function output column; ordinary
-	// sources get theirs computed during the run so fragments are uniform either
-	// way.
-	backup bool
+	// final sources (backup binlogs or field_ids projections) already carry
+	// their final columns without preallocated RowID or function materialization.
+	final bool
 }
 
 type reshardPolicy struct {
@@ -53,8 +52,18 @@ type reshardPolicy struct {
 
 func getReshardPolicy(req *datapb.ReshardTaskRequest, plan *importv3pb.ReshardTaskPlan, memoryBudget int64) (*reshardPolicy, error) {
 	backup := importutilv2.IsBackup(plan.GetOptions())
-	fragmentSchema := importutilv2.FragmentSchema(plan.GetCollectionSchema(), backup)
-	sortFields, err := importutilv2.SortFieldIDs(plan.GetCollectionSchema())
+	final := backup || plan.GetFinal()
+	sourceSchema, err := importutilv2.ProjectSchemaFields(plan.GetCollectionSchema(), plan.GetFieldIds())
+	if err != nil {
+		return nil, err
+	}
+	var fragmentSchema *schemapb.CollectionSchema
+	if plan.GetFinal() {
+		fragmentSchema = importutilv2.FinalFragmentSchema(sourceSchema)
+	} else {
+		fragmentSchema = importutilv2.FragmentSchema(sourceSchema, backup)
+	}
+	sortFields, err := importutilv2.SortFieldIDs(sourceSchema)
 	if err != nil {
 		return nil, err
 	}
@@ -72,11 +81,11 @@ func getReshardPolicy(req *datapb.ReshardTaskRequest, plan *importv3pb.ReshardTa
 		basis:        basis,
 		memoryBudget: memoryBudget,
 		source: sourceSpec{
-			collectionSchema: plan.GetCollectionSchema(),
+			collectionSchema: sourceSchema,
 			options:          plan.GetOptions(),
 			storageConfig:    req.GetStorageConfig(),
 			bufferSize:       budget.ReadBatchBytes(1),
-			backup:           backup,
+			final:            final,
 		},
 		write: writeSpec{
 			req:            req,

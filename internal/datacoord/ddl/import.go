@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
@@ -42,6 +43,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -238,6 +240,59 @@ func jobIDFromDuplicatedBroadcast(ctx context.Context, msg message.BroadcastMuta
 	return body.GetJobID(), nil
 }
 
+func validateWriteModeVersionAndCapabilities(
+	writeMode internalpb.WriteMode,
+	version internalpb.ImportVersion,
+	options importutilv2.Options,
+) error {
+	if err := importutilv2.ValidateWriteModeCapabilities(writeMode, options); err != nil {
+		return err
+	}
+	if (writeMode == internalpb.WriteMode_WRITE_MODE_DELETE || writeMode == internalpb.WriteMode_WRITE_MODE_UPSERT) &&
+		version != internalpb.ImportVersion_ImportVersionV3 {
+		return merr.WrapErrServiceUnavailableMsg("write_mode=%s requires ImportVersionV3", writeMode)
+	}
+	return nil
+}
+
+func validateWriteModeSchemaAndPartitions(
+	writeMode internalpb.WriteMode,
+	options importutilv2.Options,
+	schema *schemapb.CollectionSchema,
+	partitionIDs []int64,
+) error {
+	if schema == nil {
+		return nil
+	}
+	if err := importutilv2.ValidateWriteModeForSchema(writeMode, options, schema); err != nil {
+		return err
+	}
+	if writeMode == internalpb.WriteMode_WRITE_MODE_DELETE {
+		if err := importutilv2.ValidateDeletePartitionTarget(schema, "", partitionIDs); err != nil {
+			return err
+		}
+		if len(partitionIDs) == 1 && partitionIDs[0] <= 0 && partitionIDs[0] != common.AllPartitionsID {
+			return merr.WrapErrServiceInternalMsg("write_mode=delete carries invalid partition id %d", partitionIDs[0])
+		}
+	}
+	return nil
+}
+
+// ValidateWriteModeAdmission is the single DataCoord admission gate for
+// write_mode=DELETE/UPSERT across pre-broadcast requests and replicated WAL ACKs.
+func ValidateWriteModeAdmission(
+	writeMode internalpb.WriteMode,
+	version internalpb.ImportVersion,
+	options importutilv2.Options,
+	schema *schemapb.CollectionSchema,
+	partitionIDs []int64,
+) error {
+	if err := validateWriteModeVersionAndCapabilities(writeMode, version, options); err != nil {
+		return err
+	}
+	return validateWriteModeSchemaAndPartitions(writeMode, options, schema, partitionIDs)
+}
+
 // BroadcastImport broadcasts the import message to all vchannels.
 // This method is called from the new ImportV2 flow where proxy calls DataCoord directly.
 func (c *Callbacks) BroadcastImport(ctx context.Context,
@@ -249,8 +304,12 @@ func (c *Callbacks) BroadcastImport(ctx context.Context,
 	vchannels []string,
 	idempotencyKey string,
 	version internalpb.ImportVersion,
+	writeMode internalpb.WriteMode,
 ) (duplicatedJobID int64, duplicated bool, err error) {
 	if err := importutilv2.ValidateImportSourceRequest(options); err != nil {
+		return 0, false, err
+	}
+	if err := validateWriteModeVersionAndCapabilities(writeMode, version, options); err != nil {
 		return 0, false, err
 	}
 	// Convert files to msgpb format for validation
@@ -302,6 +361,12 @@ func (c *Callbacks) BroadcastImport(ctx context.Context,
 	schema.Fields = lo.Filter(schema.GetFields(), func(field *schemapb.FieldSchema, _ int) bool {
 		return !common.IsSystemField(field.GetFieldID())
 	})
+	if writeMode == internalpb.WriteMode_WRITE_MODE_DELETE && len(partitionIDs) == 0 {
+		partitionIDs = []int64{common.AllPartitionsID}
+	}
+	if err := validateWriteModeSchemaAndPartitions(writeMode, options, schema, partitionIDs); err != nil {
+		return 0, false, err
+	}
 	var chunkManager storage.ChunkManager
 	if c.Meta != nil {
 		chunkManager = c.Meta.ChunkManager
@@ -327,7 +392,10 @@ func (c *Callbacks) BroadcastImport(ctx context.Context,
 	msgOptions := funcutil.KeyValuePair2Map(options)
 	// Build import message without deprecated MsgBase
 	msg := message.NewImportMessageBuilderV1().
-		WithHeader(&message.ImportMessageHeader{CommitByCoordinator: true}).
+		WithHeader(&message.ImportMessageHeader{
+			CommitByCoordinator: true,
+			WriteMode:           writeMode,
+		}).
 		WithBody(&msgpb.ImportMsg{
 			Base: &commonpb.MsgBase{
 				MsgType:   commonpb.MsgType_Import,
@@ -452,6 +520,115 @@ func updateImportCommitFences(results map[string]*message.AppendResult) bulkimpo
 	}
 }
 
+// BroadcastCommitImport broadcasts a CommitImport WAL message for the given import job.
+// Business vchannels supply their own commit timestamps; CChannel supplies the
+// common ordering point for replicated broadcast callbacks. The callback makes
+// the imported segments visible and completes the job.
+func (c *Callbacks) BroadcastCommitImport(
+	ctx context.Context,
+	job bulkimport.ImportJob,
+	preparePublication func(context.Context, bulkimport.ImportJob) error,
+) error {
+	vchannels := job.GetVchannels()
+	if len(vchannels) == 0 {
+		return merr.WrapErrImportSysFailedMsg("job %d has no vchannels", job.GetJobID())
+	}
+	isNotCreated := broadcaster.IsBroadcastTaskNotCreated
+	bc, err := c.StartBroadcastWithCollectionID(ctx, job.GetCollectionID())
+	if err != nil {
+		return err
+	}
+	defer bc.Close()
+	// DropCollection holds the collection-name lock until its ack callback
+	// marks the collection Dropping, so a drop that finished before this lock
+	// was taken is visible here. Once the collection is gone, only a commit
+	// that may already be durable goes on: a job with the commit fence, or one
+	// already Committing or Completed. Any other job is rejected, and the
+	// import checker fails it.
+	if !c.Meta.GetCollection(job.GetCollectionID()).IsCreated() {
+		current := c.ImportMeta.GetJob(ctx, job.GetJobID())
+		mayBeDurable := current != nil &&
+			(current.GetCommitBroadcastStarted() || bulkimport.UnfailableJobStates.Contain(current.GetState()))
+		if !mayBeDurable {
+			return merr.WrapErrCollectionNotFound(job.GetCollectionID(), "collection dropped before import commit")
+		}
+	}
+	isDeleteOrUpsert := job.GetWriteMode() == internalpb.WriteMode_WRITE_MODE_DELETE ||
+		job.GetWriteMode() == internalpb.WriteMode_WRITE_MODE_UPSERT
+	if job.GetWriteMode() != internalpb.WriteMode_WRITE_MODE_DELETE && preparePublication != nil {
+		if err := preparePublication(ctx, job); err != nil {
+			return err
+		}
+	}
+	markedByAttempt := false
+	if isDeleteOrUpsert || paramtable.Get().DataCoordCfg.SegmentChangeEnabled.GetAsBool() ||
+		(c.Meta != nil && len(c.Meta.ProducerChangeGroups(model.SegmentChangeSourceImportJob, job.GetJobID(), "")) > 0) {
+		// Preparation may have registered groups long before they became READY.
+		// Persist the point of no return immediately before starting the WAL
+		// broadcast. Timeout and other failure updates share importMeta's lock
+		// with this action and cannot reclaim a possibly durable commit.
+		if err := c.ImportMeta.UpdateJob(ctx, job.GetJobID(), func(current bulkimport.ImportJob) {
+			markedByAttempt = current.GetState() == internalpb.ImportJobState_Uncommitted && !current.GetCommitBroadcastStarted()
+			bulkimport.UpdateJobCommitBroadcastStarted(current)
+		}); err != nil {
+			return err
+		}
+		current := c.ImportMeta.GetJob(ctx, job.GetJobID())
+		if current == nil {
+			return merr.WrapErrServiceUnavailableMsg("import job %d disappeared before commit broadcast", job.GetJobID())
+		}
+		if current.GetState() == internalpb.ImportJobState_Committing || current.GetState() == internalpb.ImportJobState_Completed {
+			return nil
+		}
+		if current.GetState() != internalpb.ImportJobState_Uncommitted || !current.GetCommitBroadcastStarted() {
+			return merr.WrapErrServiceUnavailableMsg("import job %d became %s before commit broadcast", job.GetJobID(), current.GetState())
+		}
+	}
+
+	var opts []message.OptBuildBroadcast
+	if job.GetCommitByCoordinator() {
+		// Consumer ACK follows query MVCC publication, so the callback cannot
+		// expose imported segments before their commit timestamp is queryable.
+		// Delete/upsert commits additionally enable an ACK barrier so online WAL
+		// L0 batches after T_commit cannot materialize before the CommitImport
+		// fence is registered on the coordinator (including on CDC secondaries).
+		if isDeleteOrUpsert {
+			opts = append(opts, message.OptBuildBroadcastAckMode(message.BroadcastAckModeBarrier))
+		} else {
+			opts = append(opts, message.OptBuildBroadcastAckSyncUp())
+		}
+	}
+
+	msg := message.NewCommitImportMessageBuilderV2().
+		WithHeader(&message.CommitImportMessageHeader{
+			CollectionId:        job.GetCollectionID(),
+			JobId:               job.GetJobID(),
+			CommitByCoordinator: job.GetCommitByCoordinator(),
+			Flush:               isDeleteOrUpsert,
+		}).
+		WithBody(&messagespb.CommitImportMessageBody{}).
+		WithIdempotencyKey(message.NewCollectionScopedIdempotencyKey(job.GetCollectionID(), fmt.Sprintf("commit-import-%d", job.GetJobID()))).
+		WithBroadcast(vchannels, opts...).
+		MustBuildBroadcast()
+
+	_, err = bc.Broadcast(ctx, msg)
+	if err != nil && markedByAttempt && isNotCreated(err) {
+		// Only the broadcaster's explicit pre-registration result proves that
+		// this attempt cannot have reached the WAL. A prior attempt or an
+		// ambiguous error must keep the fence for recovery.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if clearErr := c.ImportMeta.UpdateJob(cleanupCtx, job.GetJobID(), func(current bulkimport.ImportJob) {
+			if current.GetState() == internalpb.ImportJobState_Uncommitted {
+				current.(*bulkimport.Job).CommitBroadcastStarted = false
+			}
+		}); clearErr != nil {
+			mlog.Warn(ctx, "failed to clear import broadcast marker after rejected task", mlog.FieldJobID(job.GetJobID()), mlog.Err(clearErr))
+		}
+	}
+	return err
+}
+
 // CommitImportV2AckCallback handles the ack callback for the CommitImport WAL message.
 // For coordinator-owned jobs it makes all segments visible (commit timestamp and is_importing=false)
 // synchronously publishes their DataView before transitioning to Completed.
@@ -476,6 +653,8 @@ func (c *Callbacks) CommitImportV2AckCallback(ctx context.Context, result messag
 		mlog.Info(ctx, "CommitImport: job not found, retry later", mlog.FieldJobID(jobID))
 		return merr.WrapErrImportSysFailedMsg("job %d not found, waiting for import job creation", jobID)
 	}
+	isDeleteOrUpsert := job.GetWriteMode() == internalpb.WriteMode_WRITE_MODE_DELETE ||
+		job.GetWriteMode() == internalpb.WriteMode_WRITE_MODE_UPSERT
 	switch job.GetState() {
 	case internalpb.ImportJobState_Uncommitted, internalpb.ImportJobState_Committing:
 		// Transfer the durable broadcast fences to the job atomically with
@@ -522,6 +701,46 @@ func (c *Callbacks) CommitImportV2AckCallback(ctx context.Context, result messag
 		return merr.WrapErrImportSysFailedMsg("job %d is in state %s, waiting for Uncommitted", jobID, job.GetState())
 	}
 
+	source := model.SegmentChangeSourceImportJob
+	if result.Message.ReplicateHeader() != nil && header.GetCommitByCoordinator() {
+		source = model.SegmentChangeSourceCDCReplicated
+	}
+	fences := job.(*bulkimport.Job).GetTransformCommitTimeticks()
+	fenceForChannel := func(vchannel string, fallback uint64) uint64 {
+		if fence := fences[vchannel]; fence > 0 {
+			return fence
+		}
+		return fallback
+	}
+
+	if isDeleteOrUpsert {
+		if c.Meta != nil {
+			var l0Ops []meta.UpdateOperator
+			for _, seg := range bulkimport.GetImportL0Segments(ctx, c.ImportMeta, c.Meta, jobID) {
+				if seg.GetCommitTimestamp() != 0 {
+					continue
+				}
+				if fence := fences[seg.GetInsertChannel()]; fence > 0 {
+					l0Ops = append(l0Ops, meta.UpdateCommitTimestamp(seg.GetID(), fence))
+				}
+			}
+			if len(l0Ops) > 0 {
+				if err := c.Meta.UpdateSegmentsInfo(ctx, l0Ops...); err != nil {
+					return err
+				}
+			}
+		}
+		if c.MaterializeImportDeletes != nil {
+			if err := c.MaterializeImportDeletes(ctx, job); err != nil {
+				return err
+			}
+		}
+		job = c.ImportMeta.GetJob(ctx, jobID)
+		if job == nil || job.GetState() == internalpb.ImportJobState_Failed || job.GetState() == internalpb.ImportJobState_Completed {
+			return nil
+		}
+	}
+
 	// Without staging, legacy callbacks only enter Committing and consumers
 	// own channel visibility. Opted-in jobs finish here so the collection
 	// resource key remains held through group publication; old SN RPCs safely
@@ -537,42 +756,58 @@ func (c *Callbacks) CommitImportV2AckCallback(ctx context.Context, result messag
 		return merr.WrapErrServiceUnavailableMsg("import segment change publisher is unavailable")
 	}
 
-	source := model.SegmentChangeSourceImportJob
-	if result.Message.ReplicateHeader() != nil && header.GetCommitByCoordinator() {
-		source = model.SegmentChangeSourceCDCReplicated
-	}
 	// Each business vchannel has its own WAL commit fence. Use that channel's
-	// append timetick, not the broadcast maximum (which may come from CChannel).
-	ops := make([]meta.UpdateOperator, 0)
-	for vchannel, appendResult := range result.Results {
-		if funcutil.IsControlChannel(vchannel) {
-			// The control channel carries no data segments; its timetick must
-			// not be used as a segment commit timestamp.
-			continue
-		}
-		segIDs := bulkimport.GetImportSegmentIDsByVchannel(ctx, c.ImportMeta, c.Meta, jobID, vchannel)
-		if c.StageImportChange != nil {
-			if staged, err := c.StageImportChange(ctx, job, vchannel, segIDs, appendResult.TimeTick, source); staged {
-				if err != nil {
-					return err
-				}
+	// durable minimum fence, not a retried broadcast's later timetick or CChannel.
+	if job.GetWriteMode() != internalpb.WriteMode_WRITE_MODE_DELETE {
+		ops := make([]meta.UpdateOperator, 0)
+		for vchannel, appendResult := range result.Results {
+			if funcutil.IsControlChannel(vchannel) {
+				// The control channel carries no data segments; its timetick must
+				// not be used as a segment commit timestamp.
 				continue
 			}
+			commitTs := fenceForChannel(vchannel, appendResult.TimeTick)
+			segIDs := bulkimport.GetImportSegmentIDsByVchannel(ctx, c.ImportMeta, c.Meta, jobID, vchannel)
+			if c.StageImportChange != nil {
+				if staged, err := c.StageImportChange(ctx, job, vchannel, segIDs, commitTs, source); staged {
+					if err != nil {
+						return err
+					}
+					continue
+				}
+			}
+			if len(segIDs) == 0 {
+				continue
+			}
+			for _, segID := range segIDs {
+				ops = append(ops,
+					meta.UpdateCommitTimestamp(segID, commitTs),
+					meta.UpdateIsImporting(segID, false),
+				)
+			}
 		}
-		if len(segIDs) == 0 {
-			continue
-		}
-		commitTs := appendResult.TimeTick
-		for _, segID := range segIDs {
-			ops = append(ops,
-				meta.UpdateCommitTimestamp(segID, commitTs),
-				meta.UpdateIsImporting(segID, false),
-			)
+		if len(ops) > 0 {
+			if err := c.Meta.UpdateSegmentsInfo(ctx, ops...); err != nil {
+				return err
+			}
 		}
 	}
-	if len(ops) > 0 {
-		if err := c.Meta.UpdateSegmentsInfo(ctx, ops...); err != nil {
-			return err
+
+	if isDeleteOrUpsert && c.Meta != nil {
+		// Release the retired L0 segments' IsImporting pin now that Phase-1
+		// delete materialization, compaction target readiness, and Phase-2 L1
+		// visibility updates have all converged, unblocking the atomic DataView
+		// publication below and allowing segment GC to reclaim retired L0s.
+		var releaseOps []meta.UpdateOperator
+		for _, seg := range bulkimport.GetImportL0Segments(ctx, c.ImportMeta, c.Meta, jobID) {
+			if seg.GetIsImporting() && seg.GetCompacted() {
+				releaseOps = append(releaseOps, meta.UpdateIsImporting(seg.GetID(), false))
+			}
+		}
+		if len(releaseOps) > 0 {
+			if err := c.Meta.UpdateSegmentsInfo(ctx, releaseOps...); err != nil {
+				return err
+			}
 		}
 	}
 

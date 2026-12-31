@@ -201,9 +201,7 @@ func TestSort(t *testing.T) {
 	}
 
 	t.Run("sort", func(t *testing.T) {
-		gotNumRows, timings, err := Sort(batchSize, generateTestSchema(), getReaders(), rw, func(r Record, ri, i int) bool {
-			return true
-		}, []int64{common.RowIDField}, nil)
+		gotNumRows, timings, err := Sort(batchSize, generateTestSchema(), getReaders(), rw, []int64{common.RowIDField}, SortOptions{})
 		assert.NoError(t, err)
 		assert.Equal(t, 6, gotNumRows)
 		assert.NotNil(t, timings)
@@ -217,10 +215,12 @@ func TestSort(t *testing.T) {
 	})
 
 	t.Run("sort with predicate", func(t *testing.T) {
-		gotNumRows, timings, err := Sort(batchSize, generateTestSchema(), getReaders(), rw, func(r Record, ri, i int) bool {
-			pk := r.Column(common.RowIDField).(*array.Int64).Value(i)
-			return pk >= 20
-		}, []int64{common.RowIDField}, nil)
+		gotNumRows, timings, err := Sort(batchSize, generateTestSchema(), getReaders(), rw, []int64{common.RowIDField}, SortOptions{
+			Predicate: func(r Record, ri, i int) bool {
+				pk := r.Column(common.RowIDField).(*array.Int64).Value(i)
+				return pk >= 20
+			},
+		})
 		assert.NoError(t, err)
 		assert.Equal(t, 3, gotNumRows)
 		assert.NotNil(t, timings)
@@ -230,9 +230,7 @@ func TestSort(t *testing.T) {
 	})
 
 	t.Run("sort empty readers", func(t *testing.T) {
-		gotNumRows, timings, err := Sort(batchSize, generateTestSchema(), []RecordReader{}, rw, func(r Record, ri, i int) bool {
-			return true
-		}, []int64{common.RowIDField}, nil)
+		gotNumRows, timings, err := Sort(batchSize, generateTestSchema(), []RecordReader{}, rw, []int64{common.RowIDField}, SortOptions{})
 		assert.NoError(t, err)
 		assert.Equal(t, 0, gotNumRows)
 		assert.NotNil(t, timings)
@@ -243,9 +241,7 @@ func TestSort(t *testing.T) {
 		mockNext := mockey.Mock((*IterativeRecordReader).Next).Return(nil, fmt.Errorf("read error")).Build()
 		defer mockNext.UnPatch()
 		errReader := &IterativeRecordReader{}
-		gotNumRows, timings, err := Sort(batchSize, generateTestSchema(), []RecordReader{errReader}, rw, func(r Record, ri, i int) bool {
-			return true
-		}, []int64{common.RowIDField}, nil)
+		gotNumRows, timings, err := Sort(batchSize, generateTestSchema(), []RecordReader{errReader}, rw, []int64{common.RowIDField}, SortOptions{})
 		assert.Error(t, err)
 		assert.Equal(t, 0, gotNumRows)
 		assert.Nil(t, timings)
@@ -261,9 +257,7 @@ func TestSort(t *testing.T) {
 			},
 		}
 		// Use a small batch to exercise an error before the last write.
-		gotNumRows, timings, err := Sort(1, generateTestSchema(), getReaders(), errWriter, func(r Record, ri, i int) bool {
-			return true
-		}, []int64{common.RowIDField}, nil)
+		gotNumRows, timings, err := Sort(1, generateTestSchema(), getReaders(), errWriter, []int64{common.RowIDField}, SortOptions{})
 		assert.Error(t, err)
 		assert.Equal(t, 0, gotNumRows)
 		assert.Nil(t, timings)
@@ -280,9 +274,7 @@ func TestSort(t *testing.T) {
 			},
 		}
 		// Use a large batch so the first write is also the last.
-		gotNumRows, timings, err := Sort(batchSize, generateTestSchema(), getReaders(), errWriter, func(r Record, ri, i int) bool {
-			return true
-		}, []int64{common.RowIDField}, nil)
+		gotNumRows, timings, err := Sort(batchSize, generateTestSchema(), getReaders(), errWriter, []int64{common.RowIDField}, SortOptions{})
 		assert.Error(t, err)
 		assert.Equal(t, 0, gotNumRows)
 		assert.Nil(t, timings)
@@ -356,9 +348,7 @@ func TestSortCachesNullableGeometryDefaultWKB(t *testing.T) {
 		},
 	}
 
-	gotNumRows, timings, err := Sort(64*1024*1024, schema, []RecordReader{&oneShotRecordReader{rec: rec}}, writer, func(r Record, ri, i int) bool {
-		return true
-	}, []int64{pkField.FieldID}, nil)
+	gotNumRows, timings, err := Sort(64*1024*1024, schema, []RecordReader{&oneShotRecordReader{rec: rec}}, writer, []int64{pkField.FieldID}, SortOptions{})
 	require.NoError(t, err)
 	require.Equal(t, 3, gotNumRows)
 	require.NotNil(t, timings)
@@ -402,9 +392,7 @@ func TestMergeSort(t *testing.T) {
 	const batchSize = 4096
 
 	t.Run("merge sort", func(t *testing.T) {
-		gotNumRows, err := MergeSort(batchSize, generateTestSchema(), getReaders(), rw, func(r Record, ri, i int) bool {
-			return true
-		}, []int64{common.RowIDField})
+		gotNumRows, err := MergeSort(batchSize, generateTestSchema(), getReaders(), rw, []int64{common.RowIDField}, SortOptions{})
 		assert.NoError(t, err)
 		assert.Equal(t, 10000, gotNumRows)
 		err = rw.Close()
@@ -412,12 +400,14 @@ func TestMergeSort(t *testing.T) {
 	})
 
 	t.Run("merge sort with predicate", func(t *testing.T) {
-		gotNumRows, err := MergeSort(batchSize, generateTestSchema(), getReaders(), rw, func(r Record, ri, i int) bool {
-			pk := r.Column(common.RowIDField).(*array.Int64).Value(i)
-			// cover a single record (1024 rows) that is deleted, or the last data in the record is deleted
-			// index 1023 is deleted. records (1024-2048) and (5000-6023) are all deleted
-			return pk < 2000 || (pk >= 3050 && pk < 5000) || pk >= 7000
-		}, []int64{common.RowIDField})
+		gotNumRows, err := MergeSort(batchSize, generateTestSchema(), getReaders(), rw, []int64{common.RowIDField}, SortOptions{
+			Predicate: func(r Record, ri, i int) bool {
+				pk := r.Column(common.RowIDField).(*array.Int64).Value(i)
+				// cover a single record (1024 rows) that is deleted, or the last data in the record is deleted
+				// index 1023 is deleted. records (1024-2048) and (5000-6023) are all deleted
+				return pk < 2000 || (pk >= 3050 && pk < 5000) || pk >= 7000
+			},
+		})
 		assert.NoError(t, err)
 		assert.Equal(t, 5950, gotNumRows)
 		err = rw.Close()
@@ -447,8 +437,7 @@ func TestMergeSortResolvesOutputColumnsOncePerRecord(t *testing.T) {
 		{FieldID: payloadField, Name: "payload", DataType: schemapb.DataType_Int64},
 	}}
 
-	rows, err := MergeSort(1024, schema, []RecordReader{&sliceRecordReader{recs: []Record{record}}}, writer,
-		func(Record, int, int) bool { return true }, []int64{pkField})
+	rows, err := MergeSort(1024, schema, []RecordReader{&sliceRecordReader{recs: []Record{record}}}, writer, []int64{pkField}, SortOptions{})
 	require.NoError(t, err)
 	require.Equal(t, 3, rows)
 	require.Equal(t, 2, record.columnCalls[pkField], "merge key and output binding should each resolve the PK once")
@@ -511,8 +500,7 @@ func TestMergeSortClearsOutputColumnsOnReaderError(t *testing.T) {
 				gotPayload = append(gotPayload, rec.Column(payloadField).(*array.Int64).Int64Values()...)
 				return nil
 			}}
-			rows, err := MergeSort(1<<20, schema, []RecordReader{reader, other}, writer,
-				func(Record, int, int) bool { return true }, []int64{pkField})
+			rows, err := MergeSort(1<<20, schema, []RecordReader{reader, other}, writer, []int64{pkField}, SortOptions{})
 			assertCleared()
 			if terminalErr == io.EOF {
 				require.NoError(t, err)
@@ -576,8 +564,7 @@ func TestMergeSortReleasesExhaustedReaderKeys(t *testing.T) {
 		}
 		return nil
 	}}
-	rows, err := MergeSort(1, schema, []RecordReader{first, other}, writer,
-		func(Record, int, int) bool { return true }, []int64{intField, stringField})
+	rows, err := MergeSort(1, schema, []RecordReader{first, other}, writer, []int64{intField, stringField}, SortOptions{})
 	require.NoError(t, err)
 	require.Equal(t, 3, rows)
 	require.Equal(t, []int64{1, 2, 3}, gotInts)
@@ -638,8 +625,7 @@ func TestMergeSortCachedColumnsPreserveTextAcrossRecords(t *testing.T) {
 				require.Equal(t, "decoded text", text.Value(textRow))
 				return nil
 			}, closefn: func() error { return nil }}
-			rows, err := MergeSort(1<<20, schema, []RecordReader{&sliceRecordReader{recs: []Record{first, second}}}, writer,
-				func(Record, int, int) bool { return true }, []int64{pkField})
+			rows, err := MergeSort(1<<20, schema, []RecordReader{&sliceRecordReader{recs: []Record{first, second}}}, writer, []int64{pkField}, SortOptions{})
 			require.NoError(t, err)
 			require.Equal(t, 2, rows)
 			require.Equal(t, 1, writes)
@@ -686,9 +672,7 @@ func TestMergeSortReturnsRecordBuilderAppendError(t *testing.T) {
 		{FieldID: 101, Name: "text", DataType: schemapb.DataType_Text},
 	}}
 
-	_, err := MergeSort(1024, schema, []RecordReader{reader}, writer, func(r Record, ri, i int) bool {
-		return true
-	}, []int64{100})
+	_, err := MergeSort(1024, schema, []RecordReader{reader}, writer, []int64{100}, SortOptions{})
 	assert.ErrorContains(t, err, "failed to append value")
 }
 
@@ -718,9 +702,7 @@ func BenchmarkSort(b *testing.B) {
 
 	b.Run("sort", func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
-			Sort(batchSize, generateTestSchema(), rr, rw, func(r Record, ri, i int) bool {
-				return true
-			}, []int64{common.RowIDField}, nil)
+			Sort(batchSize, generateTestSchema(), rr, rw, []int64{common.RowIDField}, SortOptions{})
 		}
 	})
 }
@@ -750,8 +732,7 @@ func BenchmarkMergeSort(b *testing.B) {
 			reader10 := newIterativeCompositeBinlogRecordReader(schema, nil, MakeBlobsReader(blobs10))
 			reader20 := newIterativeCompositeBinlogRecordReader(schema, nil, MakeBlobsReader(blobs20))
 
-			_, err := MergeSort(batchSize, schema, []RecordReader{reader20, reader10}, rw,
-				func(r Record, ri, i int) bool { return true }, []int64{common.RowIDField})
+			_, err := MergeSort(batchSize, schema, []RecordReader{reader20, reader10}, rw, []int64{common.RowIDField}, SortOptions{})
 			assert.NoError(b, err)
 		}
 	})
@@ -805,8 +786,7 @@ func BenchmarkMergeSortVarcharKey(b *testing.B) {
 			r0 := &sliceRecordReader{recs: recs0}
 			r1 := &sliceRecordReader{recs: recs1}
 
-			_, err := MergeSort(batchSize, schema, []RecordReader{r0, r1}, rw,
-				func(r Record, ri, i int) bool { return true }, []int64{strField})
+			_, err := MergeSort(batchSize, schema, []RecordReader{r0, r1}, rw, []int64{strField}, SortOptions{})
 			assert.NoError(b, err)
 		}
 	})
@@ -840,9 +820,7 @@ func TestSortByMoreThanOneField(t *testing.T) {
 			return nil
 		},
 	}
-	gotNumRows, _, err := Sort(batchSize, generateTestSchema(), rr, rw, func(r Record, ri, i int) bool {
-		return true
-	}, sortByFieldIDs, nil)
+	gotNumRows, _, err := Sort(batchSize, generateTestSchema(), rr, rw, sortByFieldIDs, SortOptions{})
 	assert.NoError(t, err)
 	assert.Equal(t, batchSize*2, gotNumRows)
 	assert.NoError(t, rw.Close())
@@ -874,9 +852,7 @@ func TestMergeSortVarcharKey(t *testing.T) {
 		closefn: func() error { return nil },
 	}
 
-	n, err := MergeSort(16, schema, []RecordReader{r0, r1}, rw, func(r Record, ri, i int) bool {
-		return true
-	}, []int64{strField})
+	n, err := MergeSort(16, schema, []RecordReader{r0, r1}, rw, []int64{strField}, SortOptions{})
 	assert.NoError(t, err)
 	assert.Equal(t, 9, n)
 	assert.NoError(t, rw.Close())
@@ -917,9 +893,7 @@ func TestMergeSortByMoreThanOneField(t *testing.T) {
 		closefn: func() error { return nil },
 	}
 
-	n, err := MergeSort(16, schema, []RecordReader{r0, r1}, rw, func(r Record, ri, i int) bool {
-		return true
-	}, []int64{common.RowIDField, common.TimeStampField})
+	n, err := MergeSort(16, schema, []RecordReader{r0, r1}, rw, []int64{common.RowIDField, common.TimeStampField}, SortOptions{})
 	assert.NoError(t, err)
 	assert.Equal(t, 6, n)
 	assert.NoError(t, rw.Close())
@@ -948,11 +922,13 @@ func TestMergeSortPredicateCalledOncePerRow(t *testing.T) {
 		closefn: func() error { return nil },
 	}
 
-	_, err := MergeSort(16, schema, []RecordReader{r0, r1}, rw, func(r Record, ri, i int) bool {
-		pk := r.Column(common.RowIDField).(*array.Int64).Value(i)
-		counts[pk]++
-		return pk%3 != 0 // also exercise skipping filtered rows
-	}, []int64{common.RowIDField})
+	_, err := MergeSort(16, schema, []RecordReader{r0, r1}, rw, []int64{common.RowIDField}, SortOptions{
+		Predicate: func(r Record, ri, i int) bool {
+			pk := r.Column(common.RowIDField).(*array.Int64).Value(i)
+			counts[pk]++
+			return pk%3 != 0 // also exercise skipping filtered rows
+		},
+	})
 	assert.NoError(t, err)
 	assert.NoError(t, rw.Close())
 
@@ -1011,9 +987,7 @@ func TestMergeSortUnsortedInputReturnsError(t *testing.T) {
 		closefn: func() error { return nil },
 	}
 
-	_, err := MergeSort(1024, schema, []RecordReader{r0}, rw, func(r Record, ri, i int) bool {
-		return true
-	}, []int64{common.RowIDField})
+	_, err := MergeSort(1024, schema, []RecordReader{r0}, rw, []int64{common.RowIDField}, SortOptions{})
 	assert.ErrorContains(t, err, "not sorted by the merge key")
 	assert.ErrorIs(t, err, merr.ErrDataIntegrity)
 	assert.ErrorContains(t, err, "reader 0 record 0 row 2 out of order")
@@ -1039,9 +1013,7 @@ func TestMergeSortUnsortedInputReportsLaterRecord(t *testing.T) {
 		closefn: func() error { return nil },
 	}
 
-	_, err := MergeSort(1024, schema, []RecordReader{r0}, rw, func(r Record, ri, i int) bool {
-		return true
-	}, []int64{common.RowIDField})
+	_, err := MergeSort(1024, schema, []RecordReader{r0}, rw, []int64{common.RowIDField}, SortOptions{})
 	assert.ErrorContains(t, err, "not sorted by the merge key")
 	assert.ErrorIs(t, err, merr.ErrDataIntegrity)
 	assert.ErrorContains(t, err, "reader 0 record 1 row 0 out of order")
@@ -1071,9 +1043,7 @@ func TestMergeSortUnsortedInputReportsOffendingReader(t *testing.T) {
 		closefn: func() error { return nil },
 	}
 
-	_, err := MergeSort(1024, schema, []RecordReader{r0, r1}, rw, func(r Record, ri, i int) bool {
-		return true
-	}, []int64{common.RowIDField})
+	_, err := MergeSort(1024, schema, []RecordReader{r0, r1}, rw, []int64{common.RowIDField}, SortOptions{})
 	assert.ErrorContains(t, err, "not sorted by the merge key")
 	assert.ErrorIs(t, err, merr.ErrDataIntegrity)
 	assert.ErrorContains(t, err, "reader 1 record 1 row 1 out of order")
@@ -1110,7 +1080,7 @@ func TestSortTimingsSplitsFetchFromFilter(t *testing.T) {
 
 	_, timings, err := Sort(64*1024*1024, generateTestSchema(),
 		[]RecordReader{&slowRecordReader{inner: inner, delay: delay}}, rw,
-		func(r Record, ri, i int) bool { return true }, []int64{common.RowIDField}, nil)
+		[]int64{common.RowIDField}, SortOptions{})
 	assert.NoError(t, err)
 	assert.NotNil(t, timings)
 
@@ -1140,7 +1110,7 @@ func TestImportMergeFromSeparateFragments(t *testing.T) {
 	rows, err := MergeSort(1<<20, schema, []RecordReader{
 		&borrowingRecordReader{recs: []Record{a}},
 		&borrowingRecordReader{recs: []Record{b}},
-	}, w, nil, []int64{101})
+	}, w, []int64{101}, SortOptions{})
 	require.NoError(t, err)
 	require.EqualValues(t, 4, rows)
 	require.Equal(t, []int64{1, 2, 3, 4}, keys)
@@ -1199,11 +1169,162 @@ func TestSortColumnsTextStringAndEmptyChunks(t *testing.T) {
 		require.EqualValues(t, 3, table.NumRows())
 		require.Equal(t, arrow.STRING, table.Column(fields[102]).DataType().ID())
 	}
-	n, _, err := Sort(1<<20, schema, []RecordReader{&borrowingRecordReader{recs: []Record{empty, data}}}, rw, nil, []int64{101}, ready)
+	n, _, err := Sort(1<<20, schema, []RecordReader{&borrowingRecordReader{recs: []Record{empty, data}}}, rw, []int64{101}, SortOptions{OnReady: ready})
 	require.NoError(t, err)
 	require.Equal(t, 1, observed)
 	require.EqualValues(t, 3, n)
 	require.Equal(t, []int64{10, 20, 30}, gotPK)
 	require.Equal(t, []string{"<NULL>", "twenty", "thirty"}, gotTxt)
 	require.Equal(t, []string{"a", "<NULL>", "c"}, gotStr)
+}
+
+func TestSortAndMergeSort_DedupAndDuplicateRejection(t *testing.T) {
+	intSchema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 101, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+	}}
+	strSchema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 101, Name: "pk", DataType: schemapb.DataType_VarChar, IsPrimaryKey: true},
+	}}
+
+	t.Run("Sort_DedupInt64", func(t *testing.T) {
+		r1 := mergeSortTestRec(t, map[FieldID][]int64{101: {30, 10, 20, 10}}, nil)
+		r2 := mergeSortTestRec(t, map[FieldID][]int64{101: {20, 5, 30}}, nil)
+		var got []int64
+		rw := &MockRecordWriter{writefn: func(r Record) error {
+			got = append(got, r.Column(101).(*array.Int64).Int64Values()...)
+			return nil
+		}}
+		n, _, err := Sort(1<<20, intSchema, []RecordReader{
+			&sliceRecordReader{recs: []Record{r1, r2}},
+		}, rw, []int64{101}, SortOptions{DuplicateKeyPolicy: DuplicateKeyDedup})
+		require.NoError(t, err)
+		require.Equal(t, 4, n)
+		require.Equal(t, []int64{5, 10, 20, 30}, got)
+	})
+
+	t.Run("Sort_DedupVarChar", func(t *testing.T) {
+		r1 := mergeSortTestRec(t, nil, map[FieldID][]string{101: {"b", "a", "b", "c"}})
+		var got []string
+		rw := &MockRecordWriter{writefn: func(r Record) error {
+			col := r.Column(101).(*array.String)
+			for i := 0; i < r.Len(); i++ {
+				got = append(got, strings.Clone(col.Value(i)))
+			}
+			return nil
+		}}
+		n, _, err := Sort(1<<20, strSchema, []RecordReader{
+			&sliceRecordReader{recs: []Record{r1}},
+		}, rw, []int64{101}, SortOptions{DuplicateKeyPolicy: DuplicateKeyDedup})
+		require.NoError(t, err)
+		require.Equal(t, 3, n)
+		require.Equal(t, []string{"a", "b", "c"}, got)
+	})
+
+	t.Run("Sort_RejectDuplicateKey", func(t *testing.T) {
+		dup := mergeSortTestRec(t, map[FieldID][]int64{101: {10, 20, 10}}, nil)
+		rw := &MockRecordWriter{writefn: func(Record) error { return nil }}
+		_, _, err := Sort(1<<20, intSchema, []RecordReader{
+			&sliceRecordReader{recs: []Record{dup}},
+		}, rw, []int64{101}, SortOptions{DuplicateKeyPolicy: DuplicateKeyReject})
+		require.True(t, IsDuplicateSortKey(err))
+		require.ErrorContains(t, err, "duplicate sort key found: 10")
+	})
+
+	t.Run("MergeSort_DedupAcrossStreams", func(t *testing.T) {
+		s1 := mergeSortTestRec(t, map[FieldID][]int64{101: {1, 5, 9}}, nil)
+		s2 := mergeSortTestRec(t, map[FieldID][]int64{101: {1, 2, 5, 10}}, nil)
+		var got []int64
+		rw := &MockRecordWriter{writefn: func(r Record) error {
+			got = append(got, r.Column(101).(*array.Int64).Int64Values()...)
+			return nil
+		}}
+		n, err := MergeSort(1<<20, intSchema, []RecordReader{
+			&sliceRecordReader{recs: []Record{s1}},
+			&sliceRecordReader{recs: []Record{s2}},
+		}, rw, []int64{101}, SortOptions{DuplicateKeyPolicy: DuplicateKeyDedup})
+		require.NoError(t, err)
+		require.Equal(t, 5, n)
+		require.Equal(t, []int64{1, 2, 5, 9, 10}, got)
+	})
+
+	t.Run("MergeSort_RejectDuplicateAcrossStreams", func(t *testing.T) {
+		s1 := mergeSortTestRec(t, map[FieldID][]int64{101: {1, 5, 9}}, nil)
+		s2 := mergeSortTestRec(t, map[FieldID][]int64{101: {2, 5, 10}}, nil)
+		rw := &MockRecordWriter{writefn: func(Record) error { return nil }}
+		_, err := MergeSort(1<<20, intSchema, []RecordReader{
+			&sliceRecordReader{recs: []Record{s1}},
+			&sliceRecordReader{recs: []Record{s2}},
+		}, rw, []int64{101}, SortOptions{DuplicateKeyPolicy: DuplicateKeyReject})
+		require.True(t, IsDuplicateSortKey(err))
+		require.ErrorContains(t, err, "duplicate sort key found: 5")
+	})
+
+	t.Run("MergeSort_RejectDuplicateVarChar", func(t *testing.T) {
+		s1 := mergeSortTestRec(t, nil, map[FieldID][]string{101: {"a", "m"}})
+		s2 := mergeSortTestRec(t, nil, map[FieldID][]string{101: {"m", "z"}})
+		rw := &MockRecordWriter{writefn: func(Record) error { return nil }}
+		_, err := MergeSort(1<<20, strSchema, []RecordReader{
+			&sliceRecordReader{recs: []Record{s1}},
+			&sliceRecordReader{recs: []Record{s2}},
+		}, rw, []int64{101}, SortOptions{DuplicateKeyPolicy: DuplicateKeyReject})
+		require.True(t, IsDuplicateSortKey(err))
+		require.ErrorContains(t, err, "duplicate sort key found: m")
+	})
+
+	t.Run("SortAndMergeSort_DedupMaxTSMaxRowID", func(t *testing.T) {
+		schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+			{FieldID: common.RowIDField, Name: "rowid", DataType: schemapb.DataType_Int64},
+			{FieldID: common.TimeStampField, Name: "ts", DataType: schemapb.DataType_Int64},
+			{FieldID: 101, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		}}
+		tie := []int64{common.TimeStampField, common.RowIDField}
+		// Same PK=10: (ts=20, rowID=1) beats (ts=10, rowID=99);
+		// Same PK=20 with equal ts=30: rowID=50 beats rowID=5.
+		raw := mergeSortTestRec(t, map[FieldID][]int64{
+			common.RowIDField:     {99, 1, 5, 50, 7},
+			common.TimeStampField: {10, 20, 30, 30, 40},
+			101:                   {10, 10, 20, 20, 30},
+		}, nil)
+		type row struct{ pk, ts, rowID int64 }
+		var got []row
+		rw := &MockRecordWriter{writefn: func(r Record) error {
+			pks := r.Column(101).(*array.Int64).Int64Values()
+			tss := r.Column(common.TimeStampField).(*array.Int64).Int64Values()
+			rids := r.Column(common.RowIDField).(*array.Int64).Int64Values()
+			for i := range pks {
+				got = append(got, row{pks[i], tss[i], rids[i]})
+			}
+			return nil
+		}}
+		n, _, err := Sort(1<<20, schema, []RecordReader{&sliceRecordReader{recs: []Record{raw}}}, rw, []int64{101}, SortOptions{
+			DuplicateKeyPolicy:      DuplicateKeyDedup,
+			DedupTieBreakerFieldIDs: tie,
+		})
+		require.NoError(t, err)
+		require.Equal(t, 3, n)
+		require.Equal(t, []row{{10, 20, 1}, {20, 30, 50}, {30, 40, 7}}, got)
+
+		// MergeSort across two already-deduped streams picks global max (TS, RowID).
+		s1 := mergeSortTestRec(t, map[FieldID][]int64{
+			common.RowIDField:     {10, 50},
+			common.TimeStampField: {100, 200},
+			101:                   {1, 2},
+		}, nil)
+		s2 := mergeSortTestRec(t, map[FieldID][]int64{
+			common.RowIDField:     {99, 40, 3},
+			common.TimeStampField: {100, 250, 50},
+			101:                   {1, 2, 3},
+		}, nil)
+		got = nil
+		n, err = MergeSort(1<<20, schema, []RecordReader{
+			&sliceRecordReader{recs: []Record{s1}},
+			&sliceRecordReader{recs: []Record{s2}},
+		}, rw, []int64{101}, SortOptions{
+			DuplicateKeyPolicy:      DuplicateKeyDedup,
+			DedupTieBreakerFieldIDs: tie,
+		})
+		require.NoError(t, err)
+		require.Equal(t, 3, n)
+		require.Equal(t, []row{{1, 100, 99}, {2, 250, 40}, {3, 50, 3}}, got)
+	})
 }

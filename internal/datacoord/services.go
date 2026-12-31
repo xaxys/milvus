@@ -1876,6 +1876,7 @@ func (s *Server) ImportV2(ctx context.Context, in *internalpb.ImportRequestInter
 		in.GetChannelNames(),
 		interceptor.IdempotencyKeyFromContext(ctx),
 		version,
+		in.GetWriteMode(),
 	)
 	if err != nil {
 		mlog.Warn(context.TODO(), "failed to broadcast import message", mlog.Err(err))
@@ -2071,6 +2072,7 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 	if jobID == 0 {
 		jobID = idStart
 	}
+	writeMode := result.Message.Header().GetWriteMode()
 	createTime := time.Now()
 	job := bulkimport.NewJob(&datapb.ImportJob{
 		JobID:               jobID,
@@ -2090,6 +2092,7 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 		AutoCommit:          importutilv2.IsAutoCommit(options),
 		CommitByCoordinator: result.Message.Header().GetCommitByCoordinator(),
 		Version:             jobVersion,
+		WriteMode:           writeMode,
 	})
 	if l0ImportDisabled {
 		mlog.Warn(ctx, "l0 import is disabled, creating the job in Failed state",
@@ -2104,6 +2107,13 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 		// context as a terminal job instead of retrying or omitting deletes.
 		bulkimport.UpdateJobState(internalpb.ImportJobState_Failed)(job)
 		bulkimport.UpdateJobReason(sourceErr.Error())(job)
+	}
+	if wmErr := ddl.ValidateWriteModeAdmission(writeMode, jobVersion, options, body.GetSchema(), body.GetPartitionIDs()); wmErr != nil {
+		mlog.Warn(ctx, "write mode admission rejected on import ack, creating job in Failed state",
+			mlog.FieldJobID(jobID), mlog.FieldCollectionID(body.GetCollectionID()),
+			mlog.String("writeMode", writeMode.String()), mlog.Err(wmErr))
+		bulkimport.UpdateJobState(internalpb.ImportJobState_Failed)(job)
+		bulkimport.UpdateJobReason(wmErr.Error())(job)
 	}
 	err = s.importMeta.AddJob(ctx, job)
 	if err != nil {
@@ -2163,6 +2173,7 @@ func (s *Server) GetImportProgress(ctx context.Context, in *internalpb.GetImport
 	resp.Progress = progress
 	resp.CollectionName = job.GetCollectionName()
 	resp.CollectionId = job.GetCollectionID()
+	resp.WriteMode = job.GetWriteMode()
 	resp.CreateTime = job.GetCreateTime()
 	resp.CompleteTime = job.GetCompleteTime()
 	resp.ImportedRows = importedRows
@@ -3107,95 +3118,8 @@ func (s *Server) ListRefreshExternalCollectionJobs(ctx context.Context, req *dat
 }
 
 // broadcastCommitImportMessage broadcasts a CommitImport WAL message for the given import job.
-// Business vchannels supply their own commit timestamps; CChannel supplies the
-// common ordering point for replicated broadcast callbacks. The callback makes
-// the imported segments visible and completes the job.
 func (s *Server) broadcastCommitImportMessage(ctx context.Context, job bulkimport.ImportJob) error {
-	vchannels := job.GetVchannels()
-	if len(vchannels) == 0 {
-		return merr.WrapErrImportSysFailedMsg("job %d has no vchannels", job.GetJobID())
-	}
-	isNotCreated := broadcaster.IsBroadcastTaskNotCreated
-	broadcaster, err := s.ddl.StartBroadcastWithCollectionID(ctx, job.GetCollectionID())
-	if err != nil {
-		return err
-	}
-	defer broadcaster.Close()
-	// DropCollection holds the collection-name lock until its ack callback
-	// marks the collection Dropping, so a drop that finished before this lock
-	// was taken is visible here. Once the collection is gone, only a commit
-	// that may already be durable goes on: a job with the commit fence, or one
-	// already Committing or Completed. Any other job is rejected, and the
-	// import checker fails it.
-	if !s.meta.GetCollection(job.GetCollectionID()).IsCreated() {
-		current := s.importMeta.GetJob(ctx, job.GetJobID())
-		mayBeDurable := current != nil &&
-			(current.GetCommitBroadcastStarted() || bulkimport.UnfailableJobStates.Contain(current.GetState()))
-		if !mayBeDurable {
-			return merr.WrapErrCollectionNotFound(job.GetCollectionID(), "collection dropped before import commit")
-		}
-	}
-	if err := s.prepareImportPublication(ctx, job); err != nil {
-		return err
-	}
-	markedByAttempt := false
-	if Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool() ||
-		(s.meta != nil && len(s.meta.ProducerChangeGroups(model.SegmentChangeSourceImportJob, job.GetJobID(), "")) > 0) {
-		// Preparation may have registered groups long before they became READY.
-		// Persist the point of no return immediately before starting the WAL
-		// broadcast. Timeout and other failure updates share importMeta's lock
-		// with this action and cannot reclaim a possibly durable commit.
-		if err := s.importMeta.UpdateJob(ctx, job.GetJobID(), func(current bulkimport.ImportJob) {
-			markedByAttempt = current.GetState() == internalpb.ImportJobState_Uncommitted && !current.GetCommitBroadcastStarted()
-			bulkimport.UpdateJobCommitBroadcastStarted(current)
-		}); err != nil {
-			return err
-		}
-		current := s.importMeta.GetJob(ctx, job.GetJobID())
-		if current == nil {
-			return merr.WrapErrServiceUnavailableMsg("import job %d disappeared before commit broadcast", job.GetJobID())
-		}
-		if current.GetState() == internalpb.ImportJobState_Committing || current.GetState() == internalpb.ImportJobState_Completed {
-			return nil
-		}
-		if current.GetState() != internalpb.ImportJobState_Uncommitted || !current.GetCommitBroadcastStarted() {
-			return merr.WrapErrServiceUnavailableMsg("import job %d became %s before commit broadcast", job.GetJobID(), current.GetState())
-		}
-	}
-
-	var opts []message.OptBuildBroadcast
-	if job.GetCommitByCoordinator() {
-		// Consumer ACK follows query MVCC publication, so the callback cannot
-		// expose imported segments before their commit timestamp is queryable.
-		opts = append(opts, message.OptBuildBroadcastAckSyncUp())
-	}
-
-	msg := message.NewCommitImportMessageBuilderV2().
-		WithHeader(&message.CommitImportMessageHeader{
-			CollectionId:        job.GetCollectionID(),
-			JobId:               job.GetJobID(),
-			CommitByCoordinator: job.GetCommitByCoordinator(),
-		}).
-		WithBody(&messagespb.CommitImportMessageBody{}).
-		WithBroadcast(vchannels, opts...).
-		MustBuildBroadcast()
-
-	_, err = broadcaster.Broadcast(ctx, msg)
-	if err != nil && markedByAttempt && isNotCreated(err) {
-		// Only the broadcaster's explicit pre-registration result proves that
-		// this attempt cannot have reached the WAL. A prior attempt or an
-		// ambiguous error must keep the fence for recovery.
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		if clearErr := s.importMeta.UpdateJob(cleanupCtx, job.GetJobID(), func(current bulkimport.ImportJob) {
-			if current.GetState() == internalpb.ImportJobState_Uncommitted {
-				current.(*bulkimport.Job).CommitBroadcastStarted = false
-			}
-		}); clearErr != nil {
-			mlog.Warn(ctx, "failed to clear import broadcast marker after rejected task", mlog.FieldJobID(job.GetJobID()), mlog.Err(clearErr))
-		}
-	}
-	return err
+	return s.ddl.BroadcastCommitImport(ctx, job, s.prepareImportPublication)
 }
 
 // broadcastRollbackImportMessage broadcasts a RollbackImport WAL message for the given import job.

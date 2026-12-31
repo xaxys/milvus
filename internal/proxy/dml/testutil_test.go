@@ -192,6 +192,10 @@ func (n *mockTaskNode) CheckClusterPrivilege(_ context.Context, _ interface{}, _
 	return nil
 }
 
+func (n *mockTaskNode) CheckCollectionPrivilege(_ context.Context, _ interface{}, _, _, _, _ string) error {
+	return nil
+}
+
 // mockUpsertNode is a test double for the proxy composition root that the
 // UpsertTask holds as its node. It exposes a writable tsoAllocator and a
 // query method that tests can mockey-patch, mirroring the old *Proxy assertions.

@@ -106,11 +106,23 @@ func TestImportCheckerV3PrepareDropsFailedTaskSegments(t *testing.T) {
 	task := NewImportTaskV3(&datapb.ImportTaskV3{
 		JobId: 1, TaskId: 10, State: datapb.ImportTaskStateV2_Completed, NodeId: meta.NullNodeID, SegmentId: 100,
 	}, importMeta, mt, nil)
+	l0Seg, err := addImportSegment(ctx, mt, 101, 1, 11, 2, -1, "v0", datapb.SegmentLevel_L0, storage.StorageV3, 4)
+	require.NoError(t, err)
+	require.Equal(t, commonpb.SegmentState_Importing, l0Seg.GetState())
+	oldL0Seg, err := addImportSegment(ctx, mt, 102, 1, 11, 2, -1, "v0", datapb.SegmentLevel_L0, storage.StorageV3, 4)
+	require.NoError(t, err)
+	require.Equal(t, commonpb.SegmentState_Importing, oldL0Seg.GetState())
+	reduceTask := NewReduceTask(&datapb.ReduceTask{
+		JobId: 1, TaskId: 11, State: datapb.ImportTaskStateV2_Failed, NodeId: meta.NullNodeID,
+		SegmentId: 101, OldSegmentIds: []int64{102},
+	}, importMeta, mt, nil)
 
-	importMeta.EXPECT().GetTaskByJob(mock.Anything, mock.Anything).Return([]ImportTask{task}).Once()
+	importMeta.EXPECT().GetTaskByJob(mock.Anything, mock.Anything).Return([]ImportTask{task, reduceTask}).Once()
 
 	require.True(t, prepareImportV3JobGC(newImportV3JobContext(checker, job)))
 	require.Equal(t, commonpb.SegmentState_Dropped, mt.GetSegment(ctx, 100).GetState())
+	require.Equal(t, commonpb.SegmentState_Dropped, mt.GetSegment(ctx, 101).GetState())
+	require.Equal(t, commonpb.SegmentState_Dropped, mt.GetSegment(ctx, 102).GetState())
 }
 
 // TestImportCheckerV3CheckGCReleasesObjectsBeforeCleanup pins the split between

@@ -491,3 +491,7 @@ func (n *mockAliasNode) TsoAllocator() taskmodel.TsoAllocator { return nil }
 func (n *mockAliasNode) CheckClusterPrivilege(_ context.Context, _ interface{}, _, _ string) error {
 	return nil
 }
+
+func (n *mockAliasNode) CheckCollectionPrivilege(_ context.Context, _ interface{}, _, _, _, _ string) error {
+	return nil
+}

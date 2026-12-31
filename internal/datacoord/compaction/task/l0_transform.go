@@ -31,9 +31,15 @@ import (
 // so neither that position nor the maximum selected Delete is a certificate.
 func (t *L0CompactionTask) transformCursorUpdates(ctx context.Context, outputs []*datapb.CompactionSegment) ([]meta.UpdateOperator, error) {
 	m, ok := t.meta.(*meta.Meta)
-	if !ok || m.StreamingNodeCatalog == nil || t.GetTaskProto().GetType() == datapb.CompactionType_RestoreLevel0DeleteCompaction || len(outputs) == 0 {
+	typ := t.GetTaskProto().GetType()
+	if !ok || m.StreamingNodeCatalog == nil ||
+		typ == datapb.CompactionType_RestoreLevel0DeleteCompaction ||
+		typ == datapb.CompactionType_ImportLevel0DeleteCompaction ||
+		len(outputs) == 0 {
 		// Legacy owners have no materialization certificate. Restore applies
 		// source-table Deletes and must retain the target WAL's restore cursor.
+		// Import L0 tasks apply offline file Deletes/Upserts without consuming
+		// WAL TransformLog and must never certify or advance target cursors.
 		return nil, nil
 	}
 	task := t.GetTaskProto()
@@ -70,10 +76,12 @@ func (t *L0CompactionTask) transformCursorUpdates(ctx context.Context, outputs [
 		if _, selected := inputs[input.GetID()]; selected {
 			continue
 		}
-		start := meta.SegmentEffectiveTs(input.SegmentInfo)
 		if input.GetIsImporting() {
-			start = 0 // Its eventual commit timestamp has not been established.
+			// Offline restore/import L0 segments are materialized outside the
+			// online WAL TransformLog stream and must not freeze WAL cursors.
+			continue
 		}
+		start := meta.SegmentEffectiveTs(input.SegmentInfo)
 		limit := start
 		if limit > 0 {
 			limit-- // A Delete at start still needs replay.

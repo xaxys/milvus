@@ -63,6 +63,10 @@ func (n *explainTestNode) CheckClusterPrivilege(_ context.Context, _ interface{}
 	return nil
 }
 
+func (n *explainTestNode) CheckCollectionPrivilege(_ context.Context, _ interface{}, _, _, _, _ string) error {
+	return nil
+}
+
 var _ taskmodel.TaskNode = (*explainTestNode)(nil)
 
 func TestExplainSearch(t *testing.T) {

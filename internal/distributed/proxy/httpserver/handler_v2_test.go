@@ -7580,6 +7580,62 @@ func TestCreateImportJobAutoCommitOptionValidation(t *testing.T) {
 	}
 }
 
+func TestCreateImportJobWriteMode(t *testing.T) {
+	paramtable.Init()
+
+	t.Run("forwards valid writeMode enum values", func(t *testing.T) {
+		for _, tc := range []struct {
+			body string
+			want internalpb.WriteMode
+		}{
+			{`{"collectionName": "book", "files": [["a.parquet"]]}`, internalpb.WriteMode_WRITE_MODE_APPEND},
+			{`{"collectionName": "book", "files": [["a.parquet"]], "writeMode": ""}`, internalpb.WriteMode_WRITE_MODE_APPEND},
+			{`{"collectionName": "book", "files": [["a.parquet"]], "writeMode": "append"}`, internalpb.WriteMode_WRITE_MODE_APPEND},
+			{`{"collectionName": "book", "files": [["a.parquet"]], "writeMode": "delete"}`, internalpb.WriteMode_WRITE_MODE_DELETE},
+			{`{"collectionName": "book", "files": [["a.parquet"]], "writeMode": "UPSERT"}`, internalpb.WriteMode_WRITE_MODE_UPSERT},
+			{`{"collectionName": "book", "files": [["a.parquet"]], "writeMode": "WRITE_MODE_DELETE"}`, internalpb.WriteMode_WRITE_MODE_DELETE},
+		} {
+			mp := mocks.NewMockProxy(t)
+			want := tc.want
+			mp.EXPECT().ImportV2(mock.Anything, mock.MatchedBy(func(req *internalpb.ImportRequest) bool {
+				return req.GetWriteMode() == want
+			})).Return(&internalpb.ImportResponse{Status: commonSuccessStatus, JobID: "1"}, nil).Once()
+			testEngine := initHTTPServerV2(mp, false)
+
+			req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, CreateAction), bytes.NewReader([]byte(tc.body)))
+			w := httptest.NewRecorder()
+			testEngine.ServeHTTP(w, req)
+			assert.Equal(t, http.StatusOK, w.Code)
+
+			returnBody := &ReturnErrMsg{}
+			err := json.Unmarshal(w.Body.Bytes(), returnBody)
+			assert.Nil(t, err)
+			assert.Equal(t, merr.Code(nil), returnBody.Code)
+		}
+	})
+
+	for _, testcase := range []requestBodyTestCase{
+		{
+			path:        versionalV2(ImportJobCategory, CreateAction),
+			requestBody: []byte(`{"collectionName": "book", "files": [["a.parquet"]], "writeMode": "   "}`),
+			errCode:     merr.Code(merr.ErrIncorrectParameterFormat),
+			errMsg:      "expected APPEND, DELETE, or UPSERT",
+		},
+		{
+			path:        versionalV2(ImportJobCategory, CreateAction),
+			requestBody: []byte(`{"collectionName": "book", "files": [["a.parquet"]], "writeMode": "overwrite"}`),
+			errCode:     merr.Code(merr.ErrIncorrectParameterFormat),
+			errMsg:      "unsupported writeMode \"overwrite\", expected APPEND, DELETE, or UPSERT",
+		},
+	} {
+		t.Run(string(testcase.requestBody), func(t *testing.T) {
+			mp := mocks.NewMockProxy(t)
+			testEngine := initHTTPServerV2(mp, false)
+			sendReqAndVerify(t, testEngine, testcase.path, http.MethodPost, testcase)
+		})
+	}
+}
+
 func TestAbortImportJob(t *testing.T) {
 	paramtable.Init()
 

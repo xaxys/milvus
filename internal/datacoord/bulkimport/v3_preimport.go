@@ -38,16 +38,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 )
 
-// importV3NeedsIDRanges reports whether the V3 job needs per-file ID ranges: it has a
-// resolvable primary key and is neither a backup import (which keeps embedded
-// PK/RowID/ts) nor an L0 import. Unlike the V2 path this is deliberately not
-// gated by dataCoord.import.enableIDRangeMsg: enableImportV3 already guarantees
-// the whole cluster understands the UpdateImport message, and V3 has no
-// local-allocator fallback that keeps PK/RowID identical across clusters.
-func importV3NeedsIDRanges(job ImportJob) bool {
-	return importid.NeedsFileIDRanges(job.GetSchema(), job.GetOptions())
-}
-
 // createPreImportV3Tasks groups the not-yet-covered files and creates one
 // count-only PreImportV3 task per group, then advances the job to PreImporting.
 // It is recovery-safe: files already covered by an existing PreImportV3 task
@@ -175,7 +165,8 @@ func finishPreImportV3(jc *importV3JobContext) error {
 	if !ok {
 		return nil
 	}
-	if importV3NeedsIDRanges(jc.job) {
+	needsIDRanges := importid.NeedsFileIDRanges(jc.job.GetSchema(), jc.job.GetOptions(), jc.job.GetWriteMode())
+	if needsIDRanges {
 		for i, f := range jc.job.GetFiles() {
 			r := f.GetIdRange()
 			if r == nil {
@@ -193,15 +184,14 @@ func finishPreImportV3(jc *importV3JobContext) error {
 
 	// Zero-rows exit: nothing to read, no Reshard task and no cursor is needed.
 	// It runs after the divergence gate, so a locally empty side still has to
-	// match the peer's ranges before it may commit as empty. It is gated on
-	// importV3NeedsIDRanges because only an ordinary (ranged) import's zero count
-	// means empty input: a backup job legitimately reports zero rows and is sized
-	// on the DataNode, so it must fall through to Reshard.
+	// match the peer's ranges before it may commit as empty. A backup job
+	// legitimately reports zero rows and is sized on the DataNode, so it must
+	// fall through to Reshard.
 	var totalRows int64
 	for _, rows := range fileRows {
 		totalRows += rows
 	}
-	if totalRows == 0 && importV3NeedsIDRanges(jc.job) {
+	if totalRows == 0 && (needsIDRanges || jc.job.GetWriteMode() == internalpb.WriteMode_WRITE_MODE_DELETE) {
 		_ = jc.finishEmptyJob()
 		return nil
 	}

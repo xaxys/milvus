@@ -263,6 +263,10 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 		m.handleFlushMessage(ctx, retained)
 	case message.MessageTypeManualFlush, message.MessageTypeFlushAll, message.MessageTypeAlterWAL, message.MessageTypeCreateSnapshot:
 		m.flushAllSegmentsCreatedBefore(ctx, retained)
+	case message.MessageTypeCommitImport:
+		if message.MustAsImmutableCommitImportMessageV2(msg).Header().GetFlush() {
+			m.flushAllSegmentsCreatedBefore(ctx, retained)
+		}
 	}
 	if err := m.l0Materializer.ObserveMessage(ctx, retained); err != nil {
 		return true, merr.Wrap(err, "admit L0 materialization")

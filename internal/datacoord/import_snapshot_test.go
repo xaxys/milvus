@@ -85,7 +85,7 @@ func TestBroadcastSnapshotImportLargeMetadataReference(t *testing.T) {
 			before := start.Times()
 			_, _, err = newDDLCallbacks(server).BroadcastImport(ctx, 100, []int64{10}, files,
 				bulkimport.SnapshotImportTestOptions(), 1000, []string{"target_v1"}, "",
-				internalpb.ImportVersion_ImportVersionV2)
+				internalpb.ImportVersion_ImportVersionV2, internalpb.WriteMode_WRITE_MODE_APPEND)
 			require.ErrorIs(t, err, merr.ErrIoFailed)
 			require.Equal(t, before+1, start.Times(), "metadata size must not reject a small WAL reference")
 		})

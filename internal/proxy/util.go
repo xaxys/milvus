@@ -1541,6 +1541,9 @@ func GetRequestInfo(ctx context.Context, metaCache Cache, req proto.Message) (in
 			GetOptions() []*commonpb.KeyValuePair
 		})
 		dbID, collToPartIDs, err := getCollectionAndPartitionID(ctx, metaCache, importReq)
+		if wmReq, ok := r.(interface{ GetWriteMode() internalpb.WriteMode }); ok && wmReq.GetWriteMode() == internalpb.WriteMode_WRITE_MODE_DELETE {
+			return dbID, collToPartIDs, internalpb.RateType_DMLDelete, proto.Size(r), err
+		}
 		tokens := 0
 		if !importutilv2.SkipDiskQuotaCheck(importReq.GetOptions()) {
 			// Charge the protobuf request as received by each entry point.

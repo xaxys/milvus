@@ -588,6 +588,10 @@ func (m *mockQueryRunner) CheckClusterPrivilege(context.Context, interface{}, st
 	return nil
 }
 
+func (m *mockQueryRunner) CheckCollectionPrivilege(context.Context, interface{}, string, string, string, string) error {
+	return nil
+}
+
 func (m *mockQueryRunner) ExecuteQuery(context.Context, taskmodel.Task, trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
 	return m.results, segcore.StorageCost{}, m.err
 }

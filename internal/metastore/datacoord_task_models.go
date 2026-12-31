@@ -47,6 +47,8 @@ var (
 		func(v *datapb.ImportTaskV3) []string { return []string{id(v.GetTaskId())} })
 	PreImportTaskV3Type = registerProtoType("datacoord-meta/preimport-v3-task", 1,
 		func(v *datapb.PreImportTaskV3) []string { return []string{id(v.GetTaskId())} })
+	ReduceTaskType = registerProtoType("datacoord-meta/reduce-task", 1,
+		func(v *datapb.ReduceTask) []string { return []string{id(v.GetTaskId())} })
 )
 
 func SaveImportJob(job *datapb.ImportJob) UpdateAction { return save(job) }
@@ -75,6 +77,12 @@ func SavePreImportTaskV3(task *datapb.PreImportTaskV3) UpdateAction { return sav
 
 func DropPreImportTaskV3(taskID int64) UpdateAction {
 	return drop(&datapb.PreImportTaskV3{TaskId: taskID})
+}
+
+func SaveReduceTask(task *datapb.ReduceTask) UpdateAction { return save(task) }
+
+func DropReduceTask(taskID int64) UpdateAction {
+	return drop(&datapb.ReduceTask{TaskId: taskID})
 }
 
 // Copy segment.

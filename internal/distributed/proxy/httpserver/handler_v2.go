@@ -4283,6 +4283,10 @@ func (h *HandlersV2) createImportJob(ctx context.Context, c *gin.Context, anyReq
 		filesGetter      = anyReq.(FilesGetter)
 		optionsGetter    = anyReq.(OptionsGetter)
 	)
+	writeMode := internalpb.WriteMode_WRITE_MODE_APPEND
+	if wmGetter, ok := anyReq.(ImportWriteModeGetter); ok {
+		writeMode = wmGetter.GetImportWriteMode()
+	}
 	req := &internalpb.ImportRequest{
 		DbName:         dbName,
 		CollectionName: collectionGetter.GetCollectionName(),
@@ -4290,7 +4294,8 @@ func (h *HandlersV2) createImportJob(ctx context.Context, c *gin.Context, anyReq
 		Files: lo.Map(filesGetter.GetFiles(), func(paths []string, _ int) *internalpb.ImportFile {
 			return &internalpb.ImportFile{Paths: paths}
 		}),
-		Options: funcutil.Map2KeyValuePair(optionsGetter.GetOptions()),
+		Options:   funcutil.Map2KeyValuePair(optionsGetter.GetOptions()),
+		WriteMode: writeMode,
 	}
 	c.Set(ContextRequest, req)
 

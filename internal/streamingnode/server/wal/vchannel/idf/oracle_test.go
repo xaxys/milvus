@@ -343,3 +343,42 @@ func TestSameSealedResource(t *testing.T) {
 	require.False(t, sameSealedResource(resource(unsized), nil))
 	require.True(t, sameSealedResource(nil, nil))
 }
+
+func TestOracleRetiresEmptyGrowingSegmentsOnFlushingCommitImport(t *testing.T) {
+	r, _ := newTestOracle(t)
+	ctx := context.Background()
+
+	createSeg := func(segID int64, tt uint64) message.ImmutableMessage {
+		return message.NewCreateSegmentMessageBuilderV2().
+			WithVChannel("v1").
+			WithHeader(&message.CreateSegmentMessageHeader{CollectionId: 1, PartitionId: 10, SegmentId: segID}).
+			WithBody(&message.CreateSegmentMessageBody{}).
+			MustBuildMutable().
+			WithTimeTick(tt).
+			WithLastConfirmedUseMessageID().
+			IntoImmutableMessage(rmq.NewRmqID(int64(tt)))
+	}
+	commitImport := func(flush bool, tt uint64) message.ImmutableMessage {
+		return message.NewCommitImportMessageBuilderV2().
+			WithVChannel("v1").
+			WithHeader(&message.CommitImportMessageHeader{CollectionId: 1, JobId: 100, Flush: flush}).
+			WithBody(&message.CommitImportMessageBody{}).
+			MustBuildMutable().
+			WithTimeTick(tt).
+			WithLastConfirmedUseMessageID().
+			IntoImmutableMessage(rmq.NewRmqID(int64(tt)))
+	}
+
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: createSeg(20, 10)}))
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: createSeg(21, 30)}))
+	require.Len(t, r.growingStore.segments, 2)
+
+	// Append CommitImport (flush=false) must not touch growing segments.
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: commitImport(false, 20)}))
+	require.Len(t, r.growingStore.segments, 2)
+
+	// Delete/Upsert CommitImport (flush=true) retires empty growing segments created before msg.TimeTick().
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: commitImport(true, 20)}))
+	require.NotContains(t, r.growingStore.segments, int64(20))
+	require.Contains(t, r.growingStore.segments, int64(21))
+}

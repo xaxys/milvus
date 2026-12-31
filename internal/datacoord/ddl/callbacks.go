@@ -52,6 +52,7 @@ type Deps struct {
 	// CreateImportJobFromAck creates the import job of an acked ImportMessageV1.
 	CreateImportJobFromAck      func(ctx context.Context, result message.BroadcastResultImportMessageV1) (*internalpb.ImportResponse, error)
 	StageImportChange           func(context.Context, bulkimport.ImportJob, string, []int64, uint64, model.SegmentChangeSource) (bool, error)
+	MaterializeImportDeletes    func(context.Context, bulkimport.ImportJob) error
 	GetImportLoadDemandRecorder func(context.Context, int64) func([]int64)
 }
 

@@ -83,6 +83,7 @@ var importV3StageOfState = map[internalpb.ImportJobState]string{
 	internalpb.ImportJobState_Resharding:       metrics.ImportStageReshard,
 	internalpb.ImportJobState_Planning:         metrics.ImportStagePlanning,
 	internalpb.ImportJobState_Importing:        metrics.ImportStageImport,
+	internalpb.ImportJobState_Reducing:         metrics.ImportStageReduce,
 	internalpb.ImportJobState_IndexBuilding:    metrics.ImportStageBuildIndex,
 }
 

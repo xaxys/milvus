@@ -18,6 +18,7 @@ package compaction
 
 import (
 	"context"
+	"io"
 	"path/filepath"
 	"testing"
 
@@ -183,6 +184,35 @@ func (s *CommonSuite) TestComposeDeleteFromDeltalogs() {
 				s.Equal(typeutil.Timestamp(2000), pk2Ts[int64(1)])
 				s.Equal(typeutil.Timestamp(2001), pk2Ts[int64(2)])
 				s.Equal(typeutil.Timestamp(2002), pk2Ts[int64(3)])
+			},
+		},
+		{
+			name:   "Duplicate VarChar PKs - keep newer and skip older timestamps",
+			pkType: schemapb.DataType_VarChar,
+			setupDeltalogs: func() (map[string][]byte, []*datapb.FieldBinlog) {
+				blob1 := s.createTestDeltaLog(schemapb.DataType_VarChar, []string{"pk_a", "pk_b", "pk_c"}, []int64{2000, 2005, 2002})
+				blob2 := s.createTestDeltaLog(schemapb.DataType_VarChar, []string{"pk_a", "pk_b", "pk_d"}, []int64{3000, 1500, 2004})
+				deltalogs := []*datapb.FieldBinlog{
+					{
+						FieldID: 100,
+						Binlogs: []*datapb.Binlog{{LogPath: "/test/deltalog1.bin"}},
+					},
+					{
+						FieldID: 100,
+						Binlogs: []*datapb.Binlog{{LogPath: "/test/deltalog2.bin"}},
+					},
+				}
+				return map[string][]byte{
+					"/test/deltalog1.bin": blob1.Value,
+					"/test/deltalog2.bin": blob2.Value,
+				}, deltalogs
+			},
+			expectedCount: 4,
+			verifyResults: func(pk2Ts map[any]typeutil.Timestamp) {
+				s.Equal(typeutil.Timestamp(3000), pk2Ts["pk_a"])
+				s.Equal(typeutil.Timestamp(2005), pk2Ts["pk_b"])
+				s.Equal(typeutil.Timestamp(2002), pk2Ts["pk_c"])
+				s.Equal(typeutil.Timestamp(2004), pk2Ts["pk_d"])
 			},
 		},
 		{
@@ -469,21 +499,25 @@ func (s *CommonSuite) TestComposeDeleteFromDeltalogsV2() {
 		basePath := filepath.Join(dir, "insert_log/1/2/3_varchar")
 		manifestPath := s.createBaseManifest(basePath, storageConfig)
 
-		deltaPath := filepath.Join(dir, "delta_log/1/2/3/102")
-		s.writeV2DeltaLog(ctx, schemapb.DataType_VarChar, []string{"pk_a", "pk_b", "pk_c"}, []int64{2000, 2001, 2002}, deltaPath, storageConfig)
+		deltaPath1 := filepath.Join(dir, "delta_log/1/2/3/102")
+		deltaPath2 := filepath.Join(dir, "delta_log/1/2/3/103")
+		s.writeV2DeltaLog(ctx, schemapb.DataType_VarChar, []string{"pk_a", "pk_b", "pk_c"}, []int64{2000, 2005, 2002}, deltaPath1, storageConfig)
+		s.writeV2DeltaLog(ctx, schemapb.DataType_VarChar, []string{"pk_a", "pk_b", "pk_d"}, []int64{3000, 1500, 2004}, deltaPath2, storageConfig)
 
 		newManifest, err := packed.AddDeltaLogsToManifest(manifestPath, storageConfig, []packed.DeltaLogEntry{
-			{Path: deltaPath, NumEntries: 3},
+			{Path: deltaPath1, NumEntries: 3},
+			{Path: deltaPath2, NumEntries: 3},
 		})
 		s.Require().NoError(err)
 
 		segment := &datapb.CompactionSegmentBinlogs{Manifest: newManifest}
 		pk2Ts, err := ComposeDeleteFromDeltalogs(ctx, schemapb.DataType_VarChar, segment, options...)
 		s.NoError(err)
-		s.Equal(3, len(pk2Ts))
-		s.Equal(typeutil.Timestamp(2000), pk2Ts["pk_a"])
-		s.Equal(typeutil.Timestamp(2001), pk2Ts["pk_b"])
+		s.Equal(4, len(pk2Ts))
+		s.Equal(typeutil.Timestamp(3000), pk2Ts["pk_a"])
+		s.Equal(typeutil.Timestamp(2005), pk2Ts["pk_b"])
 		s.Equal(typeutil.Timestamp(2002), pk2Ts["pk_c"])
+		s.Equal(typeutil.Timestamp(2004), pk2Ts["pk_d"])
 	})
 
 	s.Run("V2 manifest - multiple deltalogs", func() {
@@ -623,4 +657,181 @@ func (s *CommonSuite) TestVisitDeleteBatchesMixedVersions() {
 		s.ErrorIs(err, context.Canceled)
 		s.Nil(data)
 	})
+}
+
+func (s *CommonSuite) TestVisitDeleteBatchesImportL0CommitTimestampOverride() {
+	ctx := context.Background()
+	cfg := s.localDeltaStorage()
+	dir := cfg.GetRootPath()
+
+	// 1. Import delete/upsert V3 L0 segment: pure delta manifest written with ts=0
+	// and CommitTimestamp > 0; VisitDeleteBatches overwrites timestamps to T_commit.
+	importL0Base := filepath.Join(dir, "insert_log/1/2/800")
+	importDeltaPath := filepath.Join(importL0Base, "_delta", "101")
+	dw, err := storage.NewDeltalogWriter(ctx, 1, 2, 800, 101, schemapb.DataType_Int64, importDeltaPath,
+		storage.WithVersion(storage.StorageV3),
+		storage.WithStorageConfig(cfg))
+	s.Require().NoError(err)
+	importRec := s.createTestRecord(schemapb.DataType_Int64, []int64{101, 202, 303}, nil, []int64{0, 0, 0})
+	s.Require().NoError(dw.Write(importRec))
+	importRec.Release()
+	s.Require().NoError(dw.Close())
+	importL0Manifest, err := packed.AddDeltaLogsToManifest(
+		packed.MarshalManifestPath(importL0Base, packed.ManifestEarliest),
+		cfg,
+		[]packed.DeltaLogEntry{{Path: importDeltaPath, NumEntries: 3}},
+	)
+	s.Require().NoError(err)
+	importL0Entry := &datapb.CompactionSegmentBinlogs{
+		Manifest:        importL0Manifest,
+		CommitTimestamp: 5500,
+	}
+
+	// 2. Online V3 L0 segment (CommitTimestamp == 0): per-row timestamps are preserved.
+	onlineL0Base := filepath.Join(dir, "insert_log/1/2/801")
+	onlineDeltaPath := filepath.Join(onlineL0Base, "_delta", "102")
+	s.writeV2DeltaLog(ctx, schemapb.DataType_Int64, []int64{404, 505}, []int64{4100, 4200}, onlineDeltaPath, cfg)
+	onlineL0Manifest, err := packed.AddDeltaLogsToManifest(
+		packed.MarshalManifestPath(onlineL0Base, packed.ManifestEarliest),
+		cfg,
+		[]packed.DeltaLogEntry{{Path: onlineDeltaPath, NumEntries: 2}},
+	)
+	s.Require().NoError(err)
+	onlineL0Entry := &datapb.CompactionSegmentBinlogs{
+		Manifest: onlineL0Manifest,
+	}
+
+	// 3. Legacy l0_import segment (Manifest == "", CommitTimestamp > 0): backed-up
+	// per-row delete timestamps are preserved rather than overwritten.
+	l0Blob := s.createTestDeltaLog(schemapb.DataType_Int64, []int64{999}, []int64{1234})
+	l0ImportEntry := &datapb.CompactionSegmentBinlogs{
+		Deltalogs: []*datapb.FieldBinlog{{
+			Binlogs: []*datapb.Binlog{{LogPath: l0Blob.Key, EntriesNum: 1}},
+		}},
+		CommitTimestamp: 7700,
+	}
+
+	data := &storage.DeleteData{}
+	err = VisitDeleteBatches(
+		ctx,
+		schemapb.DataType_Int64,
+		[]*datapb.CompactionSegmentBinlogs{onlineL0Entry, importL0Entry, l0ImportEntry},
+		collectDeletes(data),
+		storage.WithStorageConfig(cfg),
+		storage.WithDownloader(func(_ context.Context, paths []string) ([][]byte, error) {
+			s.Require().Equal([]string{l0Blob.Key}, paths)
+			return [][]byte{l0Blob.Value}, nil
+		}),
+	)
+	s.Require().NoError(err)
+	s.Require().EqualValues(6, data.RowCount)
+
+	got := make(map[int64]typeutil.Timestamp, len(data.Pks))
+	for i, pk := range data.Pks {
+		got[pk.GetValue().(int64)] = data.Tss[i]
+	}
+	s.Equal(map[int64]typeutil.Timestamp{
+		101: 5500,
+		202: 5500,
+		303: 5500,
+		404: 4100,
+		505: 4200,
+		999: 1234,
+	}, got)
+}
+
+type deltaBatchSpec struct {
+	pks []string
+	tss []int64
+}
+
+// poisoningDeltaRecordReader zeroes/overwrites each batch's backing string bytes
+// as soon as the next Next or Close runs, matching C++ PackedRecordBatchReader
+// buffer reclamation so borrowed string map keys fail deterministically.
+type poisoningDeltaRecordReader struct {
+	batches []deltaBatchSpec
+	idx     int
+	prev    storage.Record
+	prevRaw []byte
+}
+
+func (r *poisoningDeltaRecordReader) releasePrev(fill byte) {
+	if r.prev != nil {
+		for i := range r.prevRaw {
+			r.prevRaw[i] = fill
+		}
+		r.prev.Release()
+		r.prev = nil
+		r.prevRaw = nil
+	}
+}
+
+func (r *poisoningDeltaRecordReader) Next() (storage.Record, error) {
+	r.releasePrev('X')
+	if r.idx >= len(r.batches) {
+		return nil, io.EOF
+	}
+	spec := r.batches[r.idx]
+	r.idx++
+
+	offsets := make([]int32, len(spec.pks)+1)
+	var raw []byte
+	for i, pk := range spec.pks {
+		raw = append(raw, pk...)
+		offsets[i+1] = int32(len(raw))
+	}
+	offsetsBuf := memory.NewBufferBytes(arrow.Int32Traits.CastToBytes(offsets))
+	valuesBuf := memory.NewBufferBytes(raw)
+	strData := array.NewData(arrow.BinaryTypes.String, len(spec.pks), []*memory.Buffer{nil, offsetsBuf, valuesBuf}, nil, 0, 0)
+	pkArr := array.NewStringData(strData)
+	strData.Release()
+
+	tsBuilder := array.NewInt64Builder(memory.DefaultAllocator)
+	for _, ts := range spec.tss {
+		tsBuilder.Append(ts)
+	}
+	tsArr := tsBuilder.NewArray()
+	tsBuilder.Release()
+
+	schema := arrow.NewSchema([]arrow.Field{
+		{Name: "pk", Type: arrow.BinaryTypes.String, Nullable: false},
+		{Name: "ts", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
+	}, nil)
+	rec := array.NewRecord(schema, []arrow.Array{pkArr, tsArr}, int64(len(spec.pks)))
+	pkArr.Release()
+	tsArr.Release()
+
+	wrapped := storage.NewSimpleArrowRecord(rec, map[int64]int{0: 0, 1: 1})
+	r.prev = wrapped
+	r.prevRaw = raw
+	return wrapped, nil
+}
+
+func (r *poisoningDeltaRecordReader) Close() error {
+	r.releasePrev('Z')
+	return nil
+}
+
+func (s *CommonSuite) TestMergeDeleteBatchIntoMapClonesUpdatedVarCharKey() {
+	reader := &poisoningDeltaRecordReader{
+		batches: []deltaBatchSpec{
+			{pks: []string{"pk_a", "pk_b", "pk_c"}, tss: []int64{2000, 2005, 2002}},
+			{pks: []string{"pk_a", "pk_b", "pk_d"}, tss: []int64{3000, 1500, 2004}},
+		},
+	}
+
+	pk2Ts := make(map[any]typeutil.Timestamp)
+	err := storage.VisitDeltalog(context.Background(), reader, schemapb.DataType_VarChar, func(batch *storage.DeleteBatch) error {
+		mergeDeleteBatchIntoMap(pk2Ts, batch)
+		return nil
+	})
+	s.Require().NoError(err)
+	s.Require().NoError(reader.Close())
+
+	s.Equal(map[any]typeutil.Timestamp{
+		"pk_a": 3000,
+		"pk_b": 2005,
+		"pk_c": 2002,
+		"pk_d": 2004,
+	}, pk2Ts)
 }

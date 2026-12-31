@@ -489,6 +489,18 @@ func TestExtractPKsFromOrdinaryInsertIgnoresSchemaVersion(t *testing.T) {
 	}
 }
 
+func newCommitImportMessage(collectionID int64, flush bool) message.MutableMessage {
+	return message.NewCommitImportMessageBuilderV2().
+		WithHeader(&message.CommitImportMessageHeader{
+			CollectionId: collectionID,
+			JobId:        100,
+			Flush:        flush,
+		}).
+		WithBody(&message.CommitImportMessageBody{}).
+		WithVChannel("ch-0").
+		MustBuildMutable()
+}
+
 func TestExtractCollectionFenceID(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -499,6 +511,11 @@ func TestExtractCollectionFenceID(t *testing.T) {
 			name:         "truncate_collection",
 			msg:          newTruncateCollectionMessage(11),
 			collectionID: 11,
+		},
+		{
+			name:         "commit_import_delete_or_upsert_flush",
+			msg:          newCommitImportMessage(22, true),
+			collectionID: 22,
 		},
 	}
 
@@ -516,6 +533,7 @@ func TestExtractCollectionFenceIDIgnoresPKAndLifecycleMessages(t *testing.T) {
 		newDropCollectionMessage(10),
 		newDropPartitionMessage(10, 20),
 		newAlterCollectionMessage(10),
+		newCommitImportMessage(10, false),
 		newInsertMessage([]*schemapb.FieldData{int64PKFieldData(10)}),
 		newDeleteMessage(&schemapb.IDs{
 			IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{10}}},

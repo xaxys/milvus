@@ -2183,11 +2183,173 @@ RuntimeResourceState::ReleaseColumnMemory(FieldId id) {
     }
 }
 
+HistoricalDeletedState::~HistoricalDeletedState() {
+    if (charged_bytes_ > 0) {
+        cachinglayer::Manager::GetInstance().RefundLoadedResource(
+            {charged_bytes_, 0});
+        charged_bytes_ = 0;
+    }
+}
+
+void
+HistoricalDeletedState::SyncCharge() {
+    const auto desired = static_cast<int64_t>(mem_bytes);
+    const auto delta = desired - charged_bytes_;
+    if (delta > 0) {
+        cachinglayer::Manager::GetInstance().ChargeLoadedResource({delta, 0});
+    } else if (delta < 0) {
+        cachinglayer::Manager::GetInstance().RefundLoadedResource({-delta, 0});
+    }
+    charged_bytes_ = desired;
+}
+
+std::shared_ptr<HistoricalDeletedState>
+HistoricalDeletedState::MergeEntries(
+    const std::shared_ptr<const HistoricalDeletedState>& prev,
+    std::vector<Entry> new_entries,
+    size_t row_count) {
+    if (new_entries.empty()) {
+        return nullptr;
+    }
+
+    auto sort_and_dedup_by_offset = [](std::vector<Entry>& vec) {
+        std::sort(vec.begin(), vec.end(), [](const Entry& a, const Entry& b) {
+            return a.second != b.second ? a.second < b.second
+                                        : a.first < b.first;
+        });
+        vec.erase(std::unique(vec.begin(),
+                              vec.end(),
+                              [](const Entry& a, const Entry& b) {
+                                  return a.second == b.second;
+                              }),
+                  vec.end());
+    };
+
+    // Deduplicate only the incoming chunk first (O(m log m)).
+    sort_and_dedup_by_offset(new_entries);
+
+    bool has_earlier_override = false;
+    size_t chunk_max_offset = 0;
+    if (prev != nullptr && !prev->entries.empty()) {
+        size_t w = 0;
+        for (size_t r = 0; r < new_entries.size(); ++r) {
+            const auto& e = new_entries[r];
+            const auto off = static_cast<size_t>(e.second);
+            if (off < prev->all_mask.size() && prev->all_mask[off]) {
+                if (e.first >= prev->max_ts) {
+                    // prev already holds an earlier-or-equal delete timestamp.
+                    continue;
+                }
+                has_earlier_override = true;
+            }
+            chunk_max_offset = std::max(chunk_max_offset, off);
+            new_entries[w++] = e;
+        }
+        new_entries.resize(w);
+        if (new_entries.empty()) {
+            return nullptr;
+        }
+    } else {
+        chunk_max_offset = static_cast<size_t>(new_entries.back().second);
+    }
+
+    auto next = std::make_shared<HistoricalDeletedState>();
+    if (prev == nullptr || prev->entries.empty()) {
+        const size_t mask_rows =
+            std::max<size_t>(row_count, chunk_max_offset + 1);
+        std::sort(new_entries.begin(), new_entries.end());
+        new_entries.shrink_to_fit();
+        next->all_mask = BitsetType(mask_rows, false);
+        for (const auto& entry : new_entries) {
+            next->all_mask[entry.second] = true;
+        }
+        next->entries = std::move(new_entries);
+    } else if (!has_earlier_override) {
+        // Fast path: incoming chunk offsets are disjoint from prev->entries, so
+        // merging two (ts, offset)-sorted runs takes one linear O(|prev| + m) pass.
+        std::sort(new_entries.begin(), new_entries.end());
+        const size_t mask_rows =
+            std::max<size_t>(std::max<size_t>(row_count, prev->all_mask.size()),
+                             chunk_max_offset + 1);
+        next->all_mask = BitsetType(mask_rows, false);
+        if (prev->all_mask.size() > 0) {
+            BitsetTypeView(next->all_mask)
+                .inplace_or(prev->all_mask, prev->all_mask.size());
+        }
+        for (const auto& entry : new_entries) {
+            next->all_mask[entry.second] = true;
+        }
+        next->entries.resize(prev->entries.size() + new_entries.size());
+        std::merge(prev->entries.begin(),
+                   prev->entries.end(),
+                   new_entries.begin(),
+                   new_entries.end(),
+                   next->entries.begin());
+    } else {
+        // Out-of-order earlier timestamp override on an already-deleted offset.
+        std::vector<Entry> combined;
+        combined.reserve(prev->entries.size() + new_entries.size());
+        combined.insert(
+            combined.end(), prev->entries.begin(), prev->entries.end());
+        combined.insert(combined.end(), new_entries.begin(), new_entries.end());
+        sort_and_dedup_by_offset(combined);
+        const size_t max_offset = static_cast<size_t>(combined.back().second);
+        const size_t mask_rows = std::max<size_t>(row_count, max_offset + 1);
+        std::sort(combined.begin(), combined.end());
+        combined.shrink_to_fit();
+        next->all_mask = BitsetType(mask_rows, false);
+        for (const auto& entry : combined) {
+            next->all_mask[entry.second] = true;
+        }
+        next->entries = std::move(combined);
+    }
+
+    next->deleted_count = static_cast<int64_t>(next->entries.size());
+    next->min_ts = next->entries.front().first;
+    next->max_ts = next->entries.back().first;
+    next->mem_bytes =
+        next->entries.size() * sizeof(Entry) + (next->all_mask.size() + 7) / 8;
+    return next;
+}
+
+void
+HistoricalDeletedState::Query(BitsetTypeView& bitset,
+                              int64_t insert_barrier,
+                              Timestamp query_ts) const {
+    AssertInfo(static_cast<int64_t>(bitset.size()) == insert_barrier,
+               "bitset size {} does not match insert_barrier {}",
+               bitset.size(),
+               insert_barrier);
+    if (deleted_count == 0 || insert_barrier <= 0 || query_ts < min_ts) {
+        return;
+    }
+    if (query_ts >= max_ts) {
+        const size_t or_size = std::min<size_t>(
+            static_cast<size_t>(insert_barrier), all_mask.size());
+        if (or_size > 0) {
+            bitset.inplace_or(all_mask, or_size);
+        }
+        return;
+    }
+    auto end_it = std::upper_bound(
+        entries.begin(),
+        entries.end(),
+        query_ts,
+        [](Timestamp ts, const Entry& e) { return ts < e.first; });
+    for (auto it = entries.begin(); it != end_it; ++it) {
+        if (it->second < insert_barrier) {
+            bitset[it->second] = true;
+        }
+    }
+}
+
 size_t
 ChunkedSegmentSealedImpl::GetMemoryUsageInBytes() const {
     const auto state = CapturePublishedState();
     const auto& runtime = state->runtime;
-    return deleted_record_->mem_size() +
+    const auto& hist = state->historical_deletes;
+    return stream_deleted_record_->mem_size() +
+           (hist != nullptr ? hist->mem_bytes : 0) +
            (runtime ? runtime->memory_size +
                           (runtime->timestamps
                                ? runtime->timestamps->OwnedByteSize()
@@ -2328,6 +2490,7 @@ ChunkedSegmentSealedImpl::ClonePublishedState(
     state->load_info = current->load_info;
     state->runtime =
         current->runtime ? current->runtime : BuildRuntimeResourceState();
+    state->historical_deletes = current->historical_deletes;
     state->commit_ts = current->commit_ts;
     state->use_take_for_output = current->use_take_for_output;
     state->system_field_ready = current->system_field_ready;
@@ -2628,6 +2791,7 @@ void
 ChunkedSegmentSealedImpl::ClearState(PublishedSegmentState& state) {
     state.system_field_ready = false;
     state.runtime = nullptr;
+    state.historical_deletes.reset();
     state.published_index_ready_bitset.reset();
     state.published_binlog_index_ready_bitset.reset();
     state.published_index_has_raw_data.clear();
@@ -3953,8 +4117,39 @@ ChunkedSegmentSealedImpl::LoadDeletedRecord(const LoadDeletedRecordInfo& info) {
     ParsePksFromIDs(pks, primary_key_type_, *info.primary_keys);
     auto timestamps = reinterpret_cast<const Timestamp*>(info.timestamps);
 
-    // step 2: push delete info to delete_record
-    deleted_record_->LoadPush(std::move(pks), timestamps);
+    // step 2: resolve matching offsets and publish a deduplicated flat HistoricalDeletedState
+    std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
+    std::vector<HistoricalDeletedState::Entry> matched;
+    this->SearchPkForDelete(
+        pks,
+        timestamps,
+        [&](const SegOffset offset, const Timestamp delete_ts) {
+            if (offset.get() >= 0) {
+                matched.emplace_back(delete_ts, offset.get());
+            }
+        });
+    if (matched.empty()) {
+        return;
+    }
+
+    auto current = CapturePublishedState();
+    const size_t row_count =
+        current->runtime != nullptr && current->runtime->row_count > 0
+            ? static_cast<size_t>(current->runtime->row_count)
+            : static_cast<size_t>(std::max<int32_t>(
+                  stream_deleted_record_->sealed_row_count_, 0));
+    auto next_hist = HistoricalDeletedState::MergeEntries(
+        current->historical_deletes, std::move(matched), row_count);
+    if (next_hist == nullptr) {
+        return;
+    }
+    auto next_state = ClonePublishedState(current);
+    current.reset();
+    next_state->historical_deletes = next_hist;
+    PublishStateOnline(std::move(next_state));
+    // Charge after PublishStateOnline drops the previous unshared snapshot so
+    // chunked historical delta loading never double-charges cachinglayer.
+    next_hist->SyncCharge();
 }
 
 void
@@ -4461,7 +4656,26 @@ ChunkedSegmentSealedImpl::GetDataScanResources(FieldId field_id) const {
 int64_t
 ChunkedSegmentSealedImpl::get_deleted_count() const {
     std::shared_lock lck(mutex_);
-    return deleted_record_->deleted_row_count();
+    const auto state = CapturePublishedState();
+    const auto stream_deleted = stream_deleted_record_->deleted_row_count();
+    const auto& hist = state->historical_deletes;
+    const auto hist_deleted =
+        hist != nullptr ? hist->deleted_count : int64_t{0};
+    if (hist_deleted == 0) {
+        return stream_deleted;
+    }
+    if (stream_deleted == 0) {
+        return hist_deleted;
+    }
+    const auto rows = get_row_count();
+    if (rows <= 0) {
+        return 0;
+    }
+    BitsetType merged(rows, false);
+    BitsetTypeView view(merged);
+    stream_deleted_record_->Query(view, rows, MAX_TIMESTAMP);
+    hist->Query(view, rows, MAX_TIMESTAMP);
+    return merged.count();
 }
 
 int64_t
@@ -4472,10 +4686,10 @@ ChunkedSegmentSealedImpl::get_real_count() const {
     if (rows == 0) {
         return 0;
     }
-    // Sealed row offsets are immutable. Serialized delete writers deduplicate
-    // offsets before adding records, so this is a row count, not a message
-    // count. The container maintains its size atomically; no bitmap scan or
-    // timestamped query snapshot is needed, including after deltalog replay.
+    // Sealed row offsets are immutable. Single-source deletes return their
+    // deduplicated row count in O(1); only segments carrying both live
+    // streaming deletes and historical deltalogs union the two bitmaps so
+    // overlapping offsets are counted once.
     return rows - get_deleted_count();
 }
 
@@ -4483,7 +4697,11 @@ void
 ChunkedSegmentSealedImpl::mask_with_delete(BitsetTypeView& bitset,
                                            int64_t ins_barrier,
                                            Timestamp timestamp) const {
-    deleted_record_->Query(bitset, ins_barrier, timestamp);
+    stream_deleted_record_->Query(bitset, ins_barrier, timestamp);
+    const auto state = CapturePublishedState();
+    if (state->historical_deletes != nullptr) {
+        state->historical_deletes->Query(bitset, ins_barrier, timestamp);
+    }
 }
 
 void
@@ -6048,6 +6266,73 @@ ChunkedSegmentSealedImpl::find_first_n_element(
     }
 }
 
+void
+ChunkedSegmentSealedImpl::SearchPkForDelete(
+    const std::vector<PkType>& pks,
+    const Timestamp* timestamps,
+    const std::function<void(const SegOffset offset, const Timestamp ts)>&
+        callback) const {
+    auto snapshot = CapturePublishedState();
+    auto runtime = snapshot->runtime;
+    if (snapshot->commit_ts != 0) {
+        // For import segments with commit_ts, row timestamps are
+        // overwritten to commit_ts. Filter with the same published
+        // snapshot used for PK lookup, so pre-commit and
+        // same-timestamp deletes never reach DeletedRecord.
+        auto delete_is_after_insert = [&](size_t i) {
+            return timestamps[i] > snapshot->commit_ts;
+        };
+        // PKIndexed segments (physically unsorted, PK lookup index
+        // registered) share the lazy pk2offset path here: delete
+        // replay needs per-key offsets + timestamps, which the
+        // STL_SORT reader surface does not expose; the lazily built
+        // pk2offset is functionally equivalent (design 20261119).
+        if (!is_sorted_by_pk_) {
+            if (runtime != nullptr && runtime->virtual_pk2offset != nullptr) {
+                for (size_t i = 0; i < pks.size(); i++) {
+                    if (!delete_is_after_insert(i)) {
+                        continue;
+                    }
+                    for (auto offset :
+                         runtime->virtual_pk2offset->find(pks[i])) {
+                        callback(SegOffset(offset), timestamps[i]);
+                    }
+                }
+                return;
+            }
+            auto pk_index = PinPkIndex(runtime, nullptr);
+            auto* pk_cell = pk_index.get();
+            if (pk_cell == nullptr || !pk_cell->has_pk2offset()) {
+                return;
+            }
+            for (size_t i = 0; i < pks.size(); i++) {
+                if (!delete_is_after_insert(i)) {
+                    continue;
+                }
+                auto offsets = pk_cell->pk2offset().find(pks[i]);
+                for (auto offset : offsets) {
+                    callback(SegOffset(offset), timestamps[i]);
+                }
+            }
+        } else {
+            // read_ts() inside search_batch_pks yields commit_ts for
+            // these segments, so insert_ts < delete_ts with
+            // include_same_ts=false is delete_is_after_insert.
+            this->search_batch_pks(
+                pks,
+                [&](const size_t idx) { return timestamps[idx]; },
+                false,
+                callback);
+        }
+    } else {
+        this->search_batch_pks(
+            pks,
+            [&](const size_t idx) { return timestamps[idx]; },
+            false,
+            callback);
+    }
+}
+
 ChunkedSegmentSealedImpl::ChunkedSegmentSealedImpl(
     SealedFieldLayoutPtr schema,
     IndexMetaPtr index_meta,
@@ -6065,72 +6350,13 @@ ChunkedSegmentSealedImpl::ChunkedSegmentSealedImpl(
       is_sorted_by_pk_(is_sorted_by_pk),
       // Every branch reports a row's matches in input order; DeletedRecord
       // relies on it.
-      deleted_record_(std::make_shared<DeletedRecord<true>>(
+      stream_deleted_record_(std::make_shared<DeletedRecord<true>>(
           nullptr,
           [this](const std::vector<PkType>& pks,
                  const Timestamp* timestamps,
                  const std::function<void(const SegOffset offset,
                                           const Timestamp ts)>& callback) {
-              auto snapshot = CapturePublishedState();
-              auto runtime = snapshot->runtime;
-              if (snapshot->commit_ts != 0) {
-                  // For import segments with commit_ts, row timestamps are
-                  // overwritten to commit_ts. Filter with the same published
-                  // snapshot used for PK lookup, so pre-commit and
-                  // same-timestamp deletes never reach DeletedRecord.
-                  auto delete_is_after_insert = [&](size_t i) {
-                      return timestamps[i] > snapshot->commit_ts;
-                  };
-                  // PKIndexed segments (physically unsorted, PK lookup index
-                  // registered) share the lazy pk2offset path here: delete
-                  // replay needs per-key offsets + timestamps, which the
-                  // STL_SORT reader surface does not expose; the lazily built
-                  // pk2offset is functionally equivalent (design 20261119).
-                  if (!is_sorted_by_pk_) {
-                      if (runtime != nullptr &&
-                          runtime->virtual_pk2offset != nullptr) {
-                          for (size_t i = 0; i < pks.size(); i++) {
-                              if (!delete_is_after_insert(i)) {
-                                  continue;
-                              }
-                              for (auto offset :
-                                   runtime->virtual_pk2offset->find(pks[i])) {
-                                  callback(SegOffset(offset), timestamps[i]);
-                              }
-                          }
-                          return;
-                      }
-                      auto pk_index = PinPkIndex(runtime, nullptr);
-                      auto* pk_cell = pk_index.get();
-                      if (pk_cell == nullptr || !pk_cell->has_pk2offset()) {
-                          return;
-                      }
-                      for (size_t i = 0; i < pks.size(); i++) {
-                          if (!delete_is_after_insert(i)) {
-                              continue;
-                          }
-                          auto offsets = pk_cell->pk2offset().find(pks[i]);
-                          for (auto offset : offsets) {
-                              callback(SegOffset(offset), timestamps[i]);
-                          }
-                      }
-                  } else {
-                      // read_ts() inside search_batch_pks yields commit_ts for
-                      // these segments, so insert_ts < delete_ts with
-                      // include_same_ts=false is delete_is_after_insert.
-                      this->search_batch_pks(
-                          pks,
-                          [&](const size_t idx) { return timestamps[idx]; },
-                          false,
-                          callback);
-                  }
-              } else {
-                  this->search_batch_pks(
-                      pks,
-                      [&](const size_t idx) { return timestamps[idx]; },
-                      false,
-                      callback);
-              }
+              this->SearchPkForDelete(pks, timestamps, callback);
           },
           segment_id)) {
     if (schema->index_meta() != index_meta) {
@@ -6146,7 +6372,7 @@ ChunkedSegmentSealedImpl::ChunkedSegmentSealedImpl(
     const ChunkedSegmentSealedImpl& source,
     std::shared_ptr<const PublishedSegmentState> state)
     : read_state_fork_(true),
-      deleted_record_(source.deleted_record_),
+      stream_deleted_record_(source.stream_deleted_record_),
       published_state_(std::move(state)),
       id_(source.id_),
       primary_key_field_id_(source.primary_key_field_id_),
@@ -6159,8 +6385,6 @@ ChunkedSegmentSealedImpl::ChunkedSegmentSealedImpl(
 
 std::unique_ptr<ChunkedSegmentSealedImpl>
 ChunkedSegmentSealedImpl::PinReadState() const {
-    // Share column, index and reader handles, but give this independently
-    // published/destructed instance its own expression-cache generation.
     return std::unique_ptr<ChunkedSegmentSealedImpl>(
         new ChunkedSegmentSealedImpl(
             *this, ClonePublishedState(CapturePublishedState())));
@@ -8416,7 +8640,8 @@ ChunkedSegmentSealedImpl::Delete(int64_t size,
         sort_pks[i] = pk;
     }
 
-    deleted_record_->StreamPush(std::move(sort_pks), sort_timestamps.data());
+    stream_deleted_record_->StreamPush(std::move(sort_pks),
+                                       sort_timestamps.data());
     return SegcoreError::success();
 }
 

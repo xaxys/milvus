@@ -300,9 +300,9 @@ func GetCompactionMergeInfo(task *datapb.CompactionTask) *milvuspb.CompactionMer
 	if len(task.GetResultSegments()) > 0 {
 		target = task.GetResultSegments()[0]
 	}
-	// Restore is a Coordinator execution mode; workers and public APIs use the ordinary L0 type.
+	// Restore and Import L0 are Coordinator execution modes; workers and public APIs use the ordinary L0 type.
 	typ := task.GetType()
-	if typ == datapb.CompactionType_RestoreLevel0DeleteCompaction {
+	if typ == datapb.CompactionType_RestoreLevel0DeleteCompaction || typ == datapb.CompactionType_ImportLevel0DeleteCompaction {
 		typ = datapb.CompactionType_Level0DeleteCompaction
 	}
 	return &milvuspb.CompactionMergeInfo{

@@ -163,6 +163,7 @@ func (pks *VarcharPrimaryKeys) MustMerge(another PrimaryKeys) {
 }
 
 func (pks *VarcharPrimaryKeys) Reset() {
+	clear(pks.values)
 	pks.values = pks.values[:0]
 	pks.size = 0
 }

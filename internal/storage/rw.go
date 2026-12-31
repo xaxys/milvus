@@ -838,7 +838,7 @@ func NewDeltalogWriter(
 	switch rwOptions.version {
 	case StorageV1:
 		return NewLegacyDeltalogWriter(collectionID, partitionID, segmentID, logID, pkType, rwOptions.uploader, path)
-	case StorageV2:
+	case StorageV2, StorageV3:
 		schema := &schemapb.CollectionSchema{
 			Fields: []*schemapb.FieldSchema{
 				{

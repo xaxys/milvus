@@ -279,6 +279,21 @@ func TestQueryImportV3WorkerTaskImportSegments(t *testing.T) {
 	require.Equal(t, "manifest/seg.pb", payload.GetSegments()[0].GetManifestPath())
 }
 
+func TestQueryImportV3WorkerTaskReduceResult(t *testing.T) {
+	node, scheduler := newImportV3ServicesNode(t, true)
+	res := &datapb.ImportTaskV3Result{Rows: 7, ManifestPath: "manifest/l0.pb"}
+	require.NoError(t, scheduler.Submit(&importV3FakeTask{taskID: 46, runID: 1, slot: 1, kind: "reduce", result: res}))
+	waitImportV3State(t, scheduler, 46, 1, datapb.ImportTaskStateV2_Completed)
+
+	resp, err := node.queryImportV3WorkerTask(context.Background(), 46, 1, taskcommon.Reduce)
+	require.NoError(t, err)
+	require.True(t, merr.Ok(resp.GetStatus()))
+	payload := &datapb.QueryReduceTaskResponse{}
+	require.NoError(t, proto.Unmarshal(resp.GetPayload(), payload))
+	require.Equal(t, int64(7), payload.GetResult().GetRows())
+	require.Equal(t, "manifest/l0.pb", payload.GetResult().GetManifestPath())
+}
+
 // TestQueryImportV3WorkerTaskRejectsUnexpectedPayload pins the defensive guard:
 // a completed import V3 run whose result is not the expected segment slice is
 // surfaced as an internal error rather than crashing the query path.
@@ -354,6 +369,11 @@ func TestCreateTaskNormalizesLegacyV3PriceAtIngress(t *testing.T) {
 	reshard.Slot = 16
 	importReq := validImportV3Request()
 	importReq.Slot = 16
+	reduceReq := &datapb.ReduceTaskRequest{
+		JobId: 1, TaskId: 2, RunId: 1, Slot: 16,
+		StorageConfig: &indexpb.StorageConfig{},
+		Plan:          &importv3pb.ReduceTaskPlan{CollectionSchema: &schemapb.CollectionSchema{}},
+	}
 	requests := []struct {
 		kind    taskcommon.Type
 		payload proto.Message
@@ -361,6 +381,7 @@ func TestCreateTaskNormalizesLegacyV3PriceAtIngress(t *testing.T) {
 		{taskcommon.PreImportV3, &datapb.PreImportRequest{TaskID: 2, TaskSlot: 16, StorageConfig: &indexpb.StorageConfig{}}},
 		{taskcommon.Reshard, reshard},
 		{taskcommon.ImportV3, importReq},
+		{taskcommon.Reduce, reduceReq},
 	}
 	for _, request := range requests {
 		for _, price := range []string{"missing", "zero", "explicit"} {

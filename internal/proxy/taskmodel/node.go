@@ -39,6 +39,7 @@ type TaskNode interface {
 	ChMgr() channelmgr.ChannelsMgr
 	TsoAllocator() TsoAllocator
 	CheckClusterPrivilege(ctx context.Context, req interface{}, fullMethod string, objectPrivilege string) error
+	CheckCollectionPrivilege(ctx context.Context, req interface{}, fullMethod, dbName, collectionName, objectPrivilege string) error
 }
 
 // QueryRunner runs reads for a task. Implemented by the proxy composition root;

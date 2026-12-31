@@ -86,6 +86,10 @@ func TestDataCoordModelTypes(t *testing.T) {
 			metastore.DropPreImportTaskV3(7), "datacoord-meta/preimport-v3-task/7", protoBytes(&datapb.PreImportTaskV3{TaskId: 7, JobId: 1}),
 		},
 		{
+			metastore.ReduceTaskType, metastore.SaveReduceTask(&datapb.ReduceTask{TaskId: 7, JobId: 1}),
+			metastore.DropReduceTask(7), "datacoord-meta/reduce-task/7", protoBytes(&datapb.ReduceTask{TaskId: 7, JobId: 1}),
+		},
+		{
 			metastore.CopySegmentJobType, metastore.SaveCopySegmentJob(&datapb.CopySegmentJob{JobId: 7, CollectionId: 1}),
 			metastore.DropCopySegmentJob(7), "datacoord-meta/copy-segment-job/7", protoBytes(&datapb.CopySegmentJob{JobId: 7, CollectionId: 1}),
 		},

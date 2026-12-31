@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/interceptor"
@@ -826,4 +827,115 @@ func TestImportTask_PreExecuteSkipsNumpySchemaCheck(t *testing.T) {
 	for _, name := range []string{"s", "s[arr]", "arr"} {
 		require.NoError(t, run("staging/pk.npy", "staging/"+name+".npy"), name)
 	}
+}
+
+func TestImportTask_PreExecuteWriteModes(t *testing.T) {
+	paramtable.Init()
+	oldV3 := paramtable.Get().DataCoordCfg.EnableImportV3.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.EnableImportV3.SwapTempValue(oldV3)
+	oldDel := paramtable.Get().DataCoordCfg.EnableImportDelete.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.EnableImportDelete.SwapTempValue(oldDel)
+
+	t.Run("rolling_upgrade_gate_disabled_rejects_on_proxy_before_rpc", func(t *testing.T) {
+		prev := paramtable.Get().DataCoordCfg.EnableImportDelete.SwapTempValue("false")
+		defer paramtable.Get().DataCoordCfg.EnableImportDelete.SwapTempValue(prev)
+
+		for _, mode := range []internalpb.WriteMode{
+			internalpb.WriteMode_WRITE_MODE_DELETE,
+			internalpb.WriteMode_WRITE_MODE_UPSERT,
+		} {
+			it := newImportTaskForPreExecute(t, nil)
+			it.req.WriteMode = mode
+			err := it.PreExecute(context.Background())
+			require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+			require.ErrorContains(t, err, "enableImportDelete")
+		}
+	})
+
+	t.Run("delete_ordinary_all_partitions_when_omitted", func(t *testing.T) {
+		it := newImportTaskForPreExecute(t, nil)
+		it.req.WriteMode = internalpb.WriteMode_WRITE_MODE_DELETE
+		require.NoError(t, it.PreExecute(context.Background()))
+		require.Equal(t, []int64{common.AllPartitionsID}, it.partitionIDs)
+	})
+
+	t.Run("delete_ordinary_named_partition", func(t *testing.T) {
+		it := newImportTaskForPreExecute(t, nil)
+		it.req.WriteMode = internalpb.WriteMode_WRITE_MODE_DELETE
+		it.req.PartitionName = "_default"
+		require.NoError(t, it.PreExecute(context.Background()))
+		require.Equal(t, []int64{200}, it.partitionIDs)
+	})
+
+	t.Run("delete_partition_key_collection_defaults_to_all_partitions", func(t *testing.T) {
+		schema := &schemapb.CollectionSchema{
+			Name: "test_collection",
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
+				{FieldID: 101, Name: "part", DataType: schemapb.DataType_Int64, IsPartitionKey: true},
+			},
+		}
+		it := newImportTaskForPreExecute(t, nil, schema)
+		it.req.WriteMode = internalpb.WriteMode_WRITE_MODE_DELETE
+		require.NoError(t, it.PreExecute(context.Background()))
+		require.Equal(t, []int64{common.AllPartitionsID}, it.partitionIDs)
+
+		itNamed := newImportTaskForPreExecute(t, nil, schema)
+		itNamed.req.WriteMode = internalpb.WriteMode_WRITE_MODE_DELETE
+		itNamed.req.PartitionName = "_default"
+		require.ErrorContains(t, itNamed.PreExecute(context.Background()), "not allow to set partition name")
+	})
+
+	t.Run("upsert_autoid_requires_allow_insert_auto_id", func(t *testing.T) {
+		schema := &schemapb.CollectionSchema{
+			Name: "test_collection",
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
+			},
+		}
+		itReject := newImportTaskForPreExecute(t, nil, schema)
+		itReject.req.WriteMode = internalpb.WriteMode_WRITE_MODE_UPSERT
+		err := itReject.PreExecute(context.Background())
+		require.ErrorIs(t, err, merr.ErrImportFailed)
+		require.ErrorContains(t, err, "allow_insert_auto_id=true")
+
+		schemaAllowed := &schemapb.CollectionSchema{
+			Name:       "test_collection",
+			Properties: []*commonpb.KeyValuePair{{Key: common.AllowInsertAutoIDKey, Value: "true"}},
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
+			},
+		}
+		itAllow := newImportTaskForPreExecute(t, nil, schemaAllowed)
+		itAllow.req.WriteMode = internalpb.WriteMode_WRITE_MODE_UPSERT
+		require.NoError(t, itAllow.PreExecute(context.Background()))
+	})
+
+	t.Run("delete_and_upsert_require_delete_or_upsert_collection_privilege", func(t *testing.T) {
+		paramtable.Get().Save(paramtable.Get().CommonCfg.AuthorizationEnabled.Key, "true")
+		paramtable.Get().Save(paramtable.Get().CommonCfg.RootShouldBindRole.Key, "false")
+		defer paramtable.Get().Reset(paramtable.Get().CommonCfg.AuthorizationEnabled.Key)
+		defer paramtable.Get().Reset(paramtable.Get().CommonCfg.RootShouldBindRole.Key)
+
+		mixcoord := mocks.NewMockMixCoordClient(t)
+		mixcoord.EXPECT().ListPolicy(mock.Anything, mock.Anything, mock.Anything).
+			Return(&internalpb.ListPolicyResponse{Status: merr.Success()}, nil)
+		require.NoError(t, privilege.InitPrivilegeCache(context.Background(), mixcoord))
+
+		itDel := newImportTaskForPreExecute(t, nil)
+		itDel.req.WriteMode = internalpb.WriteMode_WRITE_MODE_DELETE
+		require.ErrorIs(t, itDel.PreExecute(GetContext(context.Background(), "alice:123456")), merr.ErrPrivilegeNotPermitted)
+
+		itUps := newImportTaskForPreExecute(t, nil)
+		itUps.req.WriteMode = internalpb.WriteMode_WRITE_MODE_UPSERT
+		require.ErrorIs(t, itUps.PreExecute(GetContext(context.Background(), "alice:123456")), merr.ErrPrivilegeNotPermitted)
+
+		itRootDel := newImportTaskForPreExecute(t, nil)
+		itRootDel.req.WriteMode = internalpb.WriteMode_WRITE_MODE_DELETE
+		require.NoError(t, itRootDel.PreExecute(GetContext(context.Background(), "root:123456")))
+
+		itRootUps := newImportTaskForPreExecute(t, nil)
+		itRootUps.req.WriteMode = internalpb.WriteMode_WRITE_MODE_UPSERT
+		require.NoError(t, itRootUps.PreExecute(GetContext(context.Background(), "root:123456")))
+	})
 }

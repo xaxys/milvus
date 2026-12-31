@@ -88,7 +88,7 @@ func (s *sourceStream) consumeFile(file *internalpb.ImportFile, visit func(*stor
 		return err
 	}
 	defer reader.Close()
-	stage := newReshardPrepareStage(ctx, cancel, reader, file, s.spec.backup, s.spec.collectionSchema, s.timings)
+	stage := newReshardPrepareStage(ctx, cancel, reader, file, s.spec.final, s.spec.collectionSchema, s.timings)
 	defer stage.close()
 	for {
 		start := time.Now()
@@ -153,7 +153,7 @@ type reshardStageTimings struct {
 // It prepares the next batch while the caller routes the current one.
 type reshardPrepareStage struct {
 	file         *internalpb.ImportFile
-	backup       bool
+	final        bool
 	schema       *schemapb.CollectionSchema
 	ctx          context.Context
 	idOffset     int64
@@ -169,13 +169,13 @@ func newReshardPrepareStage(
 	cancelSource context.CancelFunc,
 	reader importutilv2.Reader,
 	file *internalpb.ImportFile,
-	backup bool,
+	final bool,
 	schema *schemapb.CollectionSchema,
 	timings *reshardStageTimings,
 ) *reshardPrepareStage {
 	s := &reshardPrepareStage{
 		file:         file,
-		backup:       backup,
+		final:        final,
 		schema:       schema,
 		ctx:          sourceCtx,
 		cancelSource: cancelSource,
@@ -190,7 +190,7 @@ func newReshardPrepareStage(
 func (s *reshardPrepareStage) prepare(batch *storage.InsertData) (*storage.InsertData, error) {
 	rowNum, _ := importv2.GetInsertDataRowCount(batch, s.schema)
 	normalizeStart := time.Now()
-	err := normalizeReshardBatch(s.file, s.backup, s.schema, batch, rowNum, &s.idOffset)
+	err := normalizeReshardBatch(s.file, s.final, s.schema, batch, rowNum, &s.idOffset)
 	s.timings.normalize.Add(int64(time.Since(normalizeStart)))
 	if err != nil {
 		return nil, err
@@ -198,7 +198,7 @@ func (s *reshardPrepareStage) prepare(batch *storage.InsertData) (*storage.Inser
 	if rowNum == 0 {
 		return nil, nil
 	}
-	if !s.backup {
+	if !s.final {
 		functionsStart := time.Now()
 		err := runFieldFunctions(s.ctx, s.schema, batch)
 		s.timings.functions.Add(int64(time.Since(functionsStart)))
@@ -335,7 +335,7 @@ func runFieldFunctions(ctx context.Context, schema *schemapb.CollectionSchema, d
 
 func normalizeReshardBatch(
 	file *internalpb.ImportFile,
-	backup bool,
+	final bool,
 	schema *schemapb.CollectionSchema,
 	data *storage.InsertData,
 	rowNum int,
@@ -356,7 +356,7 @@ func normalizeReshardBatch(
 	if err := importv2.FillDynamicData(schema, data, rowNum); err != nil {
 		return err
 	}
-	if backup {
+	if final {
 		return nil
 	}
 	return importv2.AppendPreallocatedSystemFields(schema, data, rowNum, file.GetIdRange(), idOffset)

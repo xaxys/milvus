@@ -70,6 +70,7 @@ type CompactionMeta interface {
 	UnpublishedSegmentMembers(ctx context.Context, collectionID int64) typeutil.UniqueSet
 	GetSegmentChangeGroupBySegmentID(ctx context.Context, segmentID int64) *model.SegmentChangeGroup
 	SegmentChangeL0Channels(copyCollectionIDs []int64) typeutil.Set[string]
+	SegmentChangeSupersedingChannels() typeutil.Set[string]
 	CompactionContext() context.Context
 	CommitSegmentManifests(context.Context, []SegmentManifestCommit, ...UpdateOperator) error
 	CommitSegmentManifest(context.Context, SegmentManifestCommit) error
@@ -101,6 +102,9 @@ type Meta struct {
 	// Installed by Coordinator before background planning starts. Standalone
 	// metadata users can continue using their supplied collection snapshots.
 	PreparationSchema func(context.Context, int64, *schemapb.CollectionSchema) (*schemapb.CollectionSchema, error)
+	// Installed by Coordinator to defer intermediate DataView publications while
+	// an import delete/upsert commit is applying target deltalogs or staging L1s.
+	IsDataViewPublicationDeferred func(context.Context, int64) bool
 
 	Segments *SegmentsInfo // segment id to segment info
 	// segmentLocks are the segment writer locks (see segment_locks.go). The
@@ -2943,7 +2947,9 @@ func (m *Meta) ValidateSegmentStateBeforeCompleteCompactionMutation(t *datapb.Co
 	// L0 segments are transient delete-log carriers, not part of that stable list, and
 	// L0 compaction only appends deltalogs to L1/L2 targets without touching L1/L2 binlogs.
 	// So L0 delete compaction is outside the protection's concern and must not be blocked.
-	if t.GetType() != datapb.CompactionType_Level0DeleteCompaction && t.GetType() != datapb.CompactionType_RestoreLevel0DeleteCompaction {
+	if t.GetType() != datapb.CompactionType_Level0DeleteCompaction &&
+		t.GetType() != datapb.CompactionType_RestoreLevel0DeleteCompaction &&
+		t.GetType() != datapb.CompactionType_ImportLevel0DeleteCompaction {
 		// Check if compaction is blocked for this collection (snapshot pending or RefIndex not loaded).
 		if m.IsCollectionCompactionBlocked(t.GetCollectionID()) {
 			mlog.Info(m.Ctx, "compaction rejected: collection has pending snapshot or unloaded RefIndex",
@@ -3114,6 +3120,9 @@ func (m *Meta) RecomputeDataView(ctx context.Context, collectionID int64) {
 	// persist an orphan DataView key that recovery never reclaims; refuse it
 	// at the entry point so no caller can create one.
 	if m.DataViewManager == nil || collectionID <= 0 {
+		return
+	}
+	if m.IsDataViewPublicationDeferred != nil && m.IsDataViewPublicationDeferred(ctx, collectionID) {
 		return
 	}
 	_ = m.DataViewManager.Recompute(ctx, collectionID)

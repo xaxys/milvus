@@ -164,6 +164,52 @@ func (_c *MockCompactionInspector_GetCompactionTasksNumBySignalID_Call) RunAndRe
 	return _c
 }
 
+// HasCompactionTask provides a mock function with given fields: planID
+func (_m *MockCompactionInspector) HasCompactionTask(planID int64) bool {
+	ret := _m.Called(planID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for HasCompactionTask")
+	}
+
+	var r0 bool
+	if rf, ok := ret.Get(0).(func(int64) bool); ok {
+		r0 = rf(planID)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+
+	return r0
+}
+
+// MockCompactionInspector_HasCompactionTask_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'HasCompactionTask'
+type MockCompactionInspector_HasCompactionTask_Call struct {
+	*mock.Call
+}
+
+// HasCompactionTask is a helper method to define mock.On call
+//   - planID int64
+func (_e *MockCompactionInspector_Expecter) HasCompactionTask(planID interface{}) *MockCompactionInspector_HasCompactionTask_Call {
+	return &MockCompactionInspector_HasCompactionTask_Call{Call: _e.mock.On("HasCompactionTask", planID)}
+}
+
+func (_c *MockCompactionInspector_HasCompactionTask_Call) Run(run func(planID int64)) *MockCompactionInspector_HasCompactionTask_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(int64))
+	})
+	return _c
+}
+
+func (_c *MockCompactionInspector_HasCompactionTask_Call) Return(_a0 bool) *MockCompactionInspector_HasCompactionTask_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockCompactionInspector_HasCompactionTask_Call) RunAndReturn(run func(int64) bool) *MockCompactionInspector_HasCompactionTask_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // RemoveTasksByChannel provides a mock function with given fields: channel
 func (_m *MockCompactionInspector) RemoveTasksByChannel(channel string) {
 	_m.Called(channel)

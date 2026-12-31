@@ -16,6 +16,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datanode/importv2"
 	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -173,9 +174,13 @@ func (t *preImportTask) sizeOnlyFile(ctx context.Context, file *internalpb.Impor
 // through to the row scan.
 func (t *preImportTask) countFile(ctx context.Context, sourceCM storage.ChunkManager, file *internalpb.ImportFile, bufferSize int) (*datapb.ImportV3FileStats, error) {
 	maxSize := paramtable.Get().DataNodeCfg.MaxImportFileSizeInGB.GetAsFloat() * 1024 * 1024 * 1024
+	schema, err := importutilv2.SourceReadSchema(t.req.GetSchema(), t.req.GetWriteMode())
+	if err != nil {
+		return nil, err
+	}
 
 	start := time.Now()
-	if rows, logicalBytes, fileSize, cheap, err := t.simpleRowCount(ctx, sourceCM, file); err != nil {
+	if rows, logicalBytes, fileSize, cheap, err := t.simpleRowCount(ctx, sourceCM, schema, file); err != nil {
 		return nil, err
 	} else if cheap {
 		if fileSize > int64(maxSize) {
@@ -195,7 +200,7 @@ func (t *preImportTask) countFile(ctx context.Context, sourceCM storage.ChunkMan
 	}
 
 	// V3 never carries a typed snapshot source, so no delete budget is reserved.
-	reader, err := importutilv2.NewReader(ctx, sourceCM, t.req.GetSchema(), file, t.req.GetOptions(), bufferSize, t.req.GetStorageConfig(), 0)
+	reader, err := importutilv2.NewReader(ctx, sourceCM, schema, file, t.req.GetOptions(), bufferSize, t.req.GetStorageConfig(), 0)
 	if err != nil {
 		return nil, err
 	}
@@ -220,10 +225,10 @@ func (t *preImportTask) countFile(ctx context.Context, sourceCM storage.ChunkMan
 			}
 			return nil, err
 		}
-		if err := importv2.CheckRowsEqual(t.req.GetSchema(), data); err != nil {
+		if err := importv2.CheckRowsEqual(schema, data); err != nil {
 			return nil, err
 		}
-		if err := importv2.NormalizeStructArrayFields(t.req.GetSchema(), data); err != nil {
+		if err := importv2.NormalizeStructArrayFields(schema, data); err != nil {
 			return nil, err
 		}
 		rows := data.GetRowNum()
@@ -248,17 +253,17 @@ func (t *preImportTask) countFile(ctx context.Context, sourceCM storage.ChunkMan
 // footer or the npy header. The fourth return value is false for formats (JSON/CSV)
 // whose exact count requires a scan; the caller then reads the file. Callers on the
 // metadata path use the physical size to avoid a second object-store stat.
-func (t *preImportTask) simpleRowCount(ctx context.Context, sourceCM storage.ChunkManager, file *internalpb.ImportFile) (int64, int64, int64, bool, error) {
+func (t *preImportTask) simpleRowCount(ctx context.Context, sourceCM storage.ChunkManager, schema *schemapb.CollectionSchema, file *internalpb.ImportFile) (int64, int64, int64, bool, error) {
 	fileType, err := importutilv2.GetFileType(file)
 	if err != nil {
 		return 0, 0, 0, false, err
 	}
 	switch fileType {
 	case importutilv2.FileTypeParquet:
-		rows, bytes, size, err := parquet.NumRowsAndBytes(ctx, sourceCM, t.req.GetSchema(), file.GetPaths()[0])
+		rows, bytes, size, err := parquet.NumRowsAndBytes(ctx, sourceCM, schema, file.GetPaths()[0])
 		return rows, bytes, size, true, err
 	case importutilv2.FileTypeNumpy:
-		rows, bytes, size, err := numpy.NumRowsAndBytes(ctx, sourceCM, t.req.GetSchema(), file.GetPaths())
+		rows, bytes, size, err := numpy.NumRowsAndBytes(ctx, sourceCM, schema, file.GetPaths())
 		return rows, bytes, size, true, err
 	default:
 		return 0, 0, 0, false, nil

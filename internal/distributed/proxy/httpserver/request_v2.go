@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -311,11 +312,13 @@ func (req *PartitionReq) GetCollectionName() string { return req.CollectionName 
 func (req *PartitionReq) GetPartitionName() string  { return req.PartitionName }
 
 type ImportReq struct {
-	DbName         string            `json:"dbName"`
-	CollectionName string            `json:"collectionName" binding:"required"`
-	PartitionName  string            `json:"partitionName"`
-	Files          [][]string        `json:"files" binding:"required"`
-	Options        map[string]string `json:"options"`
+	DbName         string               `json:"dbName"`
+	CollectionName string               `json:"collectionName" binding:"required"`
+	PartitionName  string               `json:"partitionName"`
+	Files          [][]string           `json:"files" binding:"required"`
+	Options        map[string]string    `json:"options"`
+	WriteMode      string               `json:"writeMode,omitempty"`
+	writeMode      internalpb.WriteMode `json:"-"`
 }
 
 const (
@@ -330,9 +333,19 @@ func (req *ImportReq) UnmarshalJSON(data []byte) error {
 		PartitionName  string             `json:"partitionName"`
 		Files          [][]string         `json:"files" binding:"required"`
 		Options        map[string]*string `json:"options"`
+		WriteMode      *string            `json:"writeMode"`
 	}
 	var decoded importReqAlias
 	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+
+	writeModeRaw := ""
+	if decoded.WriteMode != nil {
+		writeModeRaw = *decoded.WriteMode
+	}
+	parsedWriteMode, err := importutilv2.ParseWriteMode(writeModeRaw)
+	if err != nil {
 		return err
 	}
 
@@ -356,6 +369,8 @@ func (req *ImportReq) UnmarshalJSON(data []byte) error {
 	req.PartitionName = decoded.PartitionName
 	req.Files = decoded.Files
 	req.Options = options
+	req.WriteMode = writeModeRaw
+	req.writeMode = parsedWriteMode
 	return nil
 }
 
@@ -377,6 +392,10 @@ func (req *ImportReq) GetFiles() [][]string {
 
 func (req *ImportReq) GetOptions() map[string]string {
 	return req.Options
+}
+
+func (req *ImportReq) GetImportWriteMode() internalpb.WriteMode {
+	return req.writeMode
 }
 
 type JobIDReq struct {
@@ -840,6 +859,9 @@ type FilesGetter interface {
 }
 type OptionsGetter interface {
 	GetOptions() map[string]string
+}
+type ImportWriteModeGetter interface {
+	GetImportWriteMode() internalpb.WriteMode
 }
 type JobIDGetter interface {
 	GetJobID() string

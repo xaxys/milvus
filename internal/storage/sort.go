@@ -17,12 +17,14 @@
 package storage
 
 import (
+	"cmp"
 	"io"
 	"slices"
 	"time"
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
+	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -50,15 +52,77 @@ type SortTimings struct {
 	NumRows    int
 }
 
+// errDuplicateSortKey is an internal storage sentinel carried inside a typed
+// DuplicateSortKeyError so upper layers (such as importv3) can extract the
+// offending key without leaking storage wrapper text into user-facing errors.
+var errDuplicateSortKey = errors.New("duplicate sort key")
+
+type duplicateSortKeyError struct {
+	err error
+	key any
+}
+
+func (e *duplicateSortKeyError) Error() string { return e.err.Error() }
+func (e *duplicateSortKeyError) Unwrap() error { return e.err }
+func (e *duplicateSortKeyError) Is(target error) bool {
+	return target == errDuplicateSortKey
+}
+
+// NewDuplicateSortKeyError returns a typed parameter-invalid error carrying the
+// duplicate sort key sentinel and offending key representation.
+func NewDuplicateSortKeyError(key any) error {
+	return &duplicateSortKeyError{
+		err: merr.WrapErrParameterInvalidMsg("duplicate sort key found: %v", key),
+		key: key,
+	}
+}
+
+// IsDuplicateSortKey reports whether err came from DuplicateKeyReject in Sort or MergeSort.
+func IsDuplicateSortKey(err error) bool {
+	return errors.Is(err, errDuplicateSortKey)
+}
+
+// DuplicateSortKey extracts the offending key when err came from DuplicateKeyReject.
+func DuplicateSortKey(err error) (any, bool) {
+	var target *duplicateSortKeyError
+	if errors.As(err, &target) {
+		return target.key, true
+	}
+	return nil, false
+}
+
+// DuplicateKeyPolicy controls how Sort and MergeSort handle adjacent equal sort keys.
+type DuplicateKeyPolicy uint8
+
+const (
+	DuplicateKeyAllow DuplicateKeyPolicy = iota
+	DuplicateKeyDedup
+	DuplicateKeyReject
+)
+
+// SortOptions configures optional row filtering, pre-write table observation,
+// and duplicate-key handling during Sort and MergeSort.
+type SortOptions struct {
+	// Predicate selects rows to retain; nil keeps all rows.
+	Predicate func(r Record, ri, i int) bool
+	// OnReady, if set on Sort, borrows the reordered table before the first write.
+	// Retain any arrays needed after the callback returns.
+	OnReady            func(arrow.Table, map[FieldID]int)
+	DuplicateKeyPolicy DuplicateKeyPolicy
+	// DedupTieBreakerFieldIDs optionally breaks equal-key ties under
+	// DuplicateKeyDedup by keeping the row with the lexicographically largest
+	// int64 values (e.g. [TimeStampField, RowIDField]). Absent columns are skipped.
+	DedupTieBreakerFieldIDs []int64
+}
+
 // Sort materializes the records from rr, stable-selects the rows for which
-// predicate returns true (or all rows when nil), sorts them by sortByFieldIDs,
-// and writes them out through rw in batches of roughly batchSize bytes.
-// If set, onReady borrows the reordered table before the first write.
-// Retain any arrays needed after the callback returns.
+// opts.Predicate returns true (or all rows when nil), sorts them by
+// sortByFieldIDs, and writes them out through rw in batches of roughly
+// batchSize bytes.
 func Sort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordReader,
-	rw RecordWriter, predicate func(r Record, ri, i int) bool, sortByFieldIDs []int64,
-	onReady func(arrow.Table, map[FieldID]int),
+	rw RecordWriter, sortByFieldIDs []int64, opts SortOptions,
 ) (int, *SortTimings, error) {
+	predicate := opts.Predicate
 	if predicate == nil {
 		predicate = func(Record, int, int) bool { return true }
 	}
@@ -140,32 +204,95 @@ func Sort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordReader
 		// A single int64 sort key (the common PK case) is sorted with a stable
 		// LSD radix sort: O(N) instead of O(N log N) and no comparator calls.
 		// Multi-field or varchar keys fall back to comparison sort.
+		compareRows := func(x, y rowIndex) int {
+			for fp := range sortByFieldIDs {
+				switch kinds[fp] {
+				case keyInt64:
+					if c := cmp.Compare(int64Keys[fp][x.ri][x.i], int64Keys[fp][y.ri][y.i]); c != 0 {
+						return c
+					}
+				case keyString:
+					if c := cmp.Compare(stringKeys[fp][x.ri][x.i], stringKeys[fp][y.ri][y.i]); c != 0 {
+						return c
+					}
+				}
+			}
+			return 0
+		}
 		if len(sortByFieldIDs) == 1 && kinds[0] == keyInt64 {
 			radixSortByInt64(indices, int64Keys[0])
 		} else {
-			slices.SortFunc(indices, func(x, y rowIndex) int {
-				for fp := range sortByFieldIDs {
-					switch kinds[fp] {
-					case keyInt64:
-						xv, yv := int64Keys[fp][x.ri][x.i], int64Keys[fp][y.ri][y.i]
-						if xv != yv {
-							if xv < yv {
-								return -1
-							}
-							return 1
+			slices.SortFunc(indices, compareRows)
+		}
+		if opts.DuplicateKeyPolicy != DuplicateKeyAllow && len(indices) > 1 {
+			switch opts.DuplicateKeyPolicy {
+			case DuplicateKeyReject:
+				for i := 1; i < len(indices); i++ {
+					if compareRows(indices[i-1], indices[i]) == 0 {
+						var dupKey any
+						if kinds[0] == keyInt64 {
+							dupKey = int64Keys[0][indices[i].ri][indices[i].i]
+						} else {
+							dupKey = stringKeys[0][indices[i].ri][indices[i].i]
 						}
-					case keyString:
-						xv, yv := stringKeys[fp][x.ri][x.i], stringKeys[fp][y.ri][y.i]
-						if xv != yv {
-							if xv < yv {
-								return -1
-							}
-							return 1
-						}
+						return 0, nil, NewDuplicateSortKeyError(dupKey)
 					}
 				}
-				return 0
-			})
+			case DuplicateKeyDedup:
+				if len(opts.DedupTieBreakerFieldIDs) == 0 {
+					indices = slices.CompactFunc(indices, func(x, y rowIndex) bool {
+						return compareRows(x, y) == 0
+					})
+				} else {
+					var tieCols [][][]int64
+					for _, fid := range opts.DedupTieBreakerFieldIDs {
+						col, ok := TryRecordColumn(records[0], fid)
+						if !ok {
+							continue
+						}
+						if _, ok := col.(*array.Int64); !ok {
+							return 0, nil, merr.WrapErrStorageMsg("unsupported type for dedup tie-breaker field %d", fid)
+						}
+						perRec := make([][]int64, len(records))
+						for ri, rec := range records {
+							perRec[ri] = rec.Column(fid).(*array.Int64).Int64Values()
+						}
+						tieCols = append(tieCols, perRec)
+					}
+					if len(tieCols) == 0 {
+						indices = slices.CompactFunc(indices, func(x, y rowIndex) bool {
+							return compareRows(x, y) == 0
+						})
+					} else {
+						betterTie := func(cand, best rowIndex) bool {
+							for _, col := range tieCols {
+								cv, bv := col[cand.ri][cand.i], col[best.ri][best.i]
+								if cv != bv {
+									return cv > bv
+								}
+							}
+							return true
+						}
+						w := 0
+						for lo := 0; lo < len(indices); {
+							hi := lo + 1
+							for hi < len(indices) && compareRows(indices[lo], indices[hi]) == 0 {
+								hi++
+							}
+							best := indices[lo]
+							for k := lo + 1; k < hi; k++ {
+								if betterTie(indices[k], best) {
+									best = indices[k]
+								}
+							}
+							indices[w] = best
+							w++
+							lo = hi
+						}
+						indices = indices[:w]
+					}
+				}
+			}
 		}
 	}
 	sortCost := time.Since(phaseStart)
@@ -173,7 +300,7 @@ func Sort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordReader
 	phaseStart = time.Now()
 	numBatches := len(records)
 	if len(indices) > 0 {
-		err := writeSortedColumns(schema, records, indices, batchSize, rw, releaseInput, onReady)
+		err := writeSortedColumns(schema, records, indices, batchSize, rw, releaseInput, opts.OnReady)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -342,12 +469,13 @@ func compareMergeKeys(keys [][]sortKeyCol, x, y rowIndex) int {
 //   - The heap stores rowIndex by value, removing the per-row heap allocation
 //     that came from queueing *index through container/heap.
 func MergeSort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordReader,
-	rw RecordWriter, predicate func(r Record, ri, i int) bool, sortedByFieldIDs []int64,
+	rw RecordWriter, sortedByFieldIDs []int64, opts SortOptions,
 ) (numRows int, err error) {
 	// Fast path: no readers provided
 	if len(rr) == 0 {
 		return 0, nil
 	}
+	predicate := opts.Predicate
 	if predicate == nil {
 		predicate = func(Record, int, int) bool { return true }
 	}
@@ -372,6 +500,14 @@ func MergeSort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordR
 	for i := range keys {
 		keys[i] = make([]sortKeyCol, nk)
 	}
+	useTieBreakers := opts.DuplicateKeyPolicy == DuplicateKeyDedup && len(opts.DedupTieBreakerFieldIDs) > 0
+	var tieCols [][][]int64
+	if useTieBreakers {
+		tieCols = make([][][]int64, len(rr))
+		for i := range tieCols {
+			tieCols[i] = make([][]int64, len(opts.DedupTieBreakerFieldIDs))
+		}
+	}
 	// pos[ri] is the next row of that record to consider.
 	pos := make([]int32, len(rr))
 	// recNo[ri] counts the records that reader has produced. It turns an
@@ -394,6 +530,21 @@ func MergeSort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordR
 				return merr.WrapErrStorageMsg("unsupported type for sorting key")
 			}
 		}
+		if useTieBreakers {
+			tcols := tieCols[ri]
+			for ti, fid := range opts.DedupTieBreakerFieldIDs {
+				col, ok := TryRecordColumn(recs[ri], fid)
+				if !ok {
+					tcols[ti] = nil
+					continue
+				}
+				a, ok := col.(*array.Int64)
+				if !ok {
+					return merr.WrapErrStorageMsg("unsupported type for dedup tie-breaker field %d", fid)
+				}
+				tcols[ti] = a.Int64Values()
+			}
+		}
 		return nil
 	}
 
@@ -409,6 +560,9 @@ func MergeSort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordR
 		if err != nil {
 			clear(outputColumns[ri])
 			clear(keys[ri])
+			if useTieBreakers {
+				clear(tieCols[ri])
+			}
 			return err
 		}
 		pos[ri] = 0
@@ -432,6 +586,17 @@ func MergeSort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordR
 		less: func(x, y rowIndex) bool {
 			if c := compareKeys(x, y); c != 0 {
 				return c < 0
+			}
+			if useTieBreakers {
+				tx, ty := tieCols[x.ri], tieCols[y.ri]
+				for ti := range tx {
+					if tx[ti] == nil || ty[ti] == nil {
+						continue
+					}
+					if xv, yv := tx[ti][x.i], ty[ti][y.i]; xv != yv {
+						return xv > yv
+					}
+				}
 			}
 			// Equal keys break by reader index alone: a reader holds at most one
 			// heap entry, since seedNext pushes a single row and is called again
@@ -548,10 +713,34 @@ func MergeSort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordR
 	for h.len() > 0 {
 		idx := h.pop()
 
-		if hasLast && compareWithLast(idx) < 0 {
-			return 0, merr.WrapErrDataIntegrityMsg(
-				"input record is not sorted by the merge key: reader %d record %d row %d out of order, merge key fields %v",
-				idx.ri, recNo[idx.ri], idx.i, sortedByFieldIDs)
+		if hasLast {
+			cmp := compareWithLast(idx)
+			if cmp < 0 {
+				return 0, merr.WrapErrDataIntegrityMsg(
+					"input record is not sorted by the merge key: reader %d record %d row %d out of order, merge key fields %v",
+					idx.ri, recNo[idx.ri], idx.i, sortedByFieldIDs)
+			}
+			if cmp == 0 {
+				switch opts.DuplicateKeyPolicy {
+				case DuplicateKeyReject:
+					var dupKey any
+					if nk > 0 {
+						cx := &keys[idx.ri][0]
+						if cx.kind == keyInt64 {
+							dupKey = cx.i64[idx.i]
+						} else {
+							dupKey = cx.str.Value(int(idx.i))
+						}
+					}
+					return 0, NewDuplicateSortKeyError(dupKey)
+				case DuplicateKeyDedup:
+					pos[idx.ri]++
+					if err := seedNext(int(idx.ri)); err != nil {
+						return 0, err
+					}
+					continue
+				}
+			}
 		}
 		saveLast(idx)
 

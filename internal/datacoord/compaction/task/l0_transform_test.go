@@ -152,6 +152,50 @@ func TestL0CompactionTransformCursorReadFailureAndRestore(t *testing.T) {
 	updates, err := task.transformCursorUpdates(t.Context(), []*datapb.CompactionSegment{{SegmentID: 20}})
 	require.NoError(t, err)
 	require.Empty(t, updates, "restore keeps target WAL coverage, not source L0 timestamps")
+
+	require.NoError(t, metadata.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 30, CollectionID: 100, PartitionID: common.AllPartitionsID, InsertChannel: "p1_100v0",
+		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0,
+		IsImporting: true, CommitTimestamp: 500,
+	})))
+	require.NoError(t, metadata.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 20, CollectionID: 100, PartitionID: 1, InsertChannel: "p1_100v0",
+		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+		TransformStartAfterTimetick: 50,
+	})))
+	task.taskProto.Store(&datapb.CompactionTask{
+		Type: datapb.CompactionType_ImportLevel0DeleteCompaction, CollectionID: 100, Channel: "p1_100v0", InputSegments: []int64{30},
+	})
+	updates, err = task.transformCursorUpdates(t.Context(), []*datapb.CompactionSegment{{SegmentID: 20}})
+	require.NoError(t, err, "ImportLevel0DeleteCompaction must skip StreamingNodeCatalog lookup and cursor advancement")
+	require.Empty(t, updates)
+	require.NoError(t, task.SaveSegmentMeta([]*datapb.CompactionSegment{{SegmentID: 20}}))
+	require.EqualValues(t, 50, metadata.GetSegment(t.Context(), 20).GetTransformStartAfterTimetick())
+	require.Equal(t, commonpb.SegmentState_Dropped, metadata.GetSegment(t.Context(), 30).GetState())
+
+	// An uncommitted IsImporting=true offline L0 segment must NOT freeze online WAL L0 cursor advancement.
+	read.UnPatch()
+	readOK := mockey.Mock(mockey.GetMethod(metadata.StreamingNodeCatalog, "GetVChannelBase")).Return(
+		&streamingpb.VChannelMeta{Vchannel: "p1_100v0", TransformMaterializedTimeTick: 300}, nil).Build()
+	defer readOK.UnPatch()
+	require.NoError(t, metadata.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 31, CollectionID: 100, PartitionID: common.AllPartitionsID, InsertChannel: "p1_100v0",
+		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0,
+		IsImporting: true, CommitTimestamp: 0,
+	})))
+	require.NoError(t, metadata.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 32, CollectionID: 100, PartitionID: 1, InsertChannel: "p1_100v0",
+		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0,
+		StartPosition: &msgpb.MsgPosition{Timestamp: 100},
+		DmlPosition:   &msgpb.MsgPosition{Timestamp: 200},
+	})))
+	onlineTask := &L0CompactionTask{meta: metadata}
+	onlineTask.taskProto.Store(&datapb.CompactionTask{
+		Type: datapb.CompactionType_Level0DeleteCompaction, CollectionID: 100, Channel: "p1_100v0", InputSegments: []int64{32},
+	})
+	require.NoError(t, onlineTask.SaveSegmentMeta([]*datapb.CompactionSegment{{SegmentID: 20}}))
+	require.EqualValues(t, 200, metadata.GetSegment(t.Context(), 20).GetTransformStartAfterTimetick(),
+		"uncommitted offline import L0 must not freeze online WAL L0 TransformStartAfterTimetick cursor")
 }
 
 func TestL0CompactionCursorCommitsWithV3Manifest(t *testing.T) {

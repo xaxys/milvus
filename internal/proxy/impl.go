@@ -6324,7 +6324,7 @@ func (node *Proxy) GetImportProgress(ctx context.Context, req *internalpb.GetImp
 	if err != nil || !merr.Ok(resp.GetStatus()) || authorizationDisabled() {
 		return resp, err
 	}
-	resource, err := node.authorizedImportJobResource(ctx, resp.GetCollectionId())
+	resource, err := node.authorizedImportJobResource(ctx, resp.GetCollectionId(), defaultImportPrivileges)
 	if err != nil {
 		return &internalpb.GetImportProgressResponse{Status: merr.Status(err)}, nil
 	}

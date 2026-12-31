@@ -49,10 +49,43 @@ type Writer struct {
 	entries int64
 }
 
+// WriterOption adjusts how a temporary or specialized SST is written.
+// Formal PKIndex tables keep the default options (10-bit bloom filter, 4 KiB
+// blocks, no anchor property collector).
+type WriterOption func(*sstable.WriterOptions)
+
+// WithNoFilter disables the table bloom filter. Use only on temporary SSTs
+// consumed by sequential scans rather than point lookups.
+func WithNoFilter() WriterOption {
+	return func(o *sstable.WriterOptions) {
+		o.FilterPolicy = nil
+	}
+}
+
+// WithBlockSize overrides both data and index block sizes when size > 0.
+func WithBlockSize(size int) WriterOption {
+	return func(o *sstable.WriterOptions) {
+		if size > 0 {
+			o.BlockSize = size
+			o.IndexBlockSize = size
+		}
+	}
+}
+
+// WithAnchorCollector embeds bounded range-split anchors inside the table's
+// UserProperties ("pkindex.anchors.v1") so range splits need no sidecar file.
+func WithAnchorCollector() WriterOption {
+	return func(o *sstable.WriterOptions) {
+		o.TablePropertyCollectors = append(o.TablePropertyCollectors, func() sstable.TablePropertyCollector {
+			return newAnchorCollector()
+		})
+	}
+}
+
 // NewWriter creates a Writer for table id, producing <dir>/<id>.sst. It writes
 // to a temporary name first, so a crash mid-write cannot leave a short file
 // under the name the ID promises.
-func NewWriter(dir string, id ID) (*Writer, error) {
+func NewWriter(dir string, id ID, opts ...WriterOption) (*Writer, error) {
 	tmp, err := os.CreateTemp(dir, FileName(id)+".tmp-*")
 	if err != nil {
 		return nil, pkindex.MarkIO(err, "create temp sst in %s", dir)
@@ -66,12 +99,17 @@ func NewWriter(dir string, id ID) (*Writer, error) {
 		os.Remove(tmpPath)
 		return nil, pkindex.MarkIO(err, "open temp sst %s", tmpPath)
 	}
+	wo := PebbleOptions().MakeWriterOptions(0, TableFormat)
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&wo)
+		}
+	}
 	return &Writer{
 		id:      id,
 		path:    filepath.Join(dir, FileName(id)),
 		tmpPath: tmpPath,
-		w: sstable.NewWriter(objstorageprovider.NewFileWritable(f),
-			PebbleOptions().MakeWriterOptions(0, TableFormat)),
+		w:       sstable.NewWriter(objstorageprovider.NewFileWritable(f), wo),
 	}, nil
 }
 

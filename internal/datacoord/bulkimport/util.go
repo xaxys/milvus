@@ -17,11 +17,13 @@
 package bulkimport
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -224,7 +226,7 @@ func GetSegmentMaxSize(job ImportJob, indexMeta *index.IndexMeta) int64 {
 // counts the rows of every segment afterwards, and a segment holding the cap
 // is full to it whatever its byte size.
 func CapSegmentMaxSizeByRows(job ImportJob, segmentMaxSize int64, totalBytes int64, totalRows int64) int64 {
-	if importutilv2.IsL0Import(job.GetOptions()) {
+	if importutilv2.IsL0Import(job.GetOptions()) || job.GetWriteMode() == internalpb.WriteMode_WRITE_MODE_DELETE {
 		return segmentMaxSize
 	}
 	maxRows := policy.GetSegmentMaxRows()
@@ -437,6 +439,7 @@ func assemblePreImportRequest(task ImportTask, job ImportJob, importFiles []*int
 		TaskSlot:         task.GetTaskSlot(),
 		StorageConfig:    meta.CreateStorageConfig(),
 		SnapshotL0Source: l0Source,
+		WriteMode:        job.GetWriteMode(),
 	}
 	if err := meta.WrapPluginContext(task.GetCollectionID(), job.GetSchema().GetProperties(), req); err != nil {
 		return nil, err
@@ -615,7 +618,7 @@ func CheckDiskQuota(ctx context.Context, job ImportJob, mt *meta.Meta, importMet
 	if !Params.QuotaConfig.DiskProtectionEnabled.GetAsBool() {
 		return 0, nil
 	}
-	if importutilv2.SkipDiskQuotaCheck(job.GetOptions()) {
+	if job.GetWriteMode() == internalpb.WriteMode_WRITE_MODE_DELETE || importutilv2.SkipDiskQuotaCheck(job.GetOptions()) {
 		mlog.Info(ctx, "skip disk quota check for import", mlog.FieldJobID(job.GetJobID()))
 		return 0, nil
 	}
@@ -642,7 +645,7 @@ func CheckImportV3DiskQuota(ctx context.Context, job ImportJob, mt *meta.Meta, i
 	if !Params.QuotaConfig.DiskProtectionEnabled.GetAsBool() {
 		return 0, nil
 	}
-	if importutilv2.SkipDiskQuotaCheck(job.GetOptions()) {
+	if job.GetWriteMode() == internalpb.WriteMode_WRITE_MODE_DELETE || importutilv2.SkipDiskQuotaCheck(job.GetOptions()) {
 		mlog.Info(ctx, "skip disk quota check for import", mlog.FieldJobID(job.GetJobID()))
 		return 0, nil
 	}
@@ -752,14 +755,35 @@ func getImportRowsInfo(ctx context.Context, job ImportJob, importMeta ImportMeta
 	jobID := job.GetJobID()
 	if isV3Job(job) {
 		tasks := importMeta.GetTaskByJob(ctx, jobID, WithType(ImportTaskV3Type))
-		segmentIDs := make([]int64, 0)
-		for _, generic := range tasks {
-			task := generic.(*importTaskV3)
-			persisted := task.task.Load()
-			if segmentID := persisted.GetSegmentId(); segmentID != 0 {
-				segmentIDs = append(segmentIDs, segmentID)
+		if job.GetWriteMode() == internalpb.WriteMode_WRITE_MODE_DELETE {
+			for _, generic := range tasks {
+				totalRows += generic.(*importTaskV3).task.Load().GetRows()
 			}
-			totalRows += persisted.GetRows()
+			reduceTasks := importMeta.GetTaskByJob(ctx, jobID, WithType(ReduceTaskType))
+			if len(reduceTasks) > 0 {
+				segmentIDs := make([]int64, 0, len(reduceTasks))
+				for _, generic := range reduceTasks {
+					if segID := generic.(*reduceTask).task.Load().GetSegmentId(); segID != 0 {
+						segmentIDs = append(segmentIDs, segID)
+					}
+				}
+				importedRows = mt.GetSegmentsTotalNumRows(segmentIDs)
+			} else {
+				for _, generic := range tasks {
+					if sstDesc := generic.(*importTaskV3).task.Load().GetOutputSst(); sstDesc != nil {
+						importedRows += sstDesc.GetRows()
+					}
+				}
+			}
+			return importedRows, totalRows
+		}
+		segmentIDs := make([]int64, 0, len(tasks))
+		for _, generic := range tasks {
+			persisted := generic.(*importTaskV3).task.Load()
+			if segID := persisted.GetSegmentId(); segID != 0 {
+				segmentIDs = append(segmentIDs, segID)
+				totalRows += persisted.GetRows()
+			}
 		}
 		importedRows = mt.GetSegmentsTotalNumRows(segmentIDs)
 		return importedRows, totalRows
@@ -812,9 +836,10 @@ func getIndexBuildingProgress(ctx context.Context, job ImportJob, importMeta Imp
 	}
 	if isV3Job(job) {
 		tasks := importMeta.GetTaskByJob(ctx, jobID, WithType(ImportTaskV3Type))
-		targetSegmentIDs := make([]int64, 0)
+		targetSegmentIDs := make([]int64, 0, len(tasks))
 		for _, task := range tasks {
-			if segmentID := task.(*importTaskV3).task.Load().GetSegmentId(); segmentID != 0 {
+			persisted := task.(*importTaskV3).task.Load()
+			if segmentID := persisted.GetSegmentId(); segmentID != 0 {
 				segment := mt.GetHealthySegment(ctx, segmentID)
 				if segment != nil && segment.GetNumOfRows() > 0 {
 					targetSegmentIDs = append(targetSegmentIDs, segmentID)
@@ -922,6 +947,20 @@ func getV2JobProgress(ctx context.Context, job ImportJob, importMeta ImportMeta,
 	return 0, internalpb.ImportJobState_None, 0, 0, "unknown import job state"
 }
 
+func getReducingProgress(ctx context.Context, jobID int64, importMeta ImportMeta) float32 {
+	tasks := importMeta.GetTaskByJob(ctx, jobID, WithType(ReduceTaskType))
+	if len(tasks) == 0 {
+		return 1
+	}
+	completed := 0
+	for _, task := range tasks {
+		if task.GetState() == datapb.ImportTaskStateV2_Completed {
+			completed++
+		}
+	}
+	return float32(completed) / float32(len(tasks))
+}
+
 // getV3JobProgress maps the Import V3 job states to progress.
 func getV3JobProgress(ctx context.Context, job ImportJob, importMeta ImportMeta, mt *meta.Meta, indexMeta *index.IndexMeta) (int64, internalpb.ImportJobState, int64, int64, string) {
 	jobID := job.GetJobID()
@@ -944,6 +983,14 @@ func getV3JobProgress(ctx context.Context, job ImportJob, importMeta ImportMeta,
 	case internalpb.ImportJobState_Importing:
 		progress, importedRows, totalRows := getImportingProgress(ctx, job, importMeta, mt)
 		return 10 + 5 + 30 + 5 + int64(progress*10), internalpb.ImportJobState_Importing, importedRows, totalRows, ""
+
+	case internalpb.ImportJobState_Reducing:
+		progress := getReducingProgress(ctx, jobID, importMeta)
+		importedRows, totalRows := getImportRowsInfo(ctx, job, importMeta, mt)
+		if job.GetWriteMode() == internalpb.WriteMode_WRITE_MODE_DELETE {
+			return 10 + 5 + 30 + 5 + 10 + int64(progress*30), internalpb.ImportJobState_Importing, importedRows, totalRows, ""
+		}
+		return 10 + 5 + 30 + 5 + 10, internalpb.ImportJobState_Importing, totalRows, totalRows, ""
 
 	case internalpb.ImportJobState_IndexBuilding:
 		progress := getIndexBuildingProgress(ctx, job, importMeta, mt, indexMeta)
@@ -1590,6 +1637,11 @@ func ImportTaskSegmentIDs(task ImportTask) []int64 {
 		if output.GetState() == datapb.ImportTaskStateV2_Completed && output.GetSegmentId() != 0 {
 			return []int64{output.GetSegmentId()}
 		}
+	case *reduceTask:
+		output := t.task.Load()
+		if output.GetState() == datapb.ImportTaskStateV2_Completed && output.GetSegmentId() != 0 {
+			return []int64{output.GetSegmentId()}
+		}
 	}
 	return nil
 }
@@ -1624,7 +1676,7 @@ func GetImportSegmentIDsByVchannel(ctx context.Context, importMeta ImportMeta, m
 			if seg == nil {
 				continue
 			}
-			if seg.GetInsertChannel() != vchannel {
+			if seg.GetInsertChannel() != vchannel || seg.GetLevel() == datapb.SegmentLevel_L0 {
 				continue
 			}
 			if seg.GetState() != commonpb.SegmentState_Flushed || seg.GetNumOfRows() == 0 || !seg.GetIsImporting() {
@@ -1634,6 +1686,39 @@ func GetImportSegmentIDsByVchannel(ctx context.Context, importMeta ImportMeta, m
 		}
 	}
 	return segIDs
+}
+
+// GetImportL0Segments returns all non-empty offline L0 segments owned by the
+// given V3 delete/upsert import job (including segments already retired as
+// Dropped && Compacted during commit recovery), ordered deterministically by
+// (channel, partition, segmentID).
+func GetImportL0Segments(ctx context.Context, importMeta ImportMeta, mt *meta.Meta, jobID int64) []*meta.SegmentInfo {
+	if importMeta == nil || mt == nil {
+		return nil
+	}
+	var segments []*meta.SegmentInfo
+	for _, task := range importMeta.GetTaskByJob(ctx, jobID, WithType(ReduceTaskType)) {
+		persisted := task.(*reduceTask).task.Load()
+		if persisted.GetState() != datapb.ImportTaskStateV2_Completed || persisted.GetSegmentId() == 0 {
+			continue
+		}
+		seg := mt.GetSegment(ctx, persisted.GetSegmentId())
+		if seg == nil || seg.GetNumOfRows() == 0 || seg.GetLevel() != datapb.SegmentLevel_L0 {
+			continue
+		}
+		if !meta.IsSegmentHealthy(seg) && (seg.GetState() != commonpb.SegmentState_Dropped || !seg.GetCompacted()) {
+			continue
+		}
+		segments = append(segments, seg)
+	}
+	slices.SortFunc(segments, func(a, b *meta.SegmentInfo) int {
+		return cmp.Or(
+			cmp.Compare(a.GetInsertChannel(), b.GetInsertChannel()),
+			cmp.Compare(a.GetPartitionID(), b.GetPartitionID()),
+			cmp.Compare(a.GetID(), b.GetID()),
+		)
+	})
+	return segments
 }
 
 // errRollbackImportNoVchannels marks a rollback that can never be delivered: the job

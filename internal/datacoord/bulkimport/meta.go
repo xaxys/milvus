@@ -322,6 +322,14 @@ func NewImportMeta(ctx context.Context, catalog metastore.GenericCatalog, alloc 
 		t := newPreImportTaskV3(task, importMeta)
 		tasks.add(t)
 	}
+	restoredReduceTasks, err := metastore.ListValues[*datapb.ReduceTask](ctx, catalog, metastore.ReduceTaskType, nil)
+	if err != nil {
+		return nil, err
+	}
+	for _, task := range restoredReduceTasks {
+		t := NewReduceTask(task, importMeta, mt, alloc)
+		tasks.add(t)
+	}
 
 	restoredPreImportTasks, err := metastore.ListValues[*datapb.PreImportTask](ctx, catalog, metastore.PreImportTaskType, nil)
 	if err != nil {
@@ -524,6 +532,8 @@ func (m *Meta) saveTask(ctx context.Context, task ImportTask) error {
 		return m.Catalog.Update(ctx, metastore.SaveImportTaskV3(task.(*importTaskV3).task.Load()))
 	case PreImportTaskV3Type:
 		return m.Catalog.Update(ctx, metastore.SavePreImportTaskV3(task.(*preImportV3Task).task.Load()))
+	case ReduceTaskType:
+		return m.Catalog.Update(ctx, metastore.SaveReduceTask(task.(*reduceTask).task.Load()))
 	default:
 		return merr.WrapErrServiceInternalMsg("unsupported import task type: %s", task.GetType())
 	}
@@ -542,6 +552,8 @@ func (m *Meta) dropTask(ctx context.Context, task ImportTask) error {
 		return m.Catalog.Update(ctx, metastore.DropImportTaskV3(taskID))
 	case PreImportTaskV3Type:
 		return m.Catalog.Update(ctx, metastore.DropPreImportTaskV3(taskID))
+	case ReduceTaskType:
+		return m.Catalog.Update(ctx, metastore.DropReduceTask(taskID))
 	default:
 		return merr.WrapErrServiceInternalMsg("unsupported import task type: %s", task.GetType())
 	}
@@ -559,6 +571,8 @@ func storeTask(dst, src ImportTask) {
 		dst.(*importTaskV3).task.Store(src.(*importTaskV3).task.Load())
 	case PreImportTaskV3Type:
 		dst.(*preImportV3Task).task.Store(src.(*preImportV3Task).task.Load())
+	case ReduceTaskType:
+		dst.(*reduceTask).task.Store(src.(*reduceTask).task.Load())
 	}
 }
 

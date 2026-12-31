@@ -26,6 +26,7 @@ const (
 	Import                    Type = "Import"
 	Reshard                   Type = "Reshard"
 	ImportV3                  Type = "ImportV3"
+	Reduce                    Type = "Reduce"
 	Compaction                Type = "Compaction"
 	Index                     Type = "Index"
 	Stats                     Type = "Stats"
@@ -46,6 +47,7 @@ var TypeList = []Type{
 	Import,
 	Reshard,
 	ImportV3,
+	Reduce,
 	Compaction,
 	Index,
 	Stats,

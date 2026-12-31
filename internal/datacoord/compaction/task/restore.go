@@ -24,10 +24,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// A restore L0 transaction retires all inputs together with every target delta.
-// This closes the crash window between that commit and the task-state write.
-func (t *L0CompactionTask) restoreMutationApplied() bool {
-	if t.GetTaskProto().GetType() != datapb.CompactionType_RestoreLevel0DeleteCompaction || len(t.GetTaskProto().GetInputSegments()) == 0 {
+// An L0 transaction retires all inputs together with every target delta (and
+// any channel-scoped import upsert visibility flip). This closes the crash
+// window between that commit and the task-state write.
+func (t *L0CompactionTask) l0MutationApplied() bool {
+	if !IsL0Compaction(t.GetTaskProto().GetType()) || len(t.GetTaskProto().GetInputSegments()) == 0 {
 		return false
 	}
 	for _, id := range t.GetTaskProto().GetInputSegments() {

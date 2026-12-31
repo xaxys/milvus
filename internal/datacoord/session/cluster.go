@@ -91,6 +91,12 @@ type Cluster interface {
 	QueryImportV3(nodeID int64, in *datapb.QueryImportTaskV3Request) (*datapb.QueryImportTaskV3Response, error)
 	// DropImportV3 drops an import v3 task
 	DropImportV3(nodeID int64, in *datapb.DropImportTaskV3Request) error
+	// CreateReduce creates an import v3 reduce task
+	CreateReduce(nodeID int64, in *datapb.ReduceTaskRequest, collectionID int64, resource taskcommon.Resource) error
+	// QueryReduce queries the status of an import v3 reduce task
+	QueryReduce(nodeID int64, in *datapb.QueryReduceTaskRequest) (*datapb.QueryReduceTaskResponse, error)
+	// DropReduce drops an import v3 reduce task
+	DropReduce(nodeID int64, in *datapb.DropReduceTaskRequest) error
 
 	// CreateIndex creates an index building task
 	CreateIndex(nodeID int64, in *workerpb.CreateJobRequest, resource taskcommon.Resource) error
@@ -689,6 +695,75 @@ func (c *cluster) DropImportV3(nodeID int64, in *datapb.DropImportTaskV3Request)
 	properties.AppendClusterID(paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
 	properties.AppendTaskID(in.GetTaskId())
 	properties.AppendType(taskcommon.ImportV3)
+	properties.AppendTaskVersion(in.GetRunId())
+	return c.dropTask(nodeID, properties)
+}
+
+func (c *cluster) CreateReduce(nodeID int64, in *datapb.ReduceTaskRequest, collectionID int64, resource taskcommon.Resource) error {
+	properties := taskcommon.NewProperties(nil)
+	properties.AppendClusterID(paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
+	properties.AppendTaskID(in.GetTaskId())
+	properties.AppendType(taskcommon.Reduce)
+	properties.AppendTaskSlot(in.GetSlot())
+	properties.AppendTaskResource(resource)
+	properties.AppendTaskVersion(in.GetRunId())
+	c.appendCollection(properties, collectionID)
+	return c.createTask(nodeID, in, properties)
+}
+
+func (c *cluster) QueryReduce(nodeID int64, in *datapb.QueryReduceTaskRequest) (*datapb.QueryReduceTaskResponse, error) {
+	reqProperties := taskcommon.NewProperties(nil)
+	reqProperties.AppendClusterID(paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
+	reqProperties.AppendTaskID(in.GetTaskId())
+	reqProperties.AppendType(taskcommon.Reduce)
+	reqProperties.AppendTaskVersion(in.GetRunId())
+	resp, err := c.queryTask(nodeID, reqProperties)
+	if err != nil {
+		return nil, err
+	}
+
+	resProperties := taskcommon.NewProperties(resp.GetProperties())
+	state, err := resProperties.GetTaskState()
+	if err != nil {
+		return nil, err
+	}
+	reason := resProperties.GetTaskReason()
+
+	defaultResult := &datapb.QueryReduceTaskResponse{State: taskcommon.ToImportState(state), Reason: reason}
+	payloadResultF := func() (*datapb.QueryReduceTaskResponse, error) {
+		result := &datapb.QueryReduceTaskResponse{}
+		err = proto.Unmarshal(resp.GetPayload(), result)
+		if err != nil {
+			return nil, err
+		}
+		return result, nil
+	}
+
+	switch state {
+	case taskcommon.None, taskcommon.Init, taskcommon.Retry:
+		return defaultResult, nil
+	case taskcommon.InProgress:
+		if resp.GetPayload() != nil {
+			return payloadResultF()
+		}
+		return defaultResult, nil
+	case taskcommon.Finished, taskcommon.Failed:
+		if resp.GetPayload() != nil {
+			return payloadResultF()
+		}
+		mlog.Warn(context.TODO(), "the reduce result payload must not be empty",
+			mlog.FieldTaskID(in.GetTaskId()), mlog.String("state", state.String()))
+		panic("the reduce result payload must not be empty with Finished/Failed state")
+	default:
+		panic("should not happen")
+	}
+}
+
+func (c *cluster) DropReduce(nodeID int64, in *datapb.DropReduceTaskRequest) error {
+	properties := taskcommon.NewProperties(nil)
+	properties.AppendClusterID(paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
+	properties.AppendTaskID(in.GetTaskId())
+	properties.AppendType(taskcommon.Reduce)
 	properties.AppendTaskVersion(in.GetRunId())
 	return c.dropTask(nodeID, properties)
 }

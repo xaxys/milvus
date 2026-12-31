@@ -29,10 +29,15 @@ import (
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	storage "github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 const (
@@ -110,10 +115,9 @@ const (
 type Options []*commonpb.KeyValuePair
 
 // foldMatchedKeys are the only option keys any reader on the import path matches
-// case-insensitively: ParseTimeRange's getTimestamp compares against exactly these
-// (option.go's getTimestamp is the sole strings.EqualFold on the path). Every other
-// reader matches byte-exactly, so two keys differing only in case are distinct to
-// them and need no dedup.
+// case-insensitively: ParseTimeRange's getTimestamp compares against these four
+// keys. Every other reader matches byte-exactly, so two keys differing only in
+// case are distinct to them and need no dedup.
 var foldMatchedKeys = []string{StartTs, StartTs2, EndTs, EndTs2}
 
 // ValidateNoDuplicateKeys rejects an option list carrying the same key twice.
@@ -547,7 +551,7 @@ func GetStorageVersion(options Options) (int64, error) {
 }
 
 // SkipDiskQuotaCheck indicates whether the import skips the disk quota check.
-// This option should only be enabled during backup restoration.
+// Notice: This option should only be enabled during backup restoration or L0 import.
 func SkipDiskQuotaCheck(options Options) bool {
 	if !IsBackup(options) && !IsL0Import(options) {
 		return false
@@ -557,6 +561,113 @@ func SkipDiskQuotaCheck(options Options) bool {
 		return false
 	}
 	return true
+}
+
+// ParseWriteMode parses a case-insensitive REST/string writeMode representation into internalpb.WriteMode.
+func ParseWriteMode(raw string) (internalpb.WriteMode, error) {
+	if raw == "" {
+		return internalpb.WriteMode_WRITE_MODE_APPEND, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "append", "write_mode_append":
+		return internalpb.WriteMode_WRITE_MODE_APPEND, nil
+	case "delete", "write_mode_delete":
+		return internalpb.WriteMode_WRITE_MODE_DELETE, nil
+	case "upsert", "write_mode_upsert":
+		return internalpb.WriteMode_WRITE_MODE_UPSERT, nil
+	default:
+		return internalpb.WriteMode_WRITE_MODE_APPEND, merr.WrapErrParameterInvalidMsg(
+			"unsupported writeMode %q, expected APPEND, DELETE, or UPSERT", raw)
+	}
+}
+
+// ValidateWriteMode validates the first-class ImportRequest.write_mode enum and its mutual exclusions with options.
+func ValidateWriteMode(mode internalpb.WriteMode, options Options) error {
+	switch mode {
+	case internalpb.WriteMode_WRITE_MODE_APPEND:
+		return nil
+	case internalpb.WriteMode_WRITE_MODE_DELETE, internalpb.WriteMode_WRITE_MODE_UPSERT:
+		if IsBackup(options) || IsSnapshotSource(options) || IsL0Import(options) {
+			return merr.WrapErrImportFailedMsg("write_mode=%s cannot be combined with backup, snapshot, or l0_import", mode)
+		}
+		if _, err := funcutil.GetAttrByKeyFromRepeatedKV(StorageVersion, options); err == nil {
+			storageVersion, verErr := GetStorageVersion(options)
+			if verErr != nil {
+				return verErr
+			}
+			if storageVersion != storage.StorageV3 {
+				return merr.WrapErrImportFailedMsg("write_mode=%s requires StorageV3", mode)
+			}
+		}
+		return nil
+	default:
+		return merr.WrapErrParameterInvalidMsg("unsupported write_mode: %d", mode)
+	}
+}
+
+// ValidateWriteModeCapabilities validates ImportRequest.write_mode and the
+// cluster capability / rolling-upgrade gates required before Proxy or DataCoord
+// admits a DELETE or UPSERT import job.
+func ValidateWriteModeCapabilities(mode internalpb.WriteMode, options Options) error {
+	if err := ValidateWriteMode(mode, options); err != nil {
+		return err
+	}
+	if mode != internalpb.WriteMode_WRITE_MODE_DELETE && mode != internalpb.WriteMode_WRITE_MODE_UPSERT {
+		return nil
+	}
+	cfg := paramtable.Get()
+	if !cfg.DataCoordCfg.EnableImportV3.GetAsBool() ||
+		!cfg.DataCoordCfg.EnableImportDelete.GetAsBool() ||
+		!cfg.CommonCfg.UseLoonFFI.GetAsBool() ||
+		!cfg.DataCoordCfg.EnableCompaction.GetAsBool() {
+		return merr.WrapErrServiceUnavailableMsg(
+			"write_mode=%s requires dataCoord.import.enableImportV3=true, dataCoord.import.enableImportDelete=true, common.storage.useLoonFFI=true, and dataCoord.enableCompaction=true",
+			mode)
+	}
+	return nil
+}
+
+// ValidateWriteModeForSchema validates write_mode against both import options and collection schema constraints.
+func ValidateWriteModeForSchema(mode internalpb.WriteMode, options Options, schema *schemapb.CollectionSchema) error {
+	if err := ValidateWriteMode(mode, options); err != nil {
+		return err
+	}
+	if mode != internalpb.WriteMode_WRITE_MODE_DELETE && mode != internalpb.WriteMode_WRITE_MODE_UPSERT {
+		return nil
+	}
+	pkField, err := typeutil.GetPrimaryFieldSchema(schema)
+	if err != nil {
+		return err
+	}
+	if mode == internalpb.WriteMode_WRITE_MODE_UPSERT && pkField.GetAutoID() {
+		allowInsertAutoID, _ := common.IsAllowInsertAutoID(schema.GetProperties()...)
+		if !allowInsertAutoID {
+			return merr.WrapErrImportFailedMsg("write_mode=%s on auto_id collection requires %s=true", mode, common.AllowInsertAutoIDKey)
+		}
+	}
+	return nil
+}
+
+// ValidateDeletePartitionTarget validates partition targeting for WRITE_MODE_DELETE.
+// partitionName is checked when submitted at Proxy; resolved partitionIDs are checked on DataCoord and WAL replay.
+func ValidateDeletePartitionTarget(schema *schemapb.CollectionSchema, partitionName string, partitionIDs []int64) error {
+	hasPartitionKey := typeutil.HasPartitionKey(schema)
+	if hasPartitionKey && partitionName != "" {
+		return merr.WrapErrImportFailed("not allow to set partition name for collection with partition key")
+	}
+	if len(partitionIDs) == 0 {
+		return nil
+	}
+	if hasPartitionKey {
+		if len(partitionIDs) != 1 || partitionIDs[0] != common.AllPartitionsID {
+			return merr.WrapErrImportFailed("write_mode=delete on partition-key collection must target all partitions")
+		}
+		return nil
+	}
+	if len(partitionIDs) != 1 {
+		return merr.WrapErrImportFailed("write_mode=delete requires either all partitions or a single target partition")
+	}
+	return nil
 }
 
 func GetCSVSep(options Options) (rune, error) {

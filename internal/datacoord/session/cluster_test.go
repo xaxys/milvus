@@ -662,6 +662,37 @@ func TestCluster_QueryImportV3(t *testing.T) {
 	})
 }
 
+func TestCluster_Reduce(t *testing.T) {
+	mockNodeManager := NewMockNodeManager(t)
+	cluster := NewCluster(mockNodeManager)
+	mockClient := mocks.NewMockDataNodeClient(t)
+	mockNodeManager.EXPECT().GetClient(mock.Anything).Return(mockClient, nil)
+
+	mockClient.EXPECT().CreateTask(mock.Anything, mock.Anything).Return(merr.Success(), nil).Once()
+	assert.NoError(t, cluster.CreateReduce(1, &datapb.ReduceTaskRequest{TaskId: 1, RunId: 1, Slot: 1}, 10, taskcommon.Resource{}))
+
+	properties := taskcommon.NewProperties(nil)
+	properties.AppendTaskState(taskcommon.Finished)
+	payload, err := proto.Marshal(&datapb.QueryReduceTaskResponse{
+		Status: merr.Success(),
+		State:  datapb.ImportTaskStateV2_Completed,
+		Result: &datapb.ImportTaskV3Result{Rows: 12},
+	})
+	assert.NoError(t, err)
+	mockClient.EXPECT().QueryTask(mock.Anything, mock.Anything).Return(&workerpb.QueryTaskResponse{
+		Status:     merr.Success(),
+		Payload:    payload,
+		Properties: properties,
+	}, nil).Once()
+	resp, err := cluster.QueryReduce(1, &datapb.QueryReduceTaskRequest{TaskId: 1, RunId: 1})
+	assert.NoError(t, err)
+	assert.Equal(t, datapb.ImportTaskStateV2_Completed, resp.GetState())
+	assert.Equal(t, int64(12), resp.GetResult().GetRows())
+
+	mockClient.EXPECT().DropTask(mock.Anything, mock.Anything).Return(merr.Success(), nil).Once()
+	assert.NoError(t, cluster.DropReduce(1, &datapb.DropReduceTaskRequest{TaskId: 1, RunId: 1}))
+}
+
 func TestCluster_Index(t *testing.T) {
 	t.Run("create index", func(t *testing.T) {
 		mockNodeManager := NewMockNodeManager(t)

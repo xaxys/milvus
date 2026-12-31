@@ -7,6 +7,7 @@ import (
 	"github.com/apache/arrow/go/v17/arrow"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -14,9 +15,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// ReadState owns one immutable set of sealed columns/indexes and shares the
-// physical segment's continuously applied deletes. A view owns the initial
-// reference; each query retains another reference until result reduction ends.
+// ReadState owns one immutable set of sealed columns/indexes and its view's
+// historical deletes while sharing the physical segment's continuously applied
+// streaming deletes. A view owns the initial reference; each query retains
+// another reference until result reduction ends.
 type ReadState interface {
 	Segment
 	PKCandidate() pkoracle.Candidate
@@ -28,8 +30,23 @@ type sealedReadState struct {
 	Segment
 	parent     *LocalSegment
 	native     segcore.CSegment
+	deltaState deltaLoadState
 	fieldSizes map[int64]uint64
 	refs       atomic.Int64
+}
+
+func (s *sealedReadState) LastDeltaTimestamp() uint64 {
+	return max(s.parent.streamDeltaTimestamp.Load(), s.deltaState.LastTimestamp())
+}
+
+func (s *sealedReadState) LoadDeltaData(ctx context.Context, deltaData *storage.DeltaData) error {
+	if err := s.parent.loadDeltaDataToTarget(ctx, s.native.RawPointer(), false, deltaData); err != nil {
+		return err
+	}
+	if deltaData.DeleteRowCount() > 0 {
+		s.deltaState.advanceTimestamp(deltaData.DeleteTimestamps())
+	}
+	return nil
 }
 
 func (s *sealedReadState) PKCandidate() pkoracle.Candidate {
@@ -84,28 +101,51 @@ func (s *LocalSegment) PinInitialReadState(ctx context.Context, info *querypb.Se
 // prepareReadState retains and validates the private state around its physical operation.
 // The caller pins reuse and collection until this operation completes, including
 // waiting for native execution to finish after cancellation.
-func (s *LocalSegment) prepareReadState(ctx context.Context, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection, execute func(segcore.CSegment, *querypb.SegmentLoadInfo) error) (ReadState, error) {
+func (s *LocalSegment) prepareReadState(ctx context.Context, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection, execute func(*sealedReadState, *querypb.SegmentLoadInfo) error) (ReadState, error) {
 	if err := s.PinIfNotReleased(); err != nil {
 		return nil, err
 	}
 	source := s.csegment
+	srcDelta := &s.deltaState
 	if reuse != nil {
-		read := reuse.(*sealedReadState)
-		if read.parent != s {
+		prev := reuse.(*sealedReadState)
+		if prev.parent != s {
 			s.Unpin()
 			return nil, merr.WrapErrServiceInternalMsg("read state belongs to another physical segment")
 		}
-		source = read.native
+		source = prev.native
+		srcDelta = &prev.deltaState
 	}
-	native, err := segcore.PinSealedReadState(source)
+
+	var (
+		native segcore.CSegment
+		err    error
+	)
+	read := &sealedReadState{
+		Segment: s,
+		parent:  s,
+	}
+	if reuse == nil {
+		s.readStateMu.Lock()
+		native, err = segcore.PinSealedReadState(source)
+		if err == nil {
+			read.deltaState.copyFrom(srcDelta)
+		}
+		s.readStateMu.Unlock()
+	} else {
+		native, err = segcore.PinSealedReadState(source)
+		if err == nil {
+			read.deltaState.copyFrom(srcDelta)
+		}
+	}
 	if err != nil {
 		s.Unpin()
 		return nil, err
 	}
-	read := &sealedReadState{Segment: s, parent: s, native: native}
+	read.native = native
 	read.refs.Store(1)
 	if execute != nil {
-		err = execute(native, info)
+		err = execute(read, info)
 	}
 	if err != nil {
 		read.ReleaseReadState()
@@ -139,5 +179,15 @@ func (s *LocalSegment) AdoptReadState(state ReadState) error {
 	if read.parent != s {
 		return merr.WrapErrServiceInternalMsg("read state belongs to another physical segment")
 	}
-	return segcore.AdoptSealedReadState(s.csegment, read.native)
+	s.readStateMu.Lock()
+	if err := segcore.AdoptSealedReadState(s.csegment, read.native); err != nil {
+		s.readStateMu.Unlock()
+		return err
+	}
+	s.deltaState.copyFrom(&read.deltaState)
+	s.readStateMu.Unlock()
+	if s.rowNum != nil {
+		s.rowNum.Store(-1)
+	}
+	return nil
 }

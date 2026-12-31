@@ -58,6 +58,9 @@ func PreAllocateBinlogIDs(allocator allocator.Allocator, segmentInfos []*meta.Se
 	if binlogNum < minIDsFromSchema {
 		binlogNum = minIDsFromSchema
 	}
+	if binlogNum < int64(len(segmentInfos)) {
+		binlogNum = int64(len(segmentInfos))
+	}
 	n := binlogNum * int64(paramtable.Get().DataCoordCfg.CompactionPreAllocateIDExpansionFactor.GetAsInt())
 	begin, end, err := allocator.AllocN(n)
 	return &datapb.IDRange{Begin: begin, End: end}, err

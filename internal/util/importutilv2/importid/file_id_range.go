@@ -33,8 +33,11 @@ import (
 // supplies the primary key on autoID collections and the RowID on explicit-PK ones, so the
 // datanode's PK/RowID stay identical across clusters. A file with no range (such a job, or
 // one created before the mechanism) falls back to the request's log id range.
-func NeedsFileIDRanges(schema *schemapb.CollectionSchema, options []*commonpb.KeyValuePair) bool {
+func NeedsFileIDRanges(schema *schemapb.CollectionSchema, options []*commonpb.KeyValuePair, writeMode internalpb.WriteMode) bool {
 	if _, err := typeutil.GetPrimaryFieldSchema(schema); err != nil {
+		return false
+	}
+	if writeMode == internalpb.WriteMode_WRITE_MODE_DELETE {
 		return false
 	}
 	return !importutilv2.IsBackup(options) && !importutilv2.IsL0Import(options)

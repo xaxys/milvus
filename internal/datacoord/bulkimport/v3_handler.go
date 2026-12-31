@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/util/importutilv2/importid"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -51,6 +52,8 @@ func handlerFor(state internalpb.ImportJobState) importV3StateHandler {
 		return planningHandler{}
 	case internalpb.ImportJobState_Importing:
 		return importingHandler{}
+	case internalpb.ImportJobState_Reducing:
+		return reducingHandler{}
 	case internalpb.ImportJobState_IndexBuilding:
 		return indexBuildingHandler{}
 	case internalpb.ImportJobState_Uncommitted:
@@ -79,16 +82,25 @@ func (h assigningIDRangeHandler) Handle(jc *importV3JobContext) error {
 	return finishPreImportV3(jc)
 }
 
-// committingHandler handles jobs in the Committing state. Once all vchannels
-// have acknowledged the commit fence, the job transitions to Completed.
+// committingHandler handles jobs in the Committing state. Coordinator-owned
+// commits (including delete/upsert two-phase commits) complete inside
+// CommitImportV2AckCallback while holding the collection broadcast lock; legacy
+// consumer-owned commits wait here for CommittedVchannels.
 type committingHandler struct{}
 
 func (h committingHandler) Handle(jc *importV3JobContext) error {
+	if jc.job.GetCommitByCoordinator() && len(jc.job.GetVchannels()) > 0 {
+		return nil
+	}
 	// When Vchannels is empty, len == len is trivially true. This handles the degenerate
 	// case of a zero-channel import (e.g., empty collection); proceed to Completed immediately.
 	if len(jc.job.GetCommittedVchannels()) < len(jc.job.GetVchannels()) {
 		return nil // still waiting for remaining vchannels
 	}
+	return completeCommittingV3Job(jc)
+}
+
+func completeCommittingV3Job(jc *importV3JobContext) error {
 	completeTime := time.Now().Format(time.RFC3339)
 	if err := jc.transitionTo(internalpb.ImportJobState_Completed, UpdateJobCompleteTime(completeTime)); err != nil {
 		return nil
@@ -162,7 +174,18 @@ func (h importingHandler) Handle(jc *importV3JobContext) error {
 		}
 	}
 	snapshot := ComputeLogicalWriteBytes(jc.job, segments)
-	if err := jc.transitionTo(internalpb.ImportJobState_IndexBuilding, snapshot.apply); err != nil {
+	hasReduce, err := planAndCreateReduceTasks(jc, tasks)
+	if err != nil {
+		return err
+	}
+	nextState := internalpb.ImportJobState_IndexBuilding
+	switch {
+	case hasReduce:
+		nextState = internalpb.ImportJobState_Reducing
+	case jc.job.GetWriteMode() == internalpb.WriteMode_WRITE_MODE_DELETE:
+		nextState = internalpb.ImportJobState_Uncommitted
+	}
+	if err := jc.transitionTo(nextState, snapshot.apply); err != nil {
 		return nil
 	}
 	snapshot.observe(jc.ctx, jc.job)
@@ -176,15 +199,17 @@ type indexBuildingHandler struct{}
 
 func (h indexBuildingHandler) Handle(jc *importV3JobContext) error {
 	tasks := jc.importMeta.GetTaskByJob(jc.ctx, jc.job.GetJobID(), WithType(ImportTaskV3Type))
-	segmentIDs := make([]int64, 0)
+	segmentIDs := make([]int64, 0, len(tasks))
 	for _, task := range tasks {
-		if segmentID := task.(*importTaskV3).task.Load().GetSegmentId(); segmentID != 0 {
-			segment := jc.meta.GetHealthySegment(jc.ctx, segmentID)
-			if segment == nil || segment.GetNumOfRows() == 0 {
-				continue
-			}
-			segmentIDs = append(segmentIDs, segmentID)
+		persisted := task.(*importTaskV3).task.Load()
+		if persisted.GetSegmentId() == 0 {
+			continue
 		}
+		segment := jc.meta.GetHealthySegment(jc.ctx, persisted.GetSegmentId())
+		if segment == nil || segment.GetNumOfRows() == 0 {
+			continue
+		}
+		segmentIDs = append(segmentIDs, persisted.GetSegmentId())
 	}
 	healthySegments := jc.meta.GetSegments(segmentIDs, meta.IsSegmentHealthy)
 	unindexed := jc.indexMeta.GetUnindexedSegments(jc.job.GetCollectionID(), healthySegments)
@@ -244,7 +269,7 @@ func (h preImportingHandler) Handle(jc *importV3JobContext) error {
 	if !done {
 		return nil
 	}
-	if importV3NeedsIDRanges(jc.job) && !JobIDRangesSet(jc.job) {
+	if importid.NeedsFileIDRanges(jc.job.GetSchema(), jc.job.GetOptions(), jc.job.GetWriteMode()) && !JobIDRangesSet(jc.job) {
 		_ = jc.transitionTo(internalpb.ImportJobState_AssigningIDRange)
 		return nil
 	}

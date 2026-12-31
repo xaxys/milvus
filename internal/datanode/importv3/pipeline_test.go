@@ -536,7 +536,7 @@ func TestWriteSortedFragmentPreservesOrderAcrossBatches(t *testing.T) {
 	second := rows([]int64{2, 1, 2}, []string{"b", "a", "a"}, []int64{3, 4, 5})
 	w := &captureRecordWriter{}
 	input := newTestFragmentInput(t, schema, first, second)
-	count, _, err := storage.Sort(uint64(input.logicalBytes), schema, input.readers, w, nil, []int64{101, 100}, nil)
+	count, _, err := storage.Sort(uint64(input.logicalBytes), schema, input.readers, w, []int64{101, 100}, storage.SortOptions{})
 	require.NoError(t, err)
 	require.Equal(t, 6, count)
 	require.Len(t, w.records, 1)

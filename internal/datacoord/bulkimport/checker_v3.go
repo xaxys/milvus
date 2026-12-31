@@ -457,6 +457,8 @@ func (c *importCheckerV3) LogTaskStats() {
 	logFunc(tasks, ReshardTaskType)
 	tasks = c.importMeta.GetTaskBy(c.ctx, WithType(ImportTaskV3Type))
 	logFunc(tasks, ImportTaskV3Type)
+	tasks = c.importMeta.GetTaskBy(c.ctx, WithType(ReduceTaskType))
+	logFunc(tasks, ReduceTaskType)
 }
 
 // Terminal-state policies. Neither is an execution error: the job cannot make

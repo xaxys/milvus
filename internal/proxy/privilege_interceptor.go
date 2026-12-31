@@ -545,3 +545,40 @@ func CheckClusterPrivilege(ctx context.Context, req interface{}, fullMethod stri
 	}, err, fullMethod, hookutil.ActionAuthorize)
 	return err
 }
+
+// CheckCollectionPrivilege reports whether the caller identified by ctx holds
+// the given collection-level object privilege on (dbName, collectionName).
+// Used when a single RPC requires an extra collection privilege that depends
+// on request content (such as Import write_mode=DELETE or write_mode=UPSERT).
+func CheckCollectionPrivilege(ctx context.Context, req interface{}, fullMethod, dbName, collectionName, objectPrivilege string) error {
+	if !Params.CommonCfg.AuthorizationEnabled.GetAsBool() {
+		return nil
+	}
+
+	subject, err := getCurrentUserRBACSubject(ctx)
+	if err != nil || subject.bypass {
+		return err
+	}
+
+	for _, roleName := range subject.roleNames {
+		isPermit, err := isRolePermitted(roleName, dbName, commonpb.ObjectType_Collection.String(), collectionName, objectPrivilege)
+		if err != nil {
+			return err
+		}
+		if isPermit {
+			return nil
+		}
+	}
+
+	mlog.Info(ctx, "collection privilege denied",
+		mlog.String("username", subject.username),
+		mlog.Strings("roles", subject.roleNames),
+		mlog.FieldDbName(dbName),
+		mlog.FieldCollectionName(collectionName),
+		mlog.String("privilege", objectPrivilege))
+	err = merr.WrapErrPrivilegeNotPermitted("%s is required", objectPrivilege)
+	hookutil.GetExtension().ReportAction(ctx, req, &milvuspb.BoolResponse{
+		Status: merr.Status(err),
+	}, err, fullMethod, hookutil.ActionAuthorize)
+	return err
+}

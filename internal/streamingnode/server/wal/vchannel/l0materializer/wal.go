@@ -101,7 +101,7 @@ func (m *WALMaterializer) MaterializedTimeTick() uint64 {
 
 func (m *WALMaterializer) ObserveMessage(ctx context.Context, retained message.RetainedImmutableMessage) error {
 	msg := retained.Message()
-	flush := isL0FlushMessage(msg.MessageType())
+	flush := isL0FlushMessage(msg)
 	deleted := messageutil.ClassifyTransformLogMessage(msg) == messageutil.TransformLogKindDelete
 	m.mu.Lock()
 	if m.terminalErr != nil {
@@ -161,12 +161,14 @@ func (m *WALMaterializer) ObserveMessage(ctx context.Context, retained message.R
 }
 
 // isL0FlushMessage identifies explicit WAL boundaries for L0 materialization.
-func isL0FlushMessage(t message.MessageType) bool {
-	switch t {
+func isL0FlushMessage(msg message.ImmutableMessage) bool {
+	switch msg.MessageType() {
 	case message.MessageTypeManualFlush, message.MessageTypeFlushAll,
 		message.MessageTypeDropCollection, message.MessageTypeDropPartition,
 		message.MessageTypeTruncateCollection, message.MessageTypeAlterWAL, message.MessageTypeCreateSnapshot:
 		return true
+	case message.MessageTypeCommitImport:
+		return message.MustAsImmutableCommitImportMessageV2(msg).Header().GetFlush()
 	default:
 		return false
 	}
@@ -230,7 +232,7 @@ func (m *WALMaterializer) scheduleLocked() *walMaterializeTask {
 	// behind an active task. Later deletes belong to the next batch.
 	end := len(m.pending)
 	for i, handle := range m.pending {
-		if isL0FlushMessage(handle.Message().MessageType()) {
+		if isL0FlushMessage(handle.Message()) {
 			end = i + 1
 			break
 		}

@@ -148,6 +148,13 @@ func (it *ImportTask) PreExecute(ctx context.Context) error {
 
 	isBackup := importutilv2.IsBackup(req.GetOptions())
 	isL0Import := importutilv2.IsL0Import(req.GetOptions())
+	writeMode := req.GetWriteMode()
+	if err := importutilv2.ValidateWriteModeCapabilities(writeMode, req.GetOptions()); err != nil {
+		return err
+	}
+	if err := importutilv2.ValidateWriteModeForSchema(writeMode, req.GetOptions(), schema.CollectionSchema); err != nil {
+		return err
+	}
 
 	// A binlog or L0 import reads Milvus's own internal storage layout, which
 	// lies outside the target collection's namespace. The collection-level
@@ -157,6 +164,22 @@ func (it *ImportTask) PreExecute(ctx context.Context) error {
 		if err := node.CheckClusterPrivilege(ctx, req,
 			milvuspb.MilvusService_Import_FullMethodName,
 			commonpb.ObjectPrivilege_PrivilegeImportBinlog.String()); err != nil {
+			return err
+		}
+	}
+	switch writeMode {
+	case internalpb.WriteMode_WRITE_MODE_DELETE:
+		if err := node.CheckCollectionPrivilege(ctx, req,
+			milvuspb.MilvusService_Import_FullMethodName,
+			req.GetDbName(), req.GetCollectionName(),
+			commonpb.ObjectPrivilege_PrivilegeDelete.String()); err != nil {
+			return err
+		}
+	case internalpb.WriteMode_WRITE_MODE_UPSERT:
+		if err := node.CheckCollectionPrivilege(ctx, req,
+			milvuspb.MilvusService_Import_FullMethodName,
+			req.GetDbName(), req.GetCollectionName(),
+			commonpb.ObjectPrivilege_PrivilegeUpsert.String()); err != nil {
 			return err
 		}
 	}
@@ -213,6 +236,19 @@ func (it *ImportTask) PreExecute(ctx context.Context) error {
 		}
 		if loaded {
 			return merr.WrapErrImportFailed("for l0 import, collection cannot be loaded, please release it first")
+		}
+	} else if writeMode == internalpb.WriteMode_WRITE_MODE_DELETE {
+		if err := importutilv2.ValidateDeletePartitionTarget(schema.CollectionSchema, req.GetPartitionName(), nil); err != nil {
+			return err
+		}
+		if req.GetPartitionName() == "" {
+			partitionIDs = []UniqueID{common.AllPartitionsID}
+		} else {
+			partitionID, err := it.GetMetaCache().GetPartitionID(ctx, req.GetDbName(), req.GetCollectionName(), req.GetPartitionName())
+			if err != nil {
+				return err
+			}
+			partitionIDs = []UniqueID{partitionID}
 		}
 	} else {
 		if hasPartitionKey {
@@ -297,6 +333,7 @@ func (it *ImportTask) Execute(ctx context.Context) error {
 		Options:        it.req.GetOptions(),
 		DataTimestamp:  0, // DO NOT set - used to differentiate proxy call from ack callback
 		JobID:          0, // Let DataCoord allocate
+		WriteMode:      it.req.GetWriteMode(),
 	}
 
 	resp, err := it.mixCoord.ImportV2(ctx, importReq)

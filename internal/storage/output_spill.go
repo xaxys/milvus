@@ -249,4 +249,5 @@ func (s *OutputSpill) Close() {
 	if err := os.Remove(s.file.Name()); err != nil {
 		mlog.Warn(context.Background(), "failed to remove output spill", mlog.Err(err))
 	}
+	s.file = nil
 }

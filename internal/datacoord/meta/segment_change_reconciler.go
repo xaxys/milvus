@@ -107,6 +107,9 @@ func (m *Meta) ReconcileSegmentChangeDataViews(ctx context.Context, manager data
 			return merr.WrapErrServiceUnavailableMsg("segment change recovery requires an initialized DataView for collection %d", collectionID)
 		}
 		ref.Deref()
+		if m.IsDataViewPublicationDeferred != nil && m.IsDataViewPublicationDeferred(ctx, collectionID) {
+			continue
+		}
 		version, err := manager.RecomputeNow(ctx, collectionID, m.LoadableProjection)
 		if err != nil {
 			return merr.Wrap(err, "rebuild DataView after segment change recovery")

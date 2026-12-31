@@ -48,7 +48,7 @@ func planImportV3(jc *importV3JobContext) error {
 	if err := validateImportV3StorageVersion(job.GetSchema(), cfg.storageVersion); err != nil {
 		return err
 	}
-	existingFragments, err := loadExistingFragments(jc)
+	existingPrimary, err := loadExistingFragments(jc)
 	if err != nil {
 		return err
 	}
@@ -102,7 +102,7 @@ func planImportV3(jc *importV3JobContext) error {
 	// The segment target and the fragment bytes below must stay in the same
 	// normalized decoded-bytes metric: changing one side's metric without the
 	// other reopens a fragment/segment size mismatch.
-	target := GetSegmentMaxSize(job, jc.indexMeta)
+	l0Target := GetSegmentMaxSize(job, jc.indexMeta)
 	jobPartitions := make(map[int64]struct{}, len(job.GetPartitionIDs()))
 	for _, partitionID := range job.GetPartitionIDs() {
 		jobPartitions[partitionID] = struct{}{}
@@ -117,17 +117,13 @@ func planImportV3(jc *importV3JobContext) error {
 	}
 	totalFragmentBytes := lo.SumBy(fragments, func(f importV3PlanningFragment) int64 { return f.bytes })
 	totalRows := lo.SumBy(fragments, func(f importV3PlanningFragment) int64 { return f.rows })
-	// For a row capped collection the byte target shrinks to about maxRows
-	// rows of this job's measured row size. Both are functions of the same
-	// fragments, so a retry of the planning computes the same target.
-	target = CapSegmentMaxSizeByRows(job, target, totalFragmentBytes, totalRows)
 	// Empty input job (zero total rows): shortcut to Uncommitted/Completed
 	// exactly like the legacy import path does for empty preimports. The
 	// Reshard-stage latency was already recorded by the resharding handler; only
 	// the total latency remains. buildImportV3SegmentPlans always yields at least one
 	// plan for non-empty fragments, so a non-empty job never lands here.
 	if totalRows == 0 {
-		if len(existingFragments) > 0 {
+		if len(existingPrimary) > 0 {
 			return merr.WrapErrDataIntegrityMsg("import v3 planning has tasks but no segment plan")
 		}
 		if err := jc.finishEmptyJob(); err != nil {
@@ -138,15 +134,27 @@ func planImportV3(jc *importV3JobContext) error {
 		}
 		return nil
 	}
-	segmentPlans := buildImportV3SegmentPlans(fragments, job.GetVchannels(), target)
-	ws, err := writerSpec(segmentSchema, cfg)
-	if err != nil {
-		return err
+	emitL1 := importV3EmitsL1Segment(job)
+	var (
+		ws     *importv3pb.WriterSpec
+		target int64
+	)
+	if !emitL1 {
+		target = l0Target
+	} else {
+		// For a row capped collection the byte target shrinks to about maxRows
+		// rows of this job's measured row size. Both are functions of the same
+		// fragments, so a retry of the planning computes the same target.
+		target = CapSegmentMaxSizeByRows(job, l0Target, totalFragmentBytes, totalRows)
+		ws, err = writerSpec(segmentSchema, cfg)
+		if err != nil {
+			return err
+		}
 	}
-	taskSpecs := segmentPlans
+	segmentPlans := buildImportV3SegmentPlans(fragments, job.GetVchannels(), target)
 	// totalFragmentBytes is the normalized data volume (same metric as the
 	// legacy CheckDiskQuota's TotalMemorySize); CheckImportV3DiskQuota reserves
-	// it as the job's object-store footprint.
+	// it as the job's object-store footprint (and skips delete jobs).
 	requestedDiskSize, err := CheckImportV3DiskQuota(ctx, job, jc.meta, jc.importMeta, totalFragmentBytes)
 	if err != nil {
 		return err
@@ -156,7 +164,7 @@ func planImportV3(jc *importV3JobContext) error {
 		mlog.Int("reshardTasks", len(reshards)),
 		mlog.Int("fragments", len(fragments)),
 		mlog.Int("segmentPlans", len(segmentPlans)),
-		mlog.Int("existingTasks", len(existingFragments)),
+		mlog.Int("existingPrimaryFragments", len(existingPrimary)),
 		mlog.Int64("rows", totalRows),
 		mlog.Int64("logicalBytes", totalFragmentBytes),
 		mlog.Int64("segmentTargetBytes", target),
@@ -164,10 +172,10 @@ func planImportV3(jc *importV3JobContext) error {
 	)
 
 	var missing []importTaskV3Spec
-	if len(existingFragments) == 0 {
-		missing = taskSpecs
+	if len(existingPrimary) == 0 {
+		missing = segmentPlans
 	} else {
-		missing, err = missingImportTaskV3Specs(fragments, existingFragments, job.GetVchannels(), target)
+		missing, err = missingImportTaskV3Specs(fragments, existingPrimary, job.GetVchannels(), target)
 		if err != nil {
 			return err
 		}
@@ -177,12 +185,19 @@ func planImportV3(jc *importV3JobContext) error {
 		if err != nil {
 			return err
 		}
-		segmentStart, _, err := jc.alloc.AllocN(int64(len(missing)))
-		if err != nil {
-			return err
+		var segmentStart int64
+		if emitL1 {
+			segmentStart, _, err = jc.alloc.AllocN(int64(len(missing)))
+			if err != nil {
+				return err
+			}
 		}
 		for i, spec := range missing {
-			if err := createImportTaskV3(jc, ws, taskStart+int64(i), segmentStart+int64(i), spec); err != nil {
+			var segID int64
+			if emitL1 {
+				segID = segmentStart + int64(i)
+			}
+			if err := createImportTaskV3(jc, ws, taskStart+int64(i), segID, spec); err != nil {
 				return err
 			}
 		}
@@ -191,13 +206,12 @@ func planImportV3(jc *importV3JobContext) error {
 }
 
 // loadExistingFragments returns the fragment refs already owned by the job's
-// persisted ImportTaskV3 records. Fragment ownership is the only planning fact
-// kept on the task record; it is what Planning recovery needs to fill missing
-// coverage without re-assigning fragments.
+// persisted ImportTaskV3 records.
 func loadExistingFragments(jc *importV3JobContext) ([]*importv3pb.FragmentRef, error) {
 	job := jc.job
+	emitL1 := importV3EmitsL1Segment(job)
 	tasks := jc.importMeta.GetTaskByJob(jc.ctx, job.GetJobID(), WithType(ImportTaskV3Type))
-	existing := make([]*importv3pb.FragmentRef, 0)
+	existingPrimary := make([]*importv3pb.FragmentRef, 0)
 	for _, generic := range tasks {
 		task, ok := generic.(*importTaskV3)
 		if !ok {
@@ -207,55 +221,60 @@ func loadExistingFragments(jc *importV3JobContext) ([]*importv3pb.FragmentRef, e
 			return nil, merr.WrapErrImportSysFailedMsg("import v3 task %d failed: %s", task.GetTaskID(), task.GetReason())
 		}
 		t := task.task.Load()
-		if t.GetSegmentId() == 0 {
-			return nil, merr.WrapErrDataIntegrityMsg("import v3 task %d has no segment", t.GetTaskId())
-		}
 		if t.GetCollectionId() != job.GetCollectionID() {
 			return nil, merr.WrapErrDataIntegrityMsg("import v3 task identity mismatch")
 		}
-		if t.GetVchannel() == "" || t.GetPartitionId() == 0 || len(t.GetFragments()) == 0 {
+		if (emitL1 && t.GetSegmentId() == 0) || t.GetVchannel() == "" || t.GetPartitionId() == 0 || len(t.GetFragments()) == 0 {
 			return nil, merr.WrapErrDataIntegrityMsg("import v3 task segment is incomplete")
 		}
-		existing = append(existing, t.GetFragments()...)
+		existingPrimary = append(existingPrimary, t.GetFragments()...)
 	}
-	return existing, nil
+	return existingPrimary, nil
 }
 
 func createImportTaskV3(
 	jc *importV3JobContext,
 	writerSpec *importv3pb.WriterSpec,
-	taskID, segmentID int64,
+	taskID int64,
+	segmentID int64,
 	spec importTaskV3Spec,
 ) error {
 	job := jc.job
-	if job.GetDataTs() == 0 {
+	emitL1 := importV3EmitsL1Segment(job)
+	if emitL1 && job.GetDataTs() == 0 {
 		// DataTs drives the formal writer's row timestamps. Allocating log IDs
 		// here and discarding them only advances the allocator; dispatch would
 		// still carry zero and corrupt TTL/commit fencing, so fail the planning
 		// step instead.
 		return merr.WrapErrImportSysFailedMsg("import v3 job %d has no data timestamp", job.GetJobID())
 	}
-	perSegment, err := importV3LogRangeWidth(writerSpec, bm25OutputFieldCount(job.GetSchema()))
-	if err != nil {
-		return err
-	}
-	logBegin, logEnd, err := jc.alloc.AllocN(perSegment)
-	if err != nil {
-		return err
+	var logRange *datapb.IDRange
+	if emitL1 {
+		perSegment, err := importV3LogRangeWidth(writerSpec, bm25OutputFieldCount(job.GetSchema()))
+		if err != nil {
+			return err
+		}
+		logBegin, logEnd, err := jc.alloc.AllocN(perSegment)
+		if err != nil {
+			return err
+		}
+		logRange = &datapb.IDRange{Begin: logBegin, End: logEnd}
 	}
 	// The task is written directly as Pending, carrying the reserved segment id
-	// but no segment record: only the dispatch that actually runs the task
-	// creates its segment, so a task never owns a segment it does not use.
-	task := NewImportTaskV3(&datapb.ImportTaskV3{
+	// (when emitL1) but no segment record: only the dispatch that actually runs
+	// the task creates its segment, so a task never owns a segment it does not use.
+	protoTask := &datapb.ImportTaskV3{
 		SegmentTargetBytes: spec.segmentTargetBytes,
 		JobId:              job.GetJobID(), TaskId: taskID, CollectionId: job.GetCollectionID(),
 		State: datapb.ImportTaskStateV2_Pending, RunId: 1, NodeId: meta.NullNodeID,
-		SegmentId: segmentID, LogRange: &datapb.IDRange{Begin: logBegin, End: logEnd},
-		Rows:      spec.rows,
-		Fragments: append([]*importv3pb.FragmentRef(nil), spec.fragments...),
-		Vchannel:  spec.channel, PartitionId: spec.partitionID,
+		SegmentId: segmentID, LogRange: logRange,
+		Rows:        spec.rows,
+		Fragments:   append([]*importv3pb.FragmentRef(nil), spec.fragments...),
+		Vchannel:    spec.channel,
+		PartitionId: spec.partitionID,
 		CreatedTime: time.Now().Format(time.RFC3339),
-	}, jc.importMeta, jc.meta, jc.alloc)
+	}
+	task := NewImportTaskV3(protoTask, jc.importMeta, jc.meta, jc.alloc)
 	return jc.importMeta.AddTask(jc.ctx, task)
 }
 
@@ -283,6 +302,7 @@ type importTaskV3Spec struct {
 	partitionID        int64
 	fragments          []*importv3pb.FragmentRef
 	rows               int64
+	bytes              int64
 }
 
 // buildImportV3SegmentPlans packs the canonical fragment sequence into per-bucket
@@ -296,12 +316,17 @@ func buildImportV3SegmentPlans(fragments []importV3PlanningFragment, vchannels [
 	for _, f := range fragments {
 		vchannel := vchannels[f.channelIndex]
 		if current == nil || current.channel != vchannel || current.partitionID != f.partitionID || (currentBytes > 0 && currentBytes+f.bytes > target) {
-			specs = append(specs, importTaskV3Spec{segmentTargetBytes: target, channel: vchannel, partitionID: f.partitionID})
+			specs = append(specs, importTaskV3Spec{
+				segmentTargetBytes: target,
+				channel:            vchannel,
+				partitionID:        f.partitionID,
+			})
 			current = &specs[len(specs)-1]
 			currentBytes = 0
 		}
 		current.fragments = append(current.fragments, &importv3pb.FragmentRef{Path: f.path, Rows: f.rows, LogicalBytes: f.bytes})
 		current.rows += f.rows
+		current.bytes += f.bytes
 		currentBytes += f.bytes
 	}
 	return specs

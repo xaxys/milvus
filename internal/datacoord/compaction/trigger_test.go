@@ -79,6 +79,8 @@ func (h *spyCompactionInspector) GetCompactionInfo(ctx context.Context, signalID
 
 var _ CompactionInspector = (*spyCompactionInspector)(nil)
 
+func (h *spyCompactionInspector) HasCompactionTask(planID int64) bool { return false }
+
 func (h *spyCompactionInspector) RemoveTasksByChannel(channel string) {}
 
 // enqueueCompaction start to execute plan and return immediately

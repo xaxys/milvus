@@ -25,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -70,12 +71,16 @@ type LogicalWriteSnapshot struct {
 // allows compaction. Jobs already past Importing at upgrade may report zero.
 // Commit never backfills from published segments.
 func ComputeLogicalWriteBytes(job ImportJob, segments []*meta.SegmentInfo) LogicalWriteSnapshot {
-	if job.GetSchema() == nil || importutilv2.IsBackup(job.GetOptions()) || importutilv2.IsL0Import(job.GetOptions()) {
+	if job.GetSchema() == nil || importutilv2.IsBackup(job.GetOptions()) ||
+		importutilv2.IsL0Import(job.GetOptions()) || job.GetWriteMode() == internalpb.WriteMode_WRITE_MODE_DELETE {
 		return LogicalWriteSnapshot{}
 	}
 	fieldIDs := logicalWriteAllowedFieldIDs(job.GetSchema())
 	var total int64
 	for _, segment := range segments {
+		if segment.GetLevel() == datapb.SegmentLevel_L0 {
+			continue
+		}
 		// SegmentFieldLogicalSizes also rejects non-V3 and stale manifests.
 		sizes := meta.SegmentFieldLogicalSizes(segment.SegmentInfo)
 		if sizes == nil {

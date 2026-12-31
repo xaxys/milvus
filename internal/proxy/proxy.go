@@ -209,6 +209,10 @@ func (node *Proxy) CheckClusterPrivilege(ctx context.Context, req interface{}, f
 	return CheckClusterPrivilege(ctx, req, fullMethod, objectPrivilege)
 }
 
+func (node *Proxy) CheckCollectionPrivilege(ctx context.Context, req interface{}, fullMethod, dbName, collectionName, objectPrivilege string) error {
+	return CheckCollectionPrivilege(ctx, req, fullMethod, dbName, collectionName, objectPrivilege)
+}
+
 // IsDQLQueueFull reports whether the main queue would reject a Search or Query
 // with TooManyRequests. REST probes it before decoding the request body.
 func (node *Proxy) IsDQLQueueFull() bool {

@@ -79,6 +79,25 @@ func (node *DataNode) submitImportTaskV3(ctx context.Context, req *datapb.Import
 	return node.submitImportV3WorkerTask(ctx, importv3.NewImportTask(req, cm, cipher.Target, resource))
 }
 
+// submitReduceTask validates the request and queues one ReduceTask run.
+func (node *DataNode) submitReduceTask(ctx context.Context, req *datapb.ReduceTaskRequest, resource taskcommon.Resource) (*commonpb.Status, error) {
+	if err := ctx.Err(); err != nil {
+		return merr.Status(err), nil
+	}
+	if req == nil || req.GetRunId() <= 0 || req.GetStorageConfig() == nil || req.GetSlot() <= 0 || req.GetPlan() == nil {
+		return merr.Status(merr.WrapErrImportSysFailedMsg("invalid or incomplete ReduceTask request")), nil
+	}
+	cipher, err := hookutil.PrepareImportCipher("", req.GetPlan().GetCollectionSchema().GetProperties(), req.GetPluginContext(), req.GetPlan().GetCollectionId())
+	if err != nil {
+		return merr.Status(err), nil
+	}
+	cm, err := node.storageFactory.NewChunkManager(ctx, req.GetStorageConfig())
+	if err != nil {
+		return merr.Status(storage.ToMilvusIoError(req.GetStorageConfig().GetBucketName(), err)), nil
+	}
+	return node.submitImportV3WorkerTask(ctx, importv3.NewReduceTask(req, cm, cipher.Target, resource))
+}
+
 func (node *DataNode) queryImportV3WorkerTask(
 	ctx context.Context,
 	taskID, runID int64,
@@ -138,6 +157,19 @@ func (node *DataNode) queryImportV3WorkerTask(
 			}
 		}
 		payload = response
+	case taskcommon.Reduce:
+		response := &datapb.QueryReduceTaskResponse{
+			Status: merr.Success(), State: snapshot.State, Reason: snapshot.Reason,
+		}
+		if snapshot.Result != nil {
+			res, ok := snapshot.Result.(*datapb.ImportTaskV3Result)
+			if !ok {
+				return &workerpb.QueryTaskResponse{Status: merr.Status(merr.WrapErrServiceInternalMsg(
+					"reduce task %d run %d carries an unexpected result payload %T", taskID, runID, snapshot.Result))}, nil
+			}
+			response.Result = res
+		}
+		payload = response
 	default:
 		return &workerpb.QueryTaskResponse{Status: merr.Status(merr.WrapErrServiceInternalMsg(
 			"invalid V3 task type %q", taskType))}, nil
@@ -148,6 +180,8 @@ func (node *DataNode) queryImportV3WorkerTask(
 	case *datapb.QueryReshardTaskResponse:
 		return wrapQueryTaskResult(result, properties)
 	case *datapb.QueryImportTaskV3Response:
+		return wrapQueryTaskResult(result, properties)
+	case *datapb.QueryReduceTaskResponse:
 		return wrapQueryTaskResult(result, properties)
 	default:
 		// Defensive: a new task type must not crash the DataNode in the

@@ -57,6 +57,16 @@ func (it *Iter) First() bool {
 	return it.load(it.it.First())
 }
 
+// SeekGE moves to the first entry whose key is >= target and reports whether
+// there is one. An error is final.
+func (it *Iter) SeekGE(target []byte) bool {
+	if it.checkOpen() {
+		return false
+	}
+	it.exhausted = false
+	return it.load(it.it.SeekGE(target, 0))
+}
+
 // Next moves to the next entry and reports whether there is one. After the
 // table has ended it keeps returning false.
 func (it *Iter) Next() bool {

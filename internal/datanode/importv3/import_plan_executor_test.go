@@ -20,6 +20,7 @@ import (
 	"io"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/apache/arrow/go/v17/arrow/array"
@@ -564,20 +565,20 @@ func TestImportMergeOrdersRowsAcrossBatchBoundaries(t *testing.T) {
 	rows, err := storage.MergeSort(1<<20, schema, []storage.RecordReader{
 		reader(left...),
 		reader(right...),
-	}, out, nil, []int64{100})
+	}, out, []int64{100}, storage.SortOptions{})
 	require.NoError(t, err)
 	require.EqualValues(t, 6, rows)
 	var notes []string
 	for _, batch := range out.records {
 		values := batch.Column(101).(*array.String)
 		for i := 0; i < values.Len(); i++ {
-			notes = append(notes, values.Value(i))
+			notes = append(notes, strings.Clone(values.Value(i)))
 		}
 		batch.Release()
 	}
 	require.Equal(t, []string{"a", "b", "c", "e", "f", "d"}, notes)
 	_, err = storage.MergeSort(1<<20, schema, []storage.RecordReader{
 		reader(left[1], left[0]),
-	}, out, nil, []int64{100})
+	}, out, []int64{100}, storage.SortOptions{})
 	require.ErrorContains(t, err, "not sorted by the merge key")
 }
